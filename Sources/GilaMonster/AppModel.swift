@@ -606,6 +606,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ("switcher-rows", AnyView(SwitcherRowsPreview(model: model))),
                     ("server-rename", AnyView(ServerRenameSheet(model: model, server: server, onDone: {}))),
                     ("add-plugin", AnyView(AddPluginSheet(server: server))),
+                    ("update-all", AnyView(UpdateAllSheet(server: server, items: UpdateAll.madeUpItems))),
                     ("welcome", AnyView(WelcomeView(model: model).frame(width: 1000, height: 700))),
                 ]
             }
