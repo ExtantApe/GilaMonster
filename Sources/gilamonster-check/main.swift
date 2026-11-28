@@ -590,6 +590,8 @@ do {
     equal(WebLinkFinder.find(in: html, pattern: #"foo-[\d.]+\.jar"#, base: URL(string: "https://a.org/p/")!)?.absoluteString, "https://a.org/dl/foo-1.0.jar", "web link")
 }
 
+await pluginUpdateGuardChecks()
+
 section("Update decisions")
 do {
     let digests = Hashing.Digests(sha1: "aa", sha256: "bb", sha512: "cc", md5: "dd")
@@ -607,7 +609,8 @@ do {
     check(!UpdateDecision.isUpdate(cand("9.9"), installed: installed, record: rec), "known upstream id")
     rec.source = .jenkins(jobURL: "j", artifactPattern: "")
     rec.installedUpstreamID = "build-1"
-    check(UpdateDecision.isUpdate(cand("Foo-5.5.71 (#2)", id: "build-2"), installed: installed, record: rec), "new build same version")
+    check(!UpdateDecision.isUpdate(cand("Foo-5.5.71 (#2)", id: "build-2"), installed: installed, record: rec), "new build, same version: not offered (K917)")
+    check(UpdateDecision.isUpdate(cand("Foo-5.5.72 (#2)", id: "build-2"), installed: installed, record: rec), "new build, newer version")
     check(!UpdateDecision.isUpdate(cand("Foo-5.5.1 (#2)", id: "build-2"), installed: installed, record: rec), "older build number run")
     rec = PluginRecord(); rec.source = .web(url: "u", linkPattern: "")
     check(!UpdateDecision.isUpdate(cand("whatever", id: "etag1"), installed: installed, record: rec), "first web sighting is a baseline")

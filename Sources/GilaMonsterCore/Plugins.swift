@@ -137,6 +137,10 @@ public struct InstalledPlugin: Identifiable, Equatable, Sendable {
     public var name: String { descriptor?.name ?? (fileName as NSString).deletingPathExtension }
     public var key: String { name.lowercased() }
     public var version: String { descriptor?.version ?? "" }
+
+    public init(fileName: String, enabled: Bool, descriptor: PluginDescriptor?, digests: Hashing.Digests?, size: Int64) {
+        self.fileName = fileName; self.enabled = enabled; self.descriptor = descriptor; self.digests = digests; self.size = size
+    }
 }
 
 public enum PluginScanner {
@@ -411,6 +415,8 @@ public struct PluginRecord: Codable, Equatable, Sendable {
     public var lastCheck: Date?
     public var lastError: String?
     public var note: String?
+    /// The jar (sha1, or file name and version) these results were worked out against (K917). Absent in older records.
+    public var checkedJar: String?
     public init() {}
 }
 
@@ -703,24 +709,13 @@ public enum WebLinkFinder {
 // MARK: - Decisions
 
 public enum UpdateDecision {
-    /// Is this candidate really newer than what's installed?
+    /// Is this candidate really newer than what's installed? Only a version that orders as newer than the jar's own is
+    /// ever an update (K917): the same version under a new build, or one that can't be ordered, is not offered.
     public static func isUpdate(_ c: UpdateCandidate, installed: InstalledPlugin, record: PluginRecord) -> Bool {
         if let digests = installed.digests, c.hashes.matches(digests) { return false }
         if let known = record.installedUpstreamID, known == c.upstreamID { return false }
-        let new = LooseVersion(c.version), old = LooseVersion(installed.version)
-        // Build-number and link sources move on even when the jar's version doesn't.
-        let tracksBuilds: Bool
-        switch record.source {
-        case .jenkins, .web: tracksBuilds = true
-        default: tracksBuilds = false
-        }
-        if tracksBuilds {
-            if case .web = record.source, record.installedUpstreamID == nil { return false } // first sighting sets a baseline
-            if let new, let old, new < old { return false }
-            return true
-        }
-        if let new, let old { return new > old }
-        return record.installedUpstreamID != nil
+        if case .web = record.source, record.installedUpstreamID == nil { return false } // first sighting sets a baseline
+        return PluginVersions.order(c.version, against: installed.version) == .newer
     }
 
     /// The check every download goes through, whatever its source.

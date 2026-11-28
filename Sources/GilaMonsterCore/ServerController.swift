@@ -1002,6 +1002,8 @@ public final class ServerController: Identifiable {
     /// The work of `applyPending`, for a caller that already holds the busy mark (Start).
     private func applyPendingHoldingBusy() async {
         guard state.canStart, !pending.isEmpty else { return }
+        await vetQueuedPluginInstalls()
+        guard !pending.isEmpty else { return }
         for i in pending.indices { pending[i].conflict = nil }
         pendingRestorePoint = nil
 
@@ -1078,10 +1080,13 @@ public final class ServerController: Identifiable {
             if let replaces, FileOps.exists(paths.plugins.appendingPathComponent(replaces)) {
                 try FileOps.move(paths.plugins.appendingPathComponent(replaces), to: paths.pluginArchive.appendingPathComponent(replaces))
             }
-            try FileOps.move(staged, to: paths.plugins.appendingPathComponent(finalName))
+            let installed = paths.plugins.appendingPathComponent(finalName)
+            try FileOps.move(staged, to: installed)
             var record = records[name.lowercased()] ?? PluginRecord()
             record.installedUpstreamID = upstreamID ?? record.installedUpstreamID
             record.available = nil
+            // This jar is the one the upstream id describes, so the next refresh keeps it.
+            record.checkedJar = (try? Hashing.digests(of: installed))?.sha1
             records[name.lowercased()] = record
             saveRecords()
             return nil
@@ -1383,6 +1388,7 @@ public final class ServerController: Identifiable {
 
     public func refreshPlugins() async {
         plugins = await PluginScanner.scan(paths)
+        reconcileRecords()
         analyzer.setPlugins(plugins)
         refreshConfigs()
         syncPackRoutes()
@@ -1420,8 +1426,24 @@ public final class ServerController: Identifiable {
         saveRecords()
     }
 
+    /// Records worked out against another jar, or offering what isn't newer than the jar on disk, are refreshed (K917).
+    func reconcileRecords() {
+        var changed = false
+        for plugin in plugins {
+            guard let record = records[plugin.key] else { continue }
+            let fixed = PluginRecordRefresh.reconciled(record, with: plugin)
+            if fixed != record { records[plugin.key] = fixed; changed = true }
+        }
+        if changed { saveRecords() }
+    }
+
+    /// What Update All would install, each newer than its jar on disk and not kept at its version.
+    public var updateAllItems: [UpdateAllItem] { UpdateAll.items(plugins: plugins, records: records) }
+
     public func setRecord(_ record: PluginRecord, for plugin: InstalledPlugin) {
         var updated = record
+        // Kept at this version: an offer found earlier no longer stands.
+        if updated.policy == .pinned { updated.available = nil }
         // A different source means earlier results no longer apply.
         if records[plugin.key]?.source != record.source {
             updated.available = nil
@@ -1470,6 +1492,7 @@ public final class ServerController: Identifiable {
 
     private func apply(_ result: Result<SourceCheck, Error>, key: String) {
         guard var record = records[key], let plugin = plugins.first(where: { $0.key == key }) else { return }
+        record = PluginRecordRefresh.reconciled(record, with: plugin)
         record.lastCheck = Date()
         switch result {
         case let .success(check):
@@ -1480,6 +1503,10 @@ public final class ServerController: Identifiable {
                     record.available = candidate
                 } else {
                     record.available = nil
+                    if case .unordered = PluginVersions.order(candidate.version, against: plugin.version),
+                       record.installedUpstreamID != candidate.upstreamID {
+                        record.note = PluginVersions.refusal(candidate.version, installed: plugin.version, name: plugin.name)
+                    }
                     // What's installed now is this release; remember that for later comparisons.
                     if record.installedUpstreamID == nil { record.installedUpstreamID = candidate.upstreamID }
                 }
@@ -1502,28 +1529,76 @@ public final class ServerController: Identifiable {
     }
 
     /// Downloads and vets an update. Every source passes the same checks.
+    /// Every path that updates a plugin comes through here (the Install button, Update All, automatic installs, the
+    /// Lab and test copies), so the jar on disk is read again now: it may have changed since the check (K917).
     public func installUpdate(for plugin: InstalledPlugin) async throws {
-        guard let candidate = records[plugin.key]?.available else { return }
+        guard let record = records[plugin.key], let candidate = record.available else { return }
+        if record.policy == .pinned {
+            records[plugin.key]?.available = nil
+            saveRecords()
+            throw AppError("\(plugin.name) is kept at this version, so it wasn't updated.")
+        }
+        guard let current = await PluginScanner.scan(paths).first(where: { $0.key == plugin.key }) else {
+            throw AppError("\(plugin.name) isn't in the plugins folder any more, so it wasn't updated.")
+        }
+        if let why = PluginVersions.refusal(candidate.version, installed: current.version, name: plugin.name) {
+            await refuseUpdate(plugin.key, why)
+            throw AppError(why)
+        }
         guard let link = candidate.downloadURL else {
             throw AppError("\(plugin.name) can't be downloaded automatically. Get it from its page.")
         }
         setActivity("Downloading \(plugin.name) \(candidate.version)…", progress: 0)
         defer { setActivity(nil) }
         let (name, descriptor, staged) = try await fetchPlugin(link: link, candidate: candidate, expectedName: plugin.name)
-        // Some sources (Spiget's cache) can lag: don't reinstall what's already here.
-        if !descriptor.version.isEmpty, descriptor.version == plugin.version, let a = try? Hashing.digests(of: staged), a == plugin.digests {
+        // The downloaded jar's own version decides, whatever the source called it. Some sources (Spiget's cache) lag.
+        if let why = PluginVersions.refusal(descriptor.version, installed: current.version, name: plugin.name) {
             try? FileManager.default.removeItem(at: staged)
-            records[plugin.key]?.available = nil
-            records[plugin.key]?.installedUpstreamID = candidate.upstreamID
-            saveRecords()
-            return
+            if PluginVersions.order(descriptor.version, against: current.version) == .same {
+                records[plugin.key]?.available = nil
+                saveRecords()
+                return
+            }
+            await refuseUpdate(plugin.key, why)
+            throw AppError(why)
         }
         let stagedName = "plugins/\(name)"
         let change = PendingChange(
-            kind: .pluginInstall(name: plugin.name, stagedFile: stagedName, finalName: name, replaces: plugin.fileName, upstreamID: candidate.upstreamID),
+            kind: .pluginInstall(name: plugin.name, stagedFile: stagedName, finalName: name, replaces: current.fileName, upstreamID: candidate.upstreamID),
             summary: "Update \(plugin.name) to \(descriptor.version.isEmpty ? candidate.version : descriptor.version)")
         enqueue(change)
         if state.canStart { await applyPending() }
+    }
+
+    private func refuseUpdate(_ key: String, _ why: String) async {
+        records[key]?.available = nil
+        records[key]?.note = why
+        saveRecords()
+        await refreshPlugins()
+    }
+
+    /// Changes queued for restart are checked again against the jars on disk just before they apply (K917): a jar
+    /// installed outside GilaMonster in the meantime may be as new or newer, or may have another file name.
+    func vetQueuedPluginInstalls() async {
+        let installs = pending.filter { if case .pluginInstall = $0.kind { true } else { false } }
+        guard !installs.isEmpty else { return }
+        let onDisk = await PluginScanner.scan(paths)
+        for change in installs {
+            guard case let .pluginInstall(name, stagedFile, finalName, replaces, upstreamID) = change.kind,
+                  let current = onDisk.first(where: { $0.key == name.lowercased() }) else { continue }
+            let staged = paths.staged.appendingPathComponent(stagedFile)
+            let stagedVersion = await PluginYAML.read(jar: staged)?.version ?? ""
+            if let why = PluginVersions.refusal(stagedVersion, installed: current.version, name: current.name) {
+                discard(change)
+                records[name.lowercased()]?.available = nil
+                records[name.lowercased()]?.note = why
+                saveRecords()
+                appendWrapper("Skipped: \(change.summary). \(why)", level: .warn)
+            } else if replaces != current.fileName, let i = pending.firstIndex(where: { $0.id == change.id }) {
+                pending[i].kind = .pluginInstall(name: name, stagedFile: stagedFile, finalName: finalName, replaces: current.fileName, upstreamID: upstreamID)
+                savePending()
+            }
+        }
     }
 
     /// Adds a new plugin from a source. Queued while running: Paper doesn't load plugins live.

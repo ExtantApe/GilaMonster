@@ -9,6 +9,7 @@ struct PluginsPage: View {
     @State private var adding = false
     @State private var findingSources = false
     @State private var editing: InstalledPlugin?
+    @State private var reviewingUpdates = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -31,12 +32,11 @@ struct PluginsPage: View {
         .sheet(isPresented: $adding) { AddPluginSheet(server: server) }
         .sheet(isPresented: $findingSources) { FindSourcesSheet(server: server) }
         .sheet(item: $editing) { SourceEditor(server: server, plugin: $0) }
+        .sheet(isPresented: $reviewingUpdates) { UpdateAllSheet(server: server, items: server.updateAllItems) }
     }
 
     private var selected: InstalledPlugin? { server.plugins.first { $0.id == selection } }
-    private var updatable: [InstalledPlugin] {
-        server.plugins.filter { server.record(for: $0).available?.downloadURL != nil }
-    }
+    private var updatable: [UpdateAllItem] { server.updateAllItems }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -50,10 +50,9 @@ struct PluginsPage: View {
                         .helped("Looks up where the plugins with no source come from, so they can get update checks.")
                 }
                 if !updatable.isEmpty {
-                    Button("Update All (\(updatable.count))") {
-                        server.attempt { for plugin in updatable { try await server.installUpdate(for: plugin) } }
-                    }
-                    .buttonStyle(.themed)
+                    Button("Update All (\(updatable.count))…") { reviewingUpdates = true }
+                        .buttonStyle(.themed)
+                        .helped("Shows the exact list first. Nothing installs until you confirm it.")
                 }
                 if server.checkingPlugins {
                     ProgressView().controlSize(.small).frame(height: Theme.controlHeight).accessibilityLabel("Checking for updates")
@@ -512,6 +511,67 @@ struct AddPluginSheet: View {
                 try await server.addPlugin(source: source)
                 dismiss()
             } catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+/// Update All shows exactly what would change and does nothing until confirmed (K917). Cancel is the default, and any
+/// line can be taken off. Each install still checks the jar on disk again, and plugins kept at their version never appear.
+struct UpdateAllSheet: View {
+    let server: ServerController
+    @State var items: [UpdateAllItem]
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SheetTitle("Update these plugins?")
+            Hint("These install on \(server.displayName). Take off anything not cleared for this server. While it's running, the updates wait for the next restart.")
+            if items.isEmpty {
+                Hint("Nothing left to update.")
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(items) { item in row(item) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 360)
+            }
+            HStack {
+                Button("Install \(items.count) Update\(items.count == 1 ? "" : "s")") { install() }
+                    .buttonStyle(.themed).disabled(items.isEmpty)
+                Spacer()
+                Button("Cancel") { dismiss() }.buttonStyle(.themedPrimary)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: Theme.sheet(520))
+        .onExitCommand { dismiss() }
+    }
+
+    private func row(_ item: UpdateAllItem) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(item.plugin.name).type(.label(.semibold)).foregroundStyle(Theme.ink)
+            Text("\(item.from) → \(item.to)").foregroundStyle(Theme.muted)
+                .accessibilityLabel("from \(item.from) to \(item.to)")
+            Spacer()
+            Button("Remove") { items.removeAll { $0.id == item.id } }
+                .buttonStyle(.themed)
+                .accessibilityLabel("Take \(item.plugin.name) off the list")
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func install() {
+        let chosen = items.map(\.plugin)
+        dismiss()
+        server.attempt {
+            var problems: [String] = []
+            for plugin in chosen {
+                do { try await server.installUpdate(for: plugin) } catch { problems.append(error.localizedDescription) }
+            }
+            if !problems.isEmpty { throw AppError(problems.joined(separator: "\n")) }
         }
     }
 }
