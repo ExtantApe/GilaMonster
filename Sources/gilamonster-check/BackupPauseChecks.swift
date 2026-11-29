@@ -17,7 +17,7 @@ import Foundation
     file("world_nether/DIM-1/region/r.0.0.mca")                                // split nether, with no level.dat
     file("world_the_end/DIM1/region/r.0.0.mca")
     file("folia_world/region/r.0.0.mca")                                       // Folia: no level.dat until it stops
-    file("bukkit.yml", "settings:\n  world-container: \"realms\" # made-up container\n")
+    file("bukkit.yml", "settings:\n  world-container: \"./realms\" # made-up container\n")
     try! FileOps.ensureDir(root.appendingPathComponent("realms"))             // the container, empty for now
     file("worlds/arena/level.dat")                                             // a world container bukkit.yml doesn't name
     file("custom/space/entities/r.0.0.mca")                                    // a plugin's world, only region files so far
@@ -28,6 +28,7 @@ import Foundation
     file("logs/latest.log")
     file("libraries/made-up.jar")
     file("deep/a/b/c/d/level.dat")                                             // past four levels: not looked for
+    file("deeper/a/b/c/d/e/session.lock")                                      // past four levels, but a world Paper has open
     file("server.properties", "level-name=world\n")
     file("usercache.json", "[]")
     file("crowded/one.txt"); file("crowded/two.txt"); file("crowded/three.txt"); file("crowded/four.txt")
@@ -48,13 +49,14 @@ import Foundation
     check(plan.held.contains("locked"), "a folder that can't be looked through counts as a world (fails closed)")
     check(plan.held.contains("linked"), "a link counts as a world (fails closed)")
     for other in ["bluemap", "logs", "libraries", "crowded"] { check(plan.after.contains(other), "\(other) is copied after saving is back on") }
-    check(plan.after.contains("deep"), "a world more than four levels down isn't looked for: a stated limit")
+    check(plan.after.contains("deep"), "a closed world more than four levels down isn't found: a stated limit")
+    check(plan.held.contains("deeper"), "an open world (its session.lock) is found at any depth within the budget")
     for loose in ["server.properties", "usercache.json", "bukkit.yml"] { check(plan.held.contains(loose), "the loose file \(loose) is copied while paused") }
     equal(Array(plan.held.prefix(plan.worlds.count)), plan.worlds, "worlds are copied first")
     let tight = BackupPause.plan(root, items: ["crowded"], budget: 3)
     equal(tight.held, ["crowded"], "a folder with more to look at than the budget counts as a world (fails closed)")
     equal(BackupPause.plan(root, items: Backups.items(root, scope: .worlds)).after, [], "a worlds-only backup is copied entirely while paused")
-    equal(BackupPause.worldContainer(root), "realms", "the world container is read from bukkit.yml")
+    equal(BackupPause.worldContainer(root), "realms", "the world container is read from bukkit.yml, ./realms included")
 
     section("Backup pause (K923): a clone, or the old way")
     let clones = folder("pause-plan/GilaMonster/backup-clones")
@@ -79,6 +81,27 @@ import Foundation
     let refused = await BackupPause.cloneItem(copyFrom.appendingPathComponent("tiles"), to: copyTo.appendingPathComponent("again"))
     chmod(copyFrom.appendingPathComponent("tiles/locked.png").path, 0o644)
     check({ if case .failed = refused { true } else { false } }(), "a file that can't be read fails the copy: never a quietly partial backup (\(refused))")
+
+    section("Backup pause (K923): only cp finishing on its own can mean files vanished")
+    let tools = folder("pause-plan/tools")
+    func tool(_ name: String, _ body: String) -> String {
+        let url = tools.appendingPathComponent(name)
+        write("#!/bin/sh\n" + body + "\n", url)
+        chmod(url.path, 0o755)
+        return url.path
+    }
+    let vanishSource = copyFrom.appendingPathComponent("tiles")
+    let saved = BackupPause.copyTool
+    defer { BackupPause.copyTool = saved }
+    BackupPause.copyTool = tool("vanish-exit1", "echo \"cp: $2/x.png: No such file or directory\" >&2; exit 1")
+    equal(await BackupPause.cloneItem(vanishSource, to: copyTo.appendingPathComponent("t1")), .copied(gone: [vanishSource.path + "/x.png"]), "exit 1 with only vanished files: those files are gone, the copy stands")
+    BackupPause.copyTool = tool("vanish-exit2", "echo \"cp: $2/x.png: No such file or directory\" >&2; exit 2")
+    let rt2 = await BackupPause.cloneItem(vanishSource, to: copyTo.appendingPathComponent("t2"))
+    check({ if case .failed = rt2 { true } else { false } }(), "another exit status fails, whatever it said")
+    BackupPause.copyTool = tool("vanish-killed", "echo \"cp: $2/x.png: No such file or directory\" >&2; kill -9 $$")
+    let rt3 = await BackupPause.cloneItem(vanishSource, to: copyTo.appendingPathComponent("t3"))
+    check({ if case .failed = rt3 { true } else { false } }(), "a killed cp fails, whatever it said")
+    BackupPause.copyTool = saved
 
     section("Backup pause (K923): Quit stops a clone copy")
     let before = BackupClones.stopCount
@@ -187,6 +210,67 @@ import Foundation
         check(noted.warning?.contains("turned back on by something else") == true, "the backup carries a note: \(noted.warning ?? "none")")
         check(!c.issues.contains { $0.id == "wrapper:saving-left-off" }, "a confirmed save-on clears the saving-off issue")
 
+        section("Backup pause (K923): a broadcast that quotes the reply doesn't count as saving back on")
+        write("x", root.appendingPathComponent("echo-save-on"))
+        _ = try? await c.backupNow(trigger: "manual", scope: .worlds)
+        try? fm.removeItem(at: root.appendingPathComponent("echo-save-on"))
+        check(c.issues.contains { $0.id == "wrapper:saving-off" }, "only \"[Server] Automatic saving is now enabled\" came back, so saving may still be off, and it says so")
+        start = c.console.count
+        c.send("save-on")
+        await checkUntil(10, "saving is back on") { sinceLines(start).contains { $0.contains("saving is already turned on") || $0.contains("automatic saving is now enabled") } }
+
+        section("Backup pause (K923): after a backup left saving off, the owner's save-on holds for later copies")
+        start = c.console.count
+        c.send("save-off")
+        await checkUntil(10, "the stand-in turned saving off") { sinceLines(start).contains { $0.contains("automatic saving is now disabled") } }
+        _ = try await c.backupNow(trigger: "manual", scope: .worlds)
+        check(c.issues.contains { $0.id == "wrapper:saving-left-off" }, "the backup left it off, and said so")
+        start = c.console.count
+        c.send("save-on")
+        await checkUntil(10, "the owner turned saving back on") { sinceLines(start).contains { $0.contains("automatic saving is now enabled") } }
+        check(!c.issues.contains { $0.id == "wrapper:saving-left-off" }, "the server saying saving is on clears the Saving is off issue at once")
+        func labCopy(_ name: String) async {
+            let copy = folder("pause-lab").appendingPathComponent(name, isDirectory: true)
+            let from = c.console.count
+            do { try await c.copyWithSavingPaused(to: copy) } catch { check(false, "the Lab copy failed: \(error)") }
+            let lines = sinceLines(from)
+            check(lines.contains { $0.contains("automatic saving is now disabled") }, "\(name): the Lab copy paused saving")
+            check(lines.contains { $0.contains("automatic saving is now enabled") }, "\(name): and turned it back on")
+            try? fm.removeItem(at: copy)
+        }
+        await labCopy("before a restart")
+        c.stop(by: .app("for a check"))
+        await checkUntil(30, "the stand-in stopped") { !c.state.isLive }
+        await c.start()
+        await checkUntil(30, "the stand-in is running again") { c.state == .running }
+        await labCopy("after a restart")
+
+        section("Backup pause (K923): a backup that starts during a Lab copy leaves saving on after both")
+        let many = root.appendingPathComponent("bluemap/many", isDirectory: true)
+        for d in 0..<60 {
+            try FileOps.ensureDir(many.appendingPathComponent("d\(d)"))
+            for f in 0..<500 { fm.createFile(atPath: many.appendingPathComponent("d\(d)/t\(f).png").path, contents: nil) }
+        }
+        start = c.console.count
+        let labFolder = folder("pause-lab").appendingPathComponent("during", isDirectory: true)
+        final class Done: @unchecked Sendable { var at: Date? }
+        let labDone = Done()
+        let lab = Task { @MainActor in
+            defer { labDone.at = Date() }
+            try await c.copyWithSavingPaused(to: labFolder)
+        }
+        await checkUntil(15, "the Lab copy paused saving and saved") { sinceLines(start).contains { $0.contains("saved the game") } }
+        let backupBegan = Date()
+        _ = try? await c.backupNow(trigger: "manual", scope: .worlds)
+        _ = try? await lab.value
+        check(labDone.at.map { $0 > backupBegan } ?? false, "the Lab copy was still running when the backup began, so they overlapped")
+        start = c.console.count
+        c.send("save-on")
+        await checkUntil(10, "the stand-in answered save-on") { sinceLines(start).contains { $0.contains("saving is") } }
+        check(sinceLines(start).contains { $0.contains("saving is already turned on") }, "saving was on after both ended")
+        try? fm.removeItem(at: many)
+        try? fm.removeItem(at: labFolder)
+
         section("Backup pause (K923): a copy that fails after save-on makes no backup, and saving stays on")
         let locked = root.appendingPathComponent("bluemap/web/maps/world/tiles/0/x0/locked.png")
         write("unreadable", locked)
@@ -240,4 +324,32 @@ import Foundation
     check(noClone(), "the clone and its mark are gone")
     _ = try? await c.backupNow(trigger: "manual", scope: .everything)
     check(!c.issues.contains { $0.id == ServerController.pauseLimitIssue }, "the next backup that fits clears it")
+
+    section("Backup pause (K923): at the pause limit saving goes back on at once, even with cp ignoring the stop")
+    let stubborn = folder("pause-tools").appendingPathComponent("stubborn-cp")
+    write("#!/usr/bin/perl\n$SIG{TERM} = 'IGNORE';\nsleep 60;\n", stubborn)
+    chmod(stubborn.path, 0o755)
+    let savedTool = BackupPause.copyTool
+    BackupPause.copyTool = stubborn.path
+    ServerController.backupPauseLimit = 1
+    ServerController.pauseKillGrace = 6
+    let kept = Backups.listAll(c.profile).count
+    start = c.console.count
+    let began = Date()
+    final class Ended: @unchecked Sendable { var at: Date?; var threw = false }
+    let ended = Ended()
+    let run = Task { @MainActor in
+        do { _ = try await c.backupNow(trigger: "manual", scope: .everything) } catch { ended.threw = true }
+        ended.at = Date()
+    }
+    await checkUntil(5, "save-on was answered within seconds of the limit") { sinceLines(start).contains { $0.contains("automatic saving is now enabled") } }
+    check(ended.at == nil, "while the copy that ignores the stop was still running")
+    await run.value
+    BackupPause.copyTool = savedTool
+    ServerController.backupPauseLimit = 600
+    ServerController.pauseKillGrace = 10
+    check(ended.threw, "the backup failed")
+    check((ended.at ?? .distantFuture).timeIntervalSince(began) < 30, "cp was killed after the grace period, long before its 60 s: \(Int((ended.at ?? began).timeIntervalSince(began))) s")
+    equal(Backups.listAll(c.profile).count, kept, "and no backup was kept")
+    check(noClone(), "the clone and its mark are gone")
 }

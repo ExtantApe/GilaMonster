@@ -215,16 +215,16 @@ extension ServerController {
     }
 
     /// A copy taken the way test copies are: a running server stops saving for the moment it takes.
+    /// Shares the pause with any backup that overlaps it, and saving goes back on after the last (K923 review).
     func copyWithSavingPaused(to copy: URL) async throws {
-        let paused = state == .running && process != nil
-        if paused { _ = await pauseSaving() }
+        let (hold, _) = await beginSavingPause()
         do {
             try await Trial.clone(paths.root, to: copy)
         } catch {
-            if paused { await resumeSaving(after: "copying the server") }
+            await endSavingPause(hold, after: "copying the server")
             throw error
         }
-        if paused { await resumeSaving(after: "copying the server") }
+        await endSavingPause(hold, after: "copying the server")
     }
 
     /// Switches off what the plan lists, through the tool. GilaMonster's own verified restore point of the whole server

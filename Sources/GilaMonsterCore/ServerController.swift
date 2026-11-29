@@ -158,11 +158,11 @@ public final class ServerController: Identifiable {
     public internal(set) var lastStop: StopRecord?
     private var crashTimes: [Date] = []
     private var stopDeadline: Task<Void, Never>?
-    private var waiters: [(needles: [String], resume: (String?) -> Void)] = []
+    private var waiters: [(needles: [String], exact: Bool, resume: (String?) -> Void)] = []
     private var ticker: Task<Void, Never>?
     private var backingUp = false
-    /// Saving was already off when this backup began, so it's left off at the end (K923).
-    var keepSavingOff = false
+    /// GilaMonster's pause of saving now in progress on this server, shared by overlapping copies (K923).
+    var savingGroup: SavingGroup?
     private var startedStopWhileStarting = false
     private var sleepAssertion: NSObjectProtocol?
     private var pendingRestorePoint: BackupRecord?
@@ -855,9 +855,11 @@ public final class ServerController: Identifiable {
             profile.software.build = running.build
             saveProfile()
         }
+        noteSavingReply(line.message)
         if !waiters.isEmpty {
             let lower = line.message.lowercased()
-            for (i, waiter) in waiters.enumerated().reversed() where waiter.needles.contains(where: lower.contains) {
+            let whole = Self.wholeReply(line.message)
+            for (i, waiter) in waiters.enumerated().reversed() where waiter.exact ? waiter.needles.contains(whole) : waiter.needles.contains(where: lower.contains) {
                 waiter.resume(line.message)
                 waiters.remove(at: i)
             }
@@ -884,6 +886,16 @@ public final class ServerController: Identifiable {
 
     /// Waits for a console line containing any of these, and returns it. nil on timeout or exit.
     func waitForLine(containingAny needles: [String], timeout: Duration) async -> String? {
+        await waitForLine(needles, exact: false, timeout: timeout)
+    }
+
+    /// Waits for a console line that is exactly one of these, ignoring case, spaces at the ends and a final full stop
+    /// (K923 review): a broadcast or a plugin's message that only quotes the words doesn't count.
+    func waitForLine(exactly lines: [String], timeout: Duration) async -> String? {
+        await waitForLine(lines, exact: true, timeout: timeout)
+    }
+
+    private func waitForLine(_ needles: [String], exact: Bool, timeout: Duration) async -> String? {
         await withCheckedContinuation { continuation in
             var finished = false
             let resume: (String?) -> Void = { value in
@@ -891,7 +903,7 @@ public final class ServerController: Identifiable {
                 finished = true
                 continuation.resume(returning: value)
             }
-            waiters.append((needles.map { $0.lowercased() }, resume))
+            waiters.append((needles.map { $0.lowercased() }, exact, resume))
             Task {
                 try? await Task.sleep(for: timeout)
                 resume(nil)
@@ -1846,42 +1858,42 @@ public final class ServerController: Identifiable {
         // is everything else cloned. The archive is made from the clone. When a clone isn't possible, the live files are
         // archived with saving paused, and it's turned back on, and confirmed, however the backup ends.
         let effectiveScope = scope ?? profile.backup.scope
-        keepSavingOff = false
-        var savingPaused = false
+        var hold: SavingHold?
         var clone: URL?
         var notes: [String] = []
         // Before anything that can throw, so every way out removes the clone and turns saving back on.
         defer {
             if let clone { Self.removeClone(clone) }
-            if savingPaused { Task { await self.resumeSaving(after: "a backup") } }
+            if let hold, !hold.ended { Task { await self.endSavingPause(hold, after: "a backup") } }
         }
         if state == .running, let server = process {
             // The slow looking is done before saving is paused.
             let prepared = await prepareClone(scope: effectiveScope)
             clone = prepared.clone?.folder
-            savingPaused = true
             let pausedAt = Date()
-            let paused = await pauseSaving()
+            let paused = await beginSavingPause()
+            hold = paused.hold
             if !paused.saved { appendWrapper("The server didn't confirm its save in time. Backing up anyway.", level: .warn) }
-            // Off already, and not by an earlier backup of ours that couldn't turn it back on: left as it was found.
-            keepSavingOff = paused.wasOff && !issues.contains { $0.id == Self.savingOffIssue }
+            if !paused.hold.first, !paused.hold.ended {
+                appendWrapper("Another of GilaMonster's copies of this server already has saving paused, so this backup shares that pause. Saving goes back on when the last of them ends.", level: .info)
+            }
             if let prepared = prepared.clone {
                 let plan = prepared.plan
                 var gone: [String]
                 do {
-                    gone = try await copyHeld(prepared, server: server, deadline: pausedAt.addingTimeInterval(Self.backupPauseLimit))
+                    gone = try await copyHeld(prepared, hold: paused.hold, server: server, deadline: pausedAt.addingTimeInterval(Self.backupPauseLimit))
                 } catch {
-                    savingPaused = false
-                    await resumeSaving(after: "a backup that was stopped")
+                    await endSavingPause(paused.hold, after: "a backup that was stopped")
                     throw heldStopError(error)
                 }
-                let reply = await resumeSavingReply(after: "copying the worlds for a backup")
-                savingPaused = false
+                let reply = await endSavingPause(paused.hold, after: "copying the worlds for a backup")
                 dropIssue(Self.pauseLimitIssue)
                 let seconds = Int(Date().timeIntervalSince(pausedAt).rounded())
                 let files = plan.held.count - plan.worlds.count
-                appendWrapper("Saving was paused for \(seconds) s while \(plan.worlds.count) world folder\(plan.worlds.count == 1 ? "" : "s") and \(files) file\(files == 1 ? "" : "s") were copied."
-                              + (plan.after.isEmpty ? "" : " Copying the other \(plan.after.count) item\(plan.after.count == 1 ? "" : "s") now, with saving on."), level: .info)
+                let rest = plan.after.isEmpty ? "" : " Copying the other \(plan.after.count) item\(plan.after.count == 1 ? "" : "s") now"
+                appendWrapper(reply == .stillHeld
+                              ? "The worlds were copied in \(seconds) s (\(plan.worlds.count) world folder\(plan.worlds.count == 1 ? "" : "s") and \(files) file\(files == 1 ? "" : "s")). Saving stays paused until GilaMonster's other copy of this server finishes.\(rest.isEmpty ? "" : rest + ".")"
+                              : "Saving was paused for \(seconds) s while \(plan.worlds.count) world folder\(plan.worlds.count == 1 ? "" : "s") and \(files) file\(files == 1 ? "" : "s") were copied.\(rest.isEmpty ? "" : rest + ", with saving on.")", level: .info)
                 let careful = plan.why.keys.sorted().map { "\($0) (\(plan.why[$0]!))" }
                 if !careful.isEmpty { appendWrapper("Copied with saving paused, to be safe: \(careful.joined(separator: "; ")).", level: .info) }
                 if reply == .alreadyOn {
@@ -1976,10 +1988,7 @@ public final class ServerController: Identifiable {
         let expectedSize = everything.filter { $0.scope == effectiveScope }.max(by: BackupCaps.older)?.size ?? sourceBytes / 2
         var record = try await Backups.create(profile, root: clone ?? paths.root, trigger: trigger, scope: scope, into: into, alsoStopIf: capWatch, expected: expectedSize,
                                             note: notes.isEmpty ? nil : notes.joined(separator: " "))
-        if savingPaused {
-            await resumeSaving(after: "a backup")
-            savingPaused = false
-        }
+        if let hold, !hold.ended { await endSavingPause(hold, after: "a backup") }
         record.location = (into ?? Backups.destination(profile)).path
         profile.backup.lastRun = record.date
         if Self.routineTriggers.contains(trigger) { profile.backup.playedSinceBackup = false }

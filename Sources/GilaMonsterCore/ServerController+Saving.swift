@@ -18,49 +18,85 @@ extension ServerController {
     /// 51 minutes seen on 2026-11-29. Changed only by the checks.
     static var backupPauseLimit: TimeInterval = 600
 
-    struct PauseResult {
-        /// The server confirmed its save in time.
-        var saved: Bool
-        /// The server said saving was already off before this pause.
-        var wasOff: Bool
+    /// The replies the game gives, compared with the whole line (after Minecraft 26.x's `System chat: ` label), so a
+    /// broadcast or a plugin's message that quotes them doesn't count. Player chat never counts at all.
+    static let offReplies = ["automatic saving is now disabled", "saving is already turned off"]
+    static let onReplies = ["automatic saving is now enabled", "saving is already turned on"]
+    static let savedReplies = ["saved the game"]
+
+    /// One run of saving being paused by GilaMonster, shared by every copy that overlaps it on the same server process
+    /// (a backup, a Lab copy, an upgrade check). Saving goes back on when the last of them ends (K923 review).
+    final class SavingGroup {
+        let process: ServerProcess
+        var holds = 0
+        /// Saving was already off when this group began, by the owner's or a plugin's choice. Belongs to this group
+        /// only, so it never outlives the pause it was found in.
+        var leftOffByOwner = false
+        init(process: ServerProcess) { self.process = process }
     }
 
-    /// Pauses saving and flushes the world to disk, and notes whether saving was already off.
-    func pauseSaving() async -> PauseResult {
-        guard let process else { return PauseResult(saved: false, wasOff: false) }
-        let reply = Task { await waitForLine(containingAny: ["automatic saving is now disabled", "saving is already turned off"], timeout: .seconds(20)) }
+    /// One copy's share of a pause. Ended exactly once; ending it again does nothing.
+    final class SavingHold {
+        let group: SavingGroup?
+        /// This copy started the pause, rather than joining one GilaMonster already had.
+        let first: Bool
+        fileprivate(set) var ended: Bool
+        init(group: SavingGroup?, first: Bool) { self.group = group; self.first = first; ended = group == nil }
+    }
+
+    /// Pauses saving for a copy. The first copy sends save-off and a flush and notes whether saving was already off.
+    /// A copy that starts while another of GilaMonster's copies already has saving paused joins it and sends nothing:
+    /// "already off" then is GilaMonster's own pause, and a second flush would change files the first copy is reading.
+    /// `saved` is false only when the first copy's flush wasn't confirmed. A stopped server gets an ended hold.
+    func beginSavingPause() async -> (hold: SavingHold, saved: Bool) {
+        guard let process, state == .running else { return (SavingHold(group: nil, first: false), false) }
+        if let group = savingGroup, group.process === process {
+            group.holds += 1
+            return (SavingHold(group: group, first: false), true)
+        }
+        let group = SavingGroup(process: process)
+        group.holds = 1
+        savingGroup = group
+        let hold = SavingHold(group: group, first: true)
+        let reply = Task { await waitForLine(exactly: Self.offReplies, timeout: .seconds(20)) }
         await Task.yield()
         process.send("save-off")
-        let saved = Task { await waitForLine(containing: "saved the game", timeout: .seconds(120)) }
+        let saved = Task { await waitForLine(exactly: Self.savedReplies, timeout: .seconds(120)) }
         await Task.yield()
         process.send("save-all flush")
         let wasOff = await reply.value?.lowercased().contains("already") == true
-        return PauseResult(saved: await saved.value, wasOff: wasOff)
+        // Off already, and not because an earlier pause of ours couldn't turn it back on: left as it was found.
+        group.leftOffByOwner = wasOff && !issues.contains { $0.id == Self.savingOffIssue }
+        return (hold, await saved.value != nil)
     }
 
     enum ResumeReply: Equatable {
         case enabled
         /// The server said saving was already on: something else turned it on while it was meant to be paused.
         case alreadyOn
-        /// Saving was off before the backup, so it was left off.
+        /// Saving was off before the pause began, so it was left off.
         case leftOff
+        /// Another of GilaMonster's copies still has saving paused; the last one to end turns it back on.
+        case stillHeld
         case unconfirmed
         case notRunning
     }
 
-    /// Turns saving back on and waits for the server to say so. Tries twice, then reports an issue that stays until a
-    /// later resume is confirmed. A stopped server needs nothing: saving is on again at its next start.
+    /// Ends one copy's share of a pause. The last share ends the group, and then saving is turned back on and
+    /// confirmed (tried twice, then an issue that stays until a later confirmed resume), or left off when it was off
+    /// before the group began. A stopped server needs nothing: saving is on again at its next start.
     @discardableResult
-    func resumeSaving(after what: String) async -> Bool {
-        await resumeSavingReply(after: what) != .unconfirmed
-    }
-
-    func resumeSavingReply(after what: String) async -> ResumeReply {
-        guard process != nil, state == .running else { dropIssue(Self.savingOffIssue); dropIssue(Self.savingLeftOffIssue); return .notRunning }
-        // Someone had turned saving off before this backup began. It's left as they had it, and said so (K923).
-        if keepSavingOff {
+    func endSavingPause(_ hold: SavingHold, after what: String) async -> ResumeReply {
+        guard !hold.ended, let group = hold.group else { return .stillHeld }
+        hold.ended = true
+        group.holds = max(0, group.holds - 1)
+        guard group.holds == 0 else { return .stillHeld }
+        if savingGroup === group { savingGroup = nil }
+        guard group.process === process, state == .running else { dropIssue(Self.savingOffIssue); dropIssue(Self.savingLeftOffIssue); return .notRunning }
+        // Someone had turned saving off before this pause began. It's left as they had it, and said so (K923).
+        if group.leftOffByOwner {
             let now = Date()
-            let detail = "Saving was already off when the backup began (typed save-off, or a plugin), so GilaMonster left it off after \(what). While it's off, nothing played since is saved if the server crashes."
+            let detail = "Saving was already off when GilaMonster paused it (typed save-off, or a plugin), so it was left off after \(what). While it's off, nothing played since is saved if the server crashes."
             appendWrapper(detail + " Type save-on in the Console to turn it back on.", level: .warn)
             reportIssue(IssueRecord(
                 id: Self.savingLeftOffIssue, ruleID: "wrapper-saving-left-off", title: "Saving is off", severity: .error, category: "Backups",
@@ -70,8 +106,10 @@ extension ServerController {
             return .leftOff
         }
         for attempt in 1...2 {
-            guard let process, state == .running else { dropIssue(Self.savingOffIssue); return .notRunning }
-            let confirmed = Task { await waitForLine(containingAny: ["automatic saving is now enabled", "saving is already turned on"], timeout: .seconds(20)) }
+            // A new pause began while this one was being ended: it owns saving now.
+            guard savingGroup == nil else { return .stillHeld }
+            guard let process, process === group.process, state == .running else { dropIssue(Self.savingOffIssue); return .notRunning }
+            let confirmed = Task { await waitForLine(exactly: Self.onReplies, timeout: .seconds(20)) }
             await Task.yield()
             process.send("save-on")
             if let line = await confirmed.value {
@@ -93,6 +131,20 @@ extension ServerController {
         return .unconfirmed
     }
 
+    /// The server said saving is on, whoever asked: an issue saying it's off is out of date (K923 review).
+    func noteSavingReply(_ message: String) {
+        guard Self.onReplies.contains(Self.wholeReply(message)) else { return }
+        dropIssue(Self.savingLeftOffIssue)
+        dropIssue(Self.savingOffIssue)
+    }
+
+    /// A console message as the whole-line form the replies are compared in.
+    static func wholeReply(_ message: String) -> String {
+        var text = message.trimmingCharacters(in: .whitespaces).lowercased()
+        if text.hasSuffix(".") { text.removeLast() }
+        return text
+    }
+
     // MARK: The clone (K691, split in two by K923)
 
     struct ClonePlan {
@@ -111,7 +163,8 @@ extension ServerController {
 
     /// Before saving is paused: works out which items need the pause, and makes the marked clone folder. Gives why not
     /// when no clone is possible (another file system, a linked world, nothing to copy): then the caller archives the
-    /// live files with saving paused, as before. Never a full copy, which could fill the Mac's disk.
+    /// live files with saving paused, as before. `cp -c` falls back to a full copy where it can't clone, so a top-level
+    /// item on another disk is caught here; a volume mounted deeper inside an item isn't looked for.
     func prepareClone(scope: BackupScope) async -> (clone: ClonePlan?, whyNot: String?) {
         let items = Backups.items(paths.root, scope: scope)
         guard !items.isEmpty else { return (nil, "there's nothing to copy") }
@@ -130,22 +183,67 @@ extension ServerController {
         return (ClonePlan(folder: folder, plan: plan, stops: stops), nil)
     }
 
-    /// Copies the worlds, with saving paused. Stops at the pause limit, at Quit, or if the server stops part way (its
-    /// stop saves the worlds while they're being copied). Returns the files the server removed mid-copy.
-    func copyHeld(_ clone: ClonePlan, server: ServerProcess, deadline: Date) async throws -> [String] {
+    /// How long cp gets to stop after it's asked at the pause limit, before it's killed. Changed only by the checks.
+    static var pauseKillGrace: TimeInterval = 10
+
+    /// The copy running now, so the pause limit can stop it whatever it's doing.
+    final class RunningCopy: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var abandonedFlag = false
+        var abandoned: Bool { lock.lock(); defer { lock.unlock() }; return abandonedFlag }
+        func started(_ p: Process) {
+            lock.lock(); process = p; let stop = abandonedFlag; lock.unlock()
+            if stop { p.terminate() }
+        }
+        /// Marks the copy abandoned and asks cp to stop, then kills it after `grace` if it hasn't. Not cancellable.
+        func abandon(grace: TimeInterval) {
+            lock.lock(); abandonedFlag = true; let p = process; lock.unlock()
+            p?.terminate()
+            DispatchQueue.global().asyncAfter(deadline: .now() + grace) { [self] in
+                lock.lock(); let q = process; lock.unlock()
+                if let q, q.isRunning { kill(q.processIdentifier, SIGKILL) }
+            }
+        }
+    }
+
+    /// Copies the worlds, with saving paused. Stops at Quit, or if the server stops part way (its stop saves the worlds
+    /// while they're being copied). At the pause limit saving is turned back on at once, whatever cp is doing; cp is
+    /// asked to stop and killed if it hasn't after a grace period, and the copy can only end in `.limit`, so the
+    /// backup is never kept. Returns the files the server removed mid-copy.
+    func copyHeld(_ clone: ClonePlan, hold: SavingHold, server: ServerProcess, deadline: Date) async throws -> [String] {
         let quit = BackupClones.stopCheck(since: clone.stops)
-        let limit = "the pause limit"
-        let stopIf: @Sendable () -> String? = { quit() ?? (Date() > deadline ? limit : nil) }
+        let running = RunningCopy()
+        let grace = Self.pauseKillGrace
+        let limitWatch = Task { @MainActor [weak self] in
+            let wait = deadline.timeIntervalSinceNow
+            if wait > 0 { try? await Task.sleep(for: .milliseconds(Int(wait * 1000))) }
+            guard !Task.isCancelled, let self else { return }
+            running.abandon(grace: grace)
+            await self.endSavingPause(hold, after: "a backup that reached the pause limit")
+        }
+        defer { limitWatch.cancel() }
+        let stopIf: @Sendable () -> String? = { quit() ?? (running.abandoned ? "the pause limit" : nil) }
+        func pastLimit() async -> Bool {
+            guard running.abandoned || Date() >= deadline else { return false }
+            if !running.abandoned { running.abandon(grace: grace) }
+            await endSavingPause(hold, after: "a backup that reached the pause limit")
+            return true
+        }
         var gone: [String] = []
         for item in clone.plan.held {
-            let result = await BackupPause.cloneItem(paths.root.appendingPathComponent(item), to: clone.folder.appendingPathComponent(item), lowPriority: false, stopIf: stopIf)
+            if await pastLimit() { throw CloneStop.limit }
+            let result = await BackupPause.cloneItem(paths.root.appendingPathComponent(item), to: clone.folder.appendingPathComponent(item),
+                                                     lowPriority: false, stopIf: stopIf, onStart: { running.started($0) })
+            if await pastLimit() { throw CloneStop.limit }
             guard state == .running, process === server else { throw CloneStop.serverStopped }
             switch result {
             case .copied(let lost): gone += lost
-            case .stopped(let why): throw why == limit ? CloneStop.limit : CloneStop.quitting
+            case .stopped: throw CloneStop.quitting
             case .failed(let why): throw CloneStop.failed(item: item, why: why)
             }
         }
+        if await pastLimit() { throw CloneStop.limit }
         return gone
     }
 
@@ -168,7 +266,7 @@ extension ServerController {
         switch error as? CloneStop {
         case .limit:
             let minutes = Int((Self.backupPauseLimit / 60).rounded())
-            let detail = "Copying the worlds kept saving paused for \(minutes) minute\(minutes == 1 ? "" : "s"), the most GilaMonster allows, so the backup was stopped and \(keepSavingOff ? "saving left off, as it was before" : "saving turned back on"). No backup was made this time."
+            let detail = "Copying the worlds kept saving paused for \(minutes) minute\(minutes == 1 ? "" : "s"), the most GilaMonster allows, so the backup was stopped and saving was put back as it was before. No backup was made this time."
             let now = Date()
             reportIssue(IssueRecord(
                 id: Self.pauseLimitIssue, ruleID: "wrapper-backup-pause-limit", title: "A backup was stopped so the world keeps saving", severity: .error, category: "Backups",
