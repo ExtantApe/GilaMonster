@@ -5,6 +5,7 @@ import ImageIO
 //                                      stand-in jar (compiled here if a JDK is available). No Minecraft, no TCP
 //                                      port and no heap over 512 MB, so it needs no test-server lock. It audits
 //                                      itself for that at the end (LockExemptionChecks.swift).
+//   ... --backup-pause                 Only the K923 backup pause checks, offline and on the stand-in jar. No TCP port.
 //   ... --with-ports                   Only the checks that listen on a real TCP port on 127.0.0.1: serving packs,
 //                                      the players' page, the map gateway, the status ping and the port check.
 //                                      Take the test-server lock first, as for every flag below that boots Paper.
@@ -277,6 +278,7 @@ if CommandLine.arguments.contains("--connections") {
     controlLookChecks()
     stopLogChecks()
     backupCloneChecks()
+    await backupPausePlanChecks()
     drillCopyChecks()
     quitReasonChecks()
     await sessionAccessChecks()
@@ -317,6 +319,21 @@ if CommandLine.arguments.contains("--connections") {
     }
     printPortSkips()
     print(failures.isEmpty ? "\(passed) passed" : "\(failures.count) FAILED:\n" + failures.joined(separator: "\n"))
+    exit(failures.isEmpty ? 0 : 1)
+}
+
+// ... --backup-pause  Only the K923 backup pause checks: offline, then on a stand-in server (needs a JDK). No TCP port.
+if CommandLine.arguments.contains("--backup-pause") {
+    await backupPausePlanChecks()
+    if let jdk = await JavaManager.discover().first(where: { FileManager.default.isExecutableFile(atPath: URL(fileURLWithPath: $0.path).deletingLastPathComponent().appendingPathComponent("javac").path) }) {
+        let jar = folder("pause-jar").appendingPathComponent("standin.jar")
+        do { try await buildStandIn(jdk: jdk, into: jar) } catch { failures.append("stand-in: \(error)") }
+        await backupPauseLifecycle(jar: jar, jdk: jdk)
+    } else { print("  skipped the stand-in part: no JDK found") }
+    ProcessWatch.shared.killLeftovers()
+    cleanUpScratch()
+    print("\n\(passed) passed, \(failures.count) failed")
+    for failure in failures { print("  - \(failure)") }
     exit(failures.isEmpty ? 0 : 1)
 }
 
@@ -4224,6 +4241,8 @@ func localAddresses() -> [String] {
         // Backup drills that outlive the app (K813), once both ports are free again.
         if s.state.isLive { s.stop(by: .app("for a check")); _ = await until(60) { !s.state.isLive } }
         await drillCopyLifecycle(jar: root.appendingPathComponent("standin.jar"), jdk: jdk)
+        // What a backup copies with saving paused, and what after (K923).
+        await backupPauseLifecycle(jar: root.appendingPathComponent("standin.jar"), jdk: jdk)
     } catch { failures.append("lifecycle: \(error)") }
 }
 
@@ -4239,6 +4258,7 @@ func buildStandIn(jdk: JavaRuntime, into jar: URL) async throws {
     import java.io.*; import java.net.*; import java.nio.file.*; import java.util.*;
     public class StandIn {
       static String pending = "";
+      static boolean saving = true;
       static void log(String level, String text) { System.out.println("[12:00:00 " + level + "]: " + text); System.out.flush(); }
     \#(StandInPorts.java)
       public static void main(String[] args) throws Exception {
@@ -4263,8 +4283,20 @@ func buildStandIn(jdk: JavaRuntime, into jar: URL) async throws {
         while ((line = reader.readLine()) != null) {
           switch (line.split(" ")[0]) {
             case "list" -> log("INFO", "There are 0 of a max of 20 players online:");
-            case "save-off" -> log("INFO", "Automatic saving is now disabled");
-            case "save-on" -> { if (!new File("ignore-save-on").exists()) log("INFO", "Automatic saving is now enabled"); }
+            // Answers as the game does, by whether saving was on (K923). turn-on-after-off plays something else turning it
+            // back on mid-backup; mark-save-on names folders to write a late file into at save-on, before answering.
+            case "save-off" -> {
+              log("INFO", saving ? "Automatic saving is now disabled" : "Saving is already turned off");
+              saving = new File("turn-on-after-off").exists();
+            }
+            case "save-on" -> {
+              boolean was = saving;
+              saving = true;
+              if (new File("mark-save-on").exists()) for (var dir : Files.readAllLines(Path.of("mark-save-on"))) {
+                if (!dir.isBlank()) { Files.createDirectories(Path.of(dir)); Files.writeString(Path.of(dir, "late-save-on.txt"), "written at save-on"); }
+              }
+              if (!new File("ignore-save-on").exists()) log("INFO", was ? "Saving is already turned on" : "Automatic saving is now enabled");
+            }
             case "save-all" -> { log("INFO", "Saving the game (this may take a moment!)"); log("INFO", "Saved the game"); }
             case "say" -> log("INFO", "[Server] " + line.substring(4));
             case "join" -> log("INFO", "Steve joined the game");
@@ -5037,6 +5069,7 @@ func makePack(_ name: String, _ files: [String: String], inside: String? = nil) 
     controlLookChecks()
     stopLogChecks()
     backupCloneChecks()
+    await backupPausePlanChecks()
     drillCopyChecks()
     quitReasonChecks()
     await sessionAccessChecks()
