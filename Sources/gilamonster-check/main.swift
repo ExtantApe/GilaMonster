@@ -4295,7 +4295,9 @@ func buildStandIn(jdk: JavaRuntime, into jar: URL) async throws {
               if (new File("mark-save-on").exists()) for (var dir : Files.readAllLines(Path.of("mark-save-on"))) {
                 if (!dir.isBlank()) { Files.createDirectories(Path.of(dir)); Files.writeString(Path.of(dir, "late-save-on.txt"), "written at save-on"); }
               }
-              if (!new File("ignore-save-on").exists()) log("INFO", was ? "Saving is already turned on" : "Automatic saving is now enabled");
+              // echo-save-on plays a broadcast that only quotes the reply, in place of the reply itself (K923 review).
+              if (new File("echo-save-on").exists()) log("INFO", "[Server] Automatic saving is now enabled");
+              else if (!new File("ignore-save-on").exists()) log("INFO", was ? "Saving is already turned on" : "Automatic saving is now enabled");
             }
             case "save-all" -> { log("INFO", "Saving the game (this may take a moment!)"); log("INFO", "Saved the game"); }
             case "say" -> log("INFO", "[Server] " + line.substring(4));

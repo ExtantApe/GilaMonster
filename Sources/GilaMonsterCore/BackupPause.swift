@@ -14,6 +14,7 @@ import Foundation
 /// Fails closed: a folder counts as a world when it holds anything a world has (level.dat, a region folder, 26.x's
 /// dimensions folder, the nether or end folders, region files, Paper's per-world config, Bukkit's uid.dat) within four
 /// levels, when bukkit.yml names it as the world container, or when it can't be looked through in full to that depth.
+/// Past four levels, a `session.lock` (in every world Paper has open) also counts, as far as the entry budget goes.
 /// Only a folder looked through and found to have none of those is copied after saving is back on.
 public enum BackupPause {
     public struct Plan: Equatable, Sendable {
@@ -63,6 +64,23 @@ public enum BackupPause {
         return .none
     }
 
+    /// A deeper look for a loaded world, past `markerDepth`: Paper keeps `session.lock` in every world it has open.
+    /// Best effort within `budget` entries; running out isn't taken as a world (the four-level look is the one that
+    /// fails closed), so a folder of map tiles is still copied after saving is back on.
+    static func deepSessionLock(in folder: URL, budget: Int = 200_000) -> String? {
+        guard let walk = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil, options: [], errorHandler: { _, _ in true }) else { return nil }
+        var seen = 0
+        let base = folder.path.count + 1
+        while let url = walk.nextObject() as? URL {
+            seen += 1
+            if seen > budget { return nil }
+            if url.lastPathComponent == "session.lock" {
+                return folder.lastPathComponent + "/" + String(url.path.dropFirst(min(base, url.path.count)))
+            }
+        }
+        return nil
+    }
+
     /// The world container from bukkit.yml (`settings: world-container: <folder>`), as the top-level item it lives in.
     static func worldContainer(_ root: URL) -> String? {
         guard let text = try? String(contentsOf: root.appendingPathComponent("bukkit.yml"), encoding: .utf8) else { return nil }
@@ -73,7 +91,8 @@ public enum BackupPause {
             if let hash = value.firstIndex(of: "#") { value = value[..<hash].trimmingCharacters(in: .whitespaces) }
             value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
             guard !value.isEmpty, !value.hasPrefix("/") else { return nil }
-            return value.split(separator: "/").first.map(String.init).flatMap { $0 == "." ? nil : $0 }
+            // `./realms` and `realms/` name the same folder; `.` alone is the server folder itself.
+            return value.split(separator: "/").map(String.init).first { $0 != "." }
         }
         return nil
     }
@@ -94,7 +113,12 @@ public enum BackupPause {
             case S_IFDIR:
                 if known.contains(item) { worlds.append(item); continue }
                 switch worldMarker(in: url, budget: budget) {
-                case .none: plan.after.append(item)
+                case .none:
+                    if let lock = deepSessionLock(in: url, budget: budget) {
+                        worlds.append(item); plan.why[item] = "it might hold a world (\(lock))"
+                    } else {
+                        plan.after.append(item)
+                    }
                 case .marker(let path): worlds.append(item); plan.why[item] = "it might hold a world (\(path))"
                 case .undecided(let why): worlds.append(item); plan.why[item] = "it couldn't be checked for a world: \(why)"
                 }
@@ -162,13 +186,22 @@ public enum BackupPause {
     /// Any other complaint fails the item, so a backup is never quietly missing files.
     /// `lowPriority: false` for the worlds: they're copied while saving is paused, and macOS slows utility work's disk
     /// use (about half the speed, measured on 20,000 made-up files), which would lengthen the pause.
-    public static func cloneItem(_ source: URL, to destination: URL, lowPriority: Bool = true, stopIf: (@Sendable () -> String?)? = nil) async -> ItemResult {
+    /// The copy tool. Changed only by the checks, to play a cp that misbehaves.
+    nonisolated(unsafe) static var copyTool = "/bin/cp"
+
+    public static func cloneItem(_ source: URL, to destination: URL, lowPriority: Bool = true, stopIf: (@Sendable () -> String?)? = nil,
+                                 onStart: (@Sendable (Process) -> Void)? = nil) async -> ItemResult {
         if let why = stopIf?() { return .stopped(why) }
-        guard let result = try? await Tool.run("/bin/cp", ["-cR", source.path, destination.path], lowPriority: lowPriority, stopIf: stopIf) else {
+        guard let result = try? await Tool.run(copyTool, ["-cR", source.path, destination.path], lowPriority: lowPriority, stopIf: stopIf, onStart: onStart) else {
             return .failed("cp couldn't be started")
         }
         if let why = result.stoppedBecause { return .stopped(why) }
         if result.ok { return .copied(gone: []) }
+        // Only cp finishing on its own, with the status it gives for files it couldn't copy, can mean "some vanished".
+        // Killed, stopped or cut off at the output cap, it may have stopped anywhere (K923 review).
+        guard result.exitedNormally, result.code == 1 else {
+            return .failed(result.exitedNormally ? "cp stopped with code \(result.code)" : "cp was stopped part way (signal \(result.code))")
+        }
         guard let paths = vanished(stderr: result.err, source: source.path), !paths.isEmpty else {
             return .failed(result.err.isEmpty ? "cp stopped with code \(result.code)" : String(result.err.prefix(300)))
         }
@@ -188,11 +221,11 @@ public enum BackupPause {
                 return .failed("\(path) changed while being copied, and couldn't be copied again")
             }
             if let why = stopIf?() { return .stopped(why) }
-            let again = try? await Tool.run("/bin/cp", ["-cR", path, target], lowPriority: lowPriority, stopIf: stopIf)
+            let again = try? await Tool.run(copyTool, ["-cR", path, target], lowPriority: lowPriority, stopIf: stopIf)
             if let why = again?.stoppedBecause { return .stopped(why) }
             if again?.ok == true { continue }
             // Gone again in the moment between looking and copying: the server removed it after all.
-            if lstat(path, &info) != 0, let err = again?.err, vanished(stderr: err, source: path) != nil { gone.append(path); continue }
+            if lstat(path, &info) != 0, let again, again.exitedNormally, again.code == 1, vanished(stderr: again.err, source: path) != nil { gone.append(path); continue }
             return .failed("\(path) changed while being copied, and copying it again failed: \(again?.err.prefix(200) ?? "")")
         }
         return .copied(gone: gone)
