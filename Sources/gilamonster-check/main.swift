@@ -4320,7 +4320,13 @@ func buildStandIn(jdk: JavaRuntime, into jar: URL) async throws {
               if (new File("echo-save-on").exists()) log("INFO", "[Server] Automatic saving is now enabled");
               else if (!new File("ignore-save-on").exists()) log("INFO", was ? "Saving is already turned on" : "Automatic saving is now enabled");
             }
-            case "save-all" -> { log("INFO", "Saving the game (this may take a moment!)"); log("INFO", "Saved the game"); }
+            // slow-flush takes 3 seconds over the flush; crash-on-flush dies part way, as a server can (K923 review).
+            case "save-all" -> {
+              log("INFO", "Saving the game (this may take a moment!)");
+              if (new File("crash-on-flush").exists()) { log("ERROR", "Exception in server tick loop"); System.exit(3); }
+              if (new File("slow-flush").exists()) Thread.sleep(3000);
+              log("INFO", "Saved the game");
+            }
             case "say" -> log("INFO", "[Server] " + line.substring(4));
             case "join" -> log("INFO", "Steve joined the game");
             case "leave" -> log("INFO", "Steve left the game");
