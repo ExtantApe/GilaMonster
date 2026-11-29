@@ -30,8 +30,12 @@ extension ServerController {
         let process: ServerProcess
         var holds = 0
         /// Saving was already off when this group began, by the owner's or a plugin's choice. Belongs to this group
-        /// only, so it never outlives the pause it was found in.
+        /// only, so it never outlives the pause it was found in. Set by `ready`.
         var leftOffByOwner = false
+        /// The group's save-off and flush, started by its first copy and awaited by every copy that joins, and by the
+        /// end of the group before save-on: true when the flush was confirmed. Not tied to any one copy, so a copy that
+        /// fails or is stopped doesn't cut it short.
+        var ready: Task<Bool, Never>?
         init(process: ServerProcess) { self.process = process }
     }
 
@@ -44,30 +48,43 @@ extension ServerController {
         init(group: SavingGroup?, first: Bool) { self.group = group; self.first = first; ended = group == nil }
     }
 
-    /// Pauses saving for a copy. The first copy sends save-off and a flush and notes whether saving was already off.
-    /// A copy that starts while another of GilaMonster's copies already has saving paused joins it and sends nothing:
-    /// "already off" then is GilaMonster's own pause, and a second flush would change files the first copy is reading.
-    /// `saved` is false only when the first copy's flush wasn't confirmed. A stopped server gets an ended hold.
+    /// The longest the flush may take to be confirmed.
+    static var flushTimeout: Duration = .seconds(120)
+
+    /// Pauses saving for a copy, and returns only once the server has stopped saving and its flush is done (or timed
+    /// out), so nothing is copied while the world is still being written. The first copy sends save-off and a flush
+    /// and notes whether saving was already off. A copy that starts while another of GilaMonster's copies already has
+    /// saving paused joins it, sends nothing, and waits for the same flush, with its real result: "already off" then is
+    /// GilaMonster's own pause, and a second flush would change files the first copy is reading. `saved` is false when
+    /// the flush wasn't confirmed or the server stopped meanwhile. A stopped server gets an ended hold.
     func beginSavingPause() async -> (hold: SavingHold, saved: Bool) {
         guard let process, state == .running else { return (SavingHold(group: nil, first: false), false) }
         if let group = savingGroup, group.process === process {
             group.holds += 1
-            return (SavingHold(group: group, first: false), true)
+            let hold = SavingHold(group: group, first: false)
+            let saved = await group.ready?.value ?? false
+            return (hold, saved && self.process === process && state == .running)
         }
         let group = SavingGroup(process: process)
         group.holds = 1
         savingGroup = group
         let hold = SavingHold(group: group, first: true)
-        let reply = Task { await waitForLine(exactly: Self.offReplies, timeout: .seconds(20)) }
-        await Task.yield()
-        process.send("save-off")
-        let saved = Task { await waitForLine(exactly: Self.savedReplies, timeout: .seconds(120)) }
-        await Task.yield()
-        process.send("save-all flush")
-        let wasOff = await reply.value?.lowercased().contains("already") == true
-        // Off already, and not because an earlier pause of ours couldn't turn it back on: left as it was found.
-        group.leftOffByOwner = wasOff && !issues.contains { $0.id == Self.savingOffIssue }
-        return (hold, await saved.value != nil)
+        let offTimeout = Duration.seconds(20), flushTimeout = Self.flushTimeout
+        group.ready = Task { @MainActor [weak self] () -> Bool in
+            guard let self else { return false }
+            let reply = Task { await self.waitForLine(exactly: Self.offReplies, timeout: offTimeout) }
+            await Task.yield()
+            process.send("save-off")
+            let saved = Task { await self.waitForLine(exactly: Self.savedReplies, timeout: flushTimeout) }
+            await Task.yield()
+            process.send("save-all flush")
+            let wasOff = await reply.value?.lowercased().contains("already") == true
+            // Off already, and not because an earlier pause of ours couldn't turn it back on: left as it was found.
+            group.leftOffByOwner = wasOff && !self.issues.contains { $0.id == Self.savingOffIssue }
+            return await saved.value != nil
+        }
+        let saved = await group.ready?.value ?? false
+        return (hold, saved && self.process === process && state == .running)
     }
 
     enum ResumeReply: Equatable {
@@ -82,19 +99,29 @@ extension ServerController {
         case notRunning
     }
 
-    /// Ends one copy's share of a pause. The last share ends the group, and then saving is turned back on and
-    /// confirmed (tried twice, then an issue that stays until a later confirmed resume), or left off when it was off
-    /// before the group began. A stopped server needs nothing: saving is on again at its next start.
+    /// Ends one copy's share of a pause. The last share ends the group: after the group's save-off and flush have
+    /// finished (save-on never overtakes them), saving is turned back on and confirmed (tried twice, then an issue that
+    /// stays until a later confirmed resume), or left off when it was off before the group began. Until save-on is
+    /// sent, a copy that starts joins this group again, and ending is left to it. A stopped server needs nothing:
+    /// saving is on again at its next start.
     @discardableResult
     func endSavingPause(_ hold: SavingHold, after what: String) async -> ResumeReply {
         guard !hold.ended, let group = hold.group else { return .stillHeld }
         hold.ended = true
         group.holds = max(0, group.holds - 1)
         guard group.holds == 0 else { return .stillHeld }
-        if savingGroup === group { savingGroup = nil }
-        guard group.process === process, state == .running else { dropIssue(Self.savingOffIssue); dropIssue(Self.savingLeftOffIssue); return .notRunning }
+        _ = await group.ready?.value
+        // A copy joined while the flush finished: it ends the group now.
+        guard group.holds == 0 else { return .stillHeld }
+        guard group.process === process, state == .running else {
+            if savingGroup === group { savingGroup = nil }
+            // A share from before a restart says nothing about the new process's issues.
+            if process == nil { dropIssue(Self.savingOffIssue); dropIssue(Self.savingLeftOffIssue) }
+            return .notRunning
+        }
         // Someone had turned saving off before this pause began. It's left as they had it, and said so (K923).
         if group.leftOffByOwner {
+            if savingGroup === group { savingGroup = nil }
             let now = Date()
             let detail = "Saving was already off when GilaMonster paused it (typed save-off, or a plugin), so it was left off after \(what). While it's off, nothing played since is saved if the server crashes."
             appendWrapper(detail + " Type save-on in the Console to turn it back on.", level: .warn)
@@ -106,11 +133,23 @@ extension ServerController {
             return .leftOff
         }
         for attempt in 1...2 {
-            // A new pause began while this one was being ended: it owns saving now.
-            guard savingGroup == nil else { return .stillHeld }
-            guard let process, process === group.process, state == .running else { dropIssue(Self.savingOffIssue); return .notRunning }
             let confirmed = Task { await waitForLine(exactly: Self.onReplies, timeout: .seconds(20)) }
             await Task.yield()
+            // Checked with no wait between this and the send: a copy that joined meanwhile ends the group itself, and a
+            // new group's save-off is never overtaken by this save-on.
+            let current = savingGroup
+            if attempt == 1 {
+                guard current === group || current == nil, group.holds == 0 else { return .stillHeld }
+            } else {
+                guard current == nil else { return .stillHeld }
+            }
+            guard let process, process === group.process, state == .running else {
+                if current === group { savingGroup = nil }
+                if self.process == nil { dropIssue(Self.savingOffIssue) }
+                return .notRunning
+            }
+            // From here a copy that starts begins a new group, whose save-off comes after this save-on.
+            if current === group { savingGroup = nil }
             process.send("save-on")
             if let line = await confirmed.value {
                 dropIssue(Self.savingOffIssue)
@@ -266,7 +305,10 @@ extension ServerController {
         switch error as? CloneStop {
         case .limit:
             let minutes = Int((Self.backupPauseLimit / 60).rounded())
-            let detail = "Copying the worlds kept saving paused for \(minutes) minute\(minutes == 1 ? "" : "s"), the most GilaMonster allows, so the backup was stopped and saving was put back as it was before. No backup was made this time."
+            // Another of GilaMonster's copies may still hold the pause this backup joined: then saving stays off until it ends.
+            let shared = savingGroup.map { $0.process === process && $0.holds > 0 } ?? false
+            let after = shared ? "saving stays paused until GilaMonster's other copy of this server finishes, which then turns it back on" : "saving was put back as it was before the backup"
+            let detail = "Copying the worlds kept saving paused for \(minutes) minute\(minutes == 1 ? "" : "s"), the most GilaMonster allows, so the backup was stopped and \(after). No backup was made this time."
             let now = Date()
             reportIssue(IssueRecord(
                 id: Self.pauseLimitIssue, ruleID: "wrapper-backup-pause-limit", title: "A backup was stopped so the world keeps saving", severity: .error, category: "Backups",

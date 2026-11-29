@@ -271,6 +271,67 @@ import Foundation
         try? fm.removeItem(at: many)
         try? fm.removeItem(at: labFolder)
 
+        section("Backup pause (K923): a copy that joins a pause waits for the flush, with its real result")
+        write("x", root.appendingPathComponent("slow-flush"))
+        start = c.console.count
+        let firstShare = Task { @MainActor in await c.beginSavingPause() }
+        while c.savingGroup == nil { await Task.yield() }
+        let joinedAt = Date()
+        let joiner = await c.beginSavingPause()
+        let joinerWaited = Date().timeIntervalSince(joinedAt)
+        let flushedBefore = sinceLines(start).contains { $0.contains("saved the game") }
+        let firstResult = await firstShare.value
+        try? fm.removeItem(at: root.appendingPathComponent("slow-flush"))
+        check(flushedBefore, "the joining copy returned only after \"Saved the game\" (waited \(String(format: "%.1f", joinerWaited)) s)")
+        check(joiner.saved && firstResult.saved, "both copies see the flush confirmed")
+        start = c.console.count
+        await c.endSavingPause(joiner.hold, after: "a check")
+        check(!sinceLines(start).contains { $0.contains("automatic saving is now enabled") }, "the first copy to end leaves saving paused for the other")
+        await c.endSavingPause(firstResult.hold, after: "a check")
+        check(sinceLines(start).contains { $0.contains("automatic saving is now enabled") }, "the last copy to end turns saving back on")
+
+        section("Backup pause (K923): a copy that joins sees a flush that failed")
+        write("x", root.appendingPathComponent("crash-on-flush"))
+        let crashFirst = Task { @MainActor in await c.beginSavingPause() }
+        while c.savingGroup == nil { await Task.yield() }
+        let crashJoiner = await c.beginSavingPause()
+        let crashResult = await crashFirst.value
+        try? fm.removeItem(at: root.appendingPathComponent("crash-on-flush"))
+        check(!crashJoiner.saved, "the joining copy is told the flush wasn't confirmed")
+        check(!crashResult.saved, "and so is the first")
+        await c.endSavingPause(crashJoiner.hold, after: "a check")
+        await c.endSavingPause(crashResult.hold, after: "a check")
+        await checkUntil(30, "the stand-in that died during the flush has stopped") { !c.state.isLive }
+        await c.start()
+        await checkUntil(30, "the stand-in is running again") { c.state == .running }
+
+        section("Backup pause (K923): a share from before a restart leaves the new process's issues alone")
+        let oldShare = await c.beginSavingPause()
+        c.stop(by: .app("for a check"))
+        await checkUntil(30, "the stand-in stopped") { !c.state.isLive }
+        await c.start()
+        await checkUntil(30, "the stand-in is running again") { c.state == .running }
+        write("x", root.appendingPathComponent("ignore-save-on"))
+        _ = try? await c.backupNow(trigger: "manual", scope: .worlds)
+        try? fm.removeItem(at: root.appendingPathComponent("ignore-save-on"))
+        check(c.issues.contains { $0.id == "wrapper:saving-off" }, "the new process's unconfirmed save-on is an issue")
+        await c.endSavingPause(oldShare.hold, after: "a check")
+        check(c.issues.contains { $0.id == "wrapper:saving-off" }, "ending the share from before the restart doesn't clear it")
+        start = c.console.count
+        c.send("save-on")
+        await checkUntil(10, "saving is back on") { sinceLines(start).contains { $0.contains("saving is") } }
+
+        section("Backup pause (K923): a backup that joined another copy's pause says so at its limit")
+        let labShare = await c.beginSavingPause()
+        ServerController.backupPauseLimit = 0
+        var limitMessage = ""
+        do { _ = try await c.backupNow(trigger: "manual", scope: .worlds) } catch { limitMessage = error.localizedDescription }
+        ServerController.backupPauseLimit = 600
+        check(limitMessage.contains("other copy"), "the error says saving stays paused for the other copy: \(limitMessage)")
+        start = c.console.count
+        await c.endSavingPause(labShare.hold, after: "a check")
+        check(sinceLines(start).contains { $0.contains("automatic saving is now enabled") }, "and the other copy turns it back on when it ends")
+
         section("Backup pause (K923): a copy that fails after save-on makes no backup, and saving stays on")
         let locked = root.appendingPathComponent("bluemap/web/maps/world/tiles/0/x0/locked.png")
         write("unreadable", locked)
