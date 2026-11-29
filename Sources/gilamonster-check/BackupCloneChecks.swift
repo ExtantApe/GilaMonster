@@ -103,7 +103,7 @@ import Foundation
     let core = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("GilaMonsterCore")
     let saving = (try? String(contentsOf: core.appendingPathComponent("ServerController+Saving.swift"), encoding: .utf8)) ?? ""
     check(saving.contains("BackupClones.folder(besideServer: paths.root)") && saving.contains("BackupClones.newName(forServer: paths.root)"), "a backup's clone is made where the sweep looks, with the name it knows")
-    check(saving.contains("guard BackupClones.mark(folder) else { Self.removeClone(folder); return nil }") && saving.contains("BackupClones.unmark(folder)"), "each new clone is marked before anything is copied, and the mark goes with it")
+    check(saving.contains("guard BackupClones.mark(folder) else { Self.removeClone(folder); return (nil, \"the clone's mark couldn't be written\") }") && saving.contains("BackupClones.unmark(folder)"), "each new clone is marked before anything is copied, and the mark goes with it")
     let model = (try? String(contentsOf: core.deletingLastPathComponent().appendingPathComponent("GilaMonster/AppModel.swift"), encoding: .utf8)) ?? ""
     check(model.contains("BackupClones.sweep(besideServers: servers.map(\\.paths.root), serversFolder: AppPaths.servers, backupRunning: Backups.writing || Self.anotherCopyIsRunning)"), "the app sweeps at launch, and not while a backup or another copy of the app runs")
     check(model.contains("Self.cloneLog.notice"), "and logs what it removed")

@@ -161,6 +161,8 @@ public final class ServerController: Identifiable {
     private var waiters: [(needles: [String], resume: (String?) -> Void)] = []
     private var ticker: Task<Void, Never>?
     private var backingUp = false
+    /// Saving was already off when this backup began, so it's left off at the end (K923).
+    var keepSavingOff = false
     private var startedStopWhileStarting = false
     private var sleepAssertion: NSObjectProtocol?
     private var pendingRestorePoint: BackupRecord?
@@ -1840,30 +1842,71 @@ public final class ServerController: Identifiable {
         let previousActivity = activity
         setActivity("Backing up…")
         defer { setActivity(previousActivity) }
-        // K691: saving is paused only while the files are cloned, then turned back on and confirmed. The archive is made
-        // from the clone. When a clone isn't possible, the live files are archived with saving paused, and it's turned
-        // back on, and confirmed, however the backup ends.
+        // K691, K923: saving is paused only while the worlds are cloned, then turned back on and confirmed, and only then
+        // is everything else cloned. The archive is made from the clone. When a clone isn't possible, the live files are
+        // archived with saving paused, and it's turned back on, and confirmed, however the backup ends.
+        let effectiveScope = scope ?? profile.backup.scope
+        keepSavingOff = false
         var savingPaused = false
         var clone: URL?
-        if state == .running, process != nil {
-            savingPaused = true
-            if await !pauseSaving() { appendWrapper("The server didn't confirm its save in time. Backing up anyway.", level: .warn) }
-            clone = await cloneForBackup(scope: scope ?? profile.backup.scope)
-            if clone != nil {
-                await resumeSaving(after: "cloning the files for a backup")
-                savingPaused = false
-            } else {
-                appendWrapper("The files couldn't be cloned, so saving stays paused while the backup is made.", level: .info)
-            }
-        }
+        var notes: [String] = []
+        // Before anything that can throw, so every way out removes the clone and turns saving back on.
         defer {
             if let clone { Self.removeClone(clone) }
             if savingPaused { Task { await self.resumeSaving(after: "a backup") } }
         }
+        if state == .running, let server = process {
+            // The slow looking is done before saving is paused.
+            let prepared = await prepareClone(scope: effectiveScope)
+            clone = prepared.clone?.folder
+            savingPaused = true
+            let pausedAt = Date()
+            let paused = await pauseSaving()
+            if !paused.saved { appendWrapper("The server didn't confirm its save in time. Backing up anyway.", level: .warn) }
+            // Off already, and not by an earlier backup of ours that couldn't turn it back on: left as it was found.
+            keepSavingOff = paused.wasOff && !issues.contains { $0.id == Self.savingOffIssue }
+            if let prepared = prepared.clone {
+                let plan = prepared.plan
+                var gone: [String]
+                do {
+                    gone = try await copyHeld(prepared, server: server, deadline: pausedAt.addingTimeInterval(Self.backupPauseLimit))
+                } catch {
+                    savingPaused = false
+                    await resumeSaving(after: "a backup that was stopped")
+                    throw heldStopError(error)
+                }
+                let reply = await resumeSavingReply(after: "copying the worlds for a backup")
+                savingPaused = false
+                dropIssue(Self.pauseLimitIssue)
+                let seconds = Int(Date().timeIntervalSince(pausedAt).rounded())
+                let files = plan.held.count - plan.worlds.count
+                appendWrapper("Saving was paused for \(seconds) s while \(plan.worlds.count) world folder\(plan.worlds.count == 1 ? "" : "s") and \(files) file\(files == 1 ? "" : "s") were copied."
+                              + (plan.after.isEmpty ? "" : " Copying the other \(plan.after.count) item\(plan.after.count == 1 ? "" : "s") now, with saving on."), level: .info)
+                let careful = plan.why.keys.sorted().map { "\($0) (\(plan.why[$0]!))" }
+                if !careful.isEmpty { appendWrapper("Copied with saving paused, to be safe: \(careful.joined(separator: "; ")).", level: .info) }
+                if reply == .alreadyOn {
+                    notes.append("Saving was turned back on by something else while the worlds were being copied, so they may not match each other exactly.")
+                    appendWrapper("Something turned saving back on while the worlds were being copied. The backup is kept, with a note.", level: .warn)
+                }
+                do { gone += try await copyAfter(prepared) } catch {
+                    if case .failed(let item, let why)? = error as? CloneStop {
+                        throw AppError("The worlds were copied, but \(item) couldn't be, so no backup was made. \(why)")
+                    }
+                    throw heldStopError(error)
+                }
+                if !gone.isEmpty {
+                    let shown = gone.prefix(3).map { FileOps.relative(URL(fileURLWithPath: $0), to: paths.root) }.joined(separator: ", ")
+                    let line = "\(gone.count) file\(gone.count == 1 ? " was" : "s were") removed by the server while being copied, so \(gone.count == 1 ? "it isn't" : "they aren't") in this backup: \(shown)\(gone.count > 3 ? " and others" : "")."
+                    appendWrapper(line, level: .info)
+                    notes.append(line)
+                }
+            } else {
+                appendWrapper("The files can't be cloned (\(prepared.whyNot ?? "unknown")), so saving stays paused while the backup is made.", level: .info)
+            }
+        }
         var into: URL?
         // Drive caps (D213): each place is checked against its drive's cap, after what could be removed to make room.
         sweepLeftoverPartials()
-        let effectiveScope = scope ?? profile.backup.scope
         let sourceBytes = Backups.items(paths.root, scope: effectiveScope).reduce(Int64(0)) { $0 + FileOps.directorySize(paths.root.appendingPathComponent($1).resolvingSymlinksInPath()) }
         let everything = Backups.listAll(profile)
         let estimate = BackupCaps.estimate(records: everything, scope: effectiveScope, sourceBytes: sourceBytes)
@@ -1931,7 +1974,8 @@ public final class ServerController: Identifiable {
         }
         // For progress: the last backup of this kind, or half the files' size when there's none (worlds compress about that much).
         let expectedSize = everything.filter { $0.scope == effectiveScope }.max(by: BackupCaps.older)?.size ?? sourceBytes / 2
-        var record = try await Backups.create(profile, root: clone ?? paths.root, trigger: trigger, scope: scope, into: into, alsoStopIf: capWatch, expected: expectedSize)
+        var record = try await Backups.create(profile, root: clone ?? paths.root, trigger: trigger, scope: scope, into: into, alsoStopIf: capWatch, expected: expectedSize,
+                                            note: notes.isEmpty ? nil : notes.joined(separator: " "))
         if savingPaused {
             await resumeSaving(after: "a backup")
             savingPaused = false

@@ -47,6 +47,26 @@ public enum BackupClones {
         if kind(m) == S_IFREG { try? FileManager.default.removeItem(at: m) }
     }
 
+    // MARK: Stopping copies at quit (K923)
+
+    final class Stops: @unchecked Sendable {
+        let lock = NSLock()
+        var count = 0
+    }
+    static let stops = Stops()
+
+    /// How many times copies have been told to stop. A backup notes it before it starts copying, and stops when it changes.
+    public static var stopCount: Int { stops.lock.lock(); defer { stops.lock.unlock() }; return stops.count }
+
+    /// Stops every backup's clone copy at its next check, for Quit (called from `Backups.cancelInFlight`). The backup
+    /// then fails and removes its clone; one cut off harder is left marked, for the launch sweep.
+    public static func stopCopies() { stops.lock.lock(); stops.count += 1; stops.lock.unlock() }
+
+    /// A `stopIf` for a clone copy that stops when Quit asks, after `started`.
+    public static func stopCheck(since started: Int) -> @Sendable () -> String? {
+        { stopCount != started ? "GilaMonster is quitting." : nil }
+    }
+
     public struct Sweep: Equatable, Sendable {
         /// Names of the clone folders that were removed.
         public var removed: [String] = []
