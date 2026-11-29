@@ -165,6 +165,8 @@ public enum Backups {
     /// and a partial left behind takes space (one was 47 GB, 2026-11-15). Waits up to `wait` seconds for tar to stop.
     @discardableResult
     public static func cancelInFlight(wait: TimeInterval = 5) -> [URL] {
+        // A backup still cloning its files has no tar yet: its copy stops too (K923).
+        BackupClones.stopCopies()
         let jobs = inFlight.with { j -> [Job] in let all = Array(j.values); j = [:]; return all }
         for job in jobs { job.process?.terminate() }
         let deadline = Date().addingTimeInterval(wait)
@@ -177,7 +179,7 @@ public enum Backups {
     }
 
     public static func create(_ profile: ServerProfile, root: URL, trigger: String, scope: BackupScope? = nil, into folder: URL? = nil,
-                              alsoStopIf: (@Sendable () -> String?)? = nil, expected: Int64 = 0) async throws -> BackupRecord {
+                              alsoStopIf: (@Sendable () -> String?)? = nil, expected: Int64 = 0, note: String? = nil) async throws -> BackupRecord {
         let scope = scope ?? profile.backup.scope
         let dest = folder ?? destination(profile)
         let items = withoutDestination(items(root, scope: scope), root: root, destination: dest)
@@ -237,6 +239,7 @@ public enum Backups {
             guard verify.ok else { throw AppError("The backup failed: \(result.err.prefix(300))") }
             warning = [warning, "Some files changed while being copied."].compactMap { $0 }.joined(separator: " ")
         }
+        if let note { warning = [warning, note].compactMap { $0 }.joined(separator: " ") }
         try FileOps.move(partial, to: archive)
         let record = BackupRecord(
             fileName: archive.lastPathComponent, date: date, size: FileOps.size(archive), scope: scope, trigger: trigger,
