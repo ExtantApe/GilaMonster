@@ -275,12 +275,16 @@ public struct ExpectedHashes: Codable, Equatable, Sendable {
 // MARK: - Running tools
 
 public struct ToolResult: Sendable {
-    public init(code: Int32, out: String, err: String, stoppedBecause: String? = nil) { self.code = code; self.out = out; self.err = err; self.stoppedBecause = stoppedBecause }
+    public init(code: Int32, out: String, err: String, stoppedBecause: String? = nil, exitedNormally: Bool = true) {
+        self.code = code; self.out = out; self.err = err; self.stoppedBecause = stoppedBecause; self.exitedNormally = exitedNormally
+    }
     public let code: Int32
     public let out: String
     public let err: String
     /// Set when `stopIf` stopped the tool part way, with its reason.
     public let stoppedBecause: String?
+    /// False when the tool was ended by a signal (stopped, killed, or past `maxOutput`); `code` is then the signal.
+    public let exitedNormally: Bool
     public var ok: Bool { code == 0 && stoppedBecause == nil }
 }
 
@@ -349,7 +353,7 @@ public enum Tool {
                         code: process.terminationStatus,
                         out: String(decoding: outData, as: UTF8.self),
                         err: String(decoding: errBox.data, as: UTF8.self),
-                        stoppedBecause: stopped.text))
+                        stoppedBecause: stopped.text, exitedNormally: process.terminationReason == .exit))
                 } catch {
                     continuation.resume(throwing: error)
                 }
