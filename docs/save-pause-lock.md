@@ -56,8 +56,9 @@ minutes, so this backup was skipped.", logs a warning, records an event and rais
 due (`backupRetryAfter`, kept in memory). A manual one isn't retried. So the issue says exactly that, and never "the next
 scheduled backup will try again". A Lab copy or plugin check says to try again later.
 When a live hold marker kept it waiting, the skip and the issue name the marker's file (`.save-pause.hold.<pid>`) and
-its program number, and the issue's steps say to remove that file if the other tool isn't running, since the number may
-belong to another program by then.
+its program number, and the issue's steps say: "If <tool> has quit, its request was left behind. Remove <file> from the
+server folder, and copies can start again." The program number may belong to another program by then. A copy waiting
+on such a request says it starts "as soon as <tool> allows it".
 
 Only a backup started with `backupNow` is refused while a stop of the same server waits. Lab copies and plugin checks
 aren't refused: they wait on the lock like any copy, and the stop goes first once the other tool lets go.
@@ -75,7 +76,9 @@ The lock is taken in the group's start, before `save-off`, and the group keeps i
   takes it over. Each release says so in the log.
 
 The lock file can't be opened, isn't an ordinary file, or `flock` fails for another reason (a link, a FIFO or a folder
-in its place, a read-only folder, no permission): the backup is skipped with that reason and an issue, since GilaMonster can't tell whether the other tool
+in its place, a read-only folder, no permission): the backup is skipped with that reason in plain words (a link is in
+its place, GilaMonster isn't allowed to, the disk is read-only; anything else gives macOS's error number), and an issue
+titled "A copy was skipped: GilaMonster couldn't check for another backup tool", since GilaMonster can't tell whether the other tool
 is copying. Same for a Lab copy or plugin check.
 
 ## Already off (part 1)
@@ -107,8 +110,16 @@ Every stop of a server GilaMonster started goes through `stop(by:)`, and a left-
   **Stop Anyway** under it. Don't Stop isn't offered for a quit, a Mac shutdown or a signal, where nobody would
   be left to stop the server. While a stop waits, a new backup is refused with a line saying so.
 - The lock can't be opened, isn't an ordinary file, or `flock` fails otherwise: the stop goes ahead, with a warning in
-  the log and the stop file ("Stopped without the save-pause lock"). Blocking every
+  the log and the stop file ("Stopped without checking for another backup tool's copy"). Blocking every
   stop on a broken lock file would be worse than the copy it guards.
+
+VoiceOver hears how a wait ends: "Stopping <server> now" when the copy finished or Stop Anyway was chosen, "<tool> was
+still copying at <time>, so <server> is stopping now. That copy may be cut short." at a time limit, that the server
+stopped by itself, or that the stop was called off. A later ask with a shorter limit (a quit while a person's stop
+waits) is said too, with the new clock time. While GilaMonster quits, a small panel says what the quit waits for, with
+**Stop Anyway and Quit**, which has the focus when it opens so Space presses it, and answers Command-Delete (Return never does). Its timer runs in
+the common run-loop modes, since a quit answered with `.terminateLater` runs the loop in the modal-panel mode, and
+`stopAll` looks again in its own wait. A wait that starts while the panel is up is said aloud.
 
 The stop deadlines (2 minutes, then Java asked to shut down, then 45 seconds and a kill) start only once `stop` is sent.
 The stop file (K798) records the ask when it's sent, with a note saying how long it waited, or that it went ahead at

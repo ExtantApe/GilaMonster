@@ -11,13 +11,15 @@ public struct CopyWait: Equatable, Sendable {
     public var holder: String
     public var since: Date
     public var limit: TimeInterval
+    /// The other tool asked for no copies (a hold marker), rather than copying now.
+    public var byRequest = false
 
     /// When the copy is skipped if it's still waiting.
     public var skipsAt: Date { since.addingTimeInterval(limit) }
 
     /// One sentence for the banner: what happens next, with a clock time rather than a length.
     public var words: String {
-        "\(reason). GilaMonster starts \(Self.it(what)) as soon as \(holder) finishes, and skips it at \(StopWait.clock(skipsAt)) if \(holder) is still copying then."
+        "\(reason). GilaMonster starts \(Self.it(what)) as soon as \(holder) \(byRequest ? "allows it" : "finishes"), and skips it at \(StopWait.clock(skipsAt)) if \(holder) \(byRequest ? "still asks for no copies" : "is still copying") then."
     }
 
     /// "a backup" becomes "the backup", for a button's spoken label and the sentence above.
@@ -26,7 +28,8 @@ public struct CopyWait: Equatable, Sendable {
     }
 }
 
-/// How a stop's wait for another tool's copy ended, for VoiceOver (K943 review). A new id each time.
+/// News about a stop's wait for another tool's copy, for VoiceOver (K943 review): how it ended, or a new time it
+/// stops at. A new id each time.
 public struct StopWaitEnd: Equatable, Sendable {
     public var id = UUID()
     public var words: String
@@ -165,7 +168,7 @@ extension ServerController {
             if shown != reason {
                 appendWrapper("Waiting to start \(what): \(reason). GilaMonster checks again every \(Self.seconds(Self.lockPoll.seconds)), for up to \(Self.minutes(Self.copyWaitLimit)).", level: .info)
                 shown = reason
-                copyWait = CopyWait(id: id, what: what, reason: reason, holder: holder, since: started, limit: Self.copyWaitLimit)
+                copyWait = CopyWait(id: id, what: what, reason: reason, holder: holder, since: started, limit: Self.copyWaitLimit, byRequest: lastHold != nil)
             }
             if Date().timeIntervalSince(started) >= Self.copyWaitLimit {
                 throw skipped(what, because: nil, hold: lastHold)
@@ -195,14 +198,14 @@ extension ServerController {
         var steps = ["An automatic backup is tried again after an hour if one is still due. A backup, Lab copy or plugin check started by hand isn't: start it again once the other tool has finished.",
                      "If the other tool seems stuck, check it's still running and what it's doing."]
         if let hold, let file {
-            steps.append("If \(hold.who) isn't running, program number \(hold.pid) is something else now. Remove \(file) from the server folder, and copies can start again.")
+            steps.append("If \(hold.who) has quit, its request was left behind. Remove \(file) from the server folder, and copies can start again.")
         }
         appendWrapper(message, level: .warn)
         recordEvent(.backup, "Skipped while another backup tool was copying", detail: message)
         let now = Date()
         reportIssue(IssueRecord(
             id: Self.lockWaitIssue, ruleID: "wrapper-backup-lock-wait",
-            title: because == nil ? "A copy waited too long for another backup tool" : "A copy was skipped: the save-pause lock couldn't be used", severity: .warning, category: "Backups",
+            title: because == nil ? "A copy waited too long for another backup tool" : "A copy was skipped: GilaMonster couldn't check for another backup tool", severity: .warning, category: "Backups",
             explanation: message,
             steps: steps,
             action: IssueAction(page: "backups", label: "Open Backups"), sample: message, firstSeen: now, lastSeen: now))
@@ -234,7 +237,7 @@ extension ServerController {
         let token = SavingRecheck()
         pauseLockOwner = token
         let process = group.process
-        appendWrapper("GilaMonster keeps the save-pause lock while saving may be off, so another backup tool doesn't start a copy now. It asks the server to save again every \(Self.seconds(Self.recheckEvery.seconds)), for up to \(Self.minutes(Self.recheckLimit)).", level: .info)
+        appendWrapper("GilaMonster keeps other backup tools from copying while saving may be off. It asks the server to save again every \(Self.seconds(Self.recheckEvery.seconds)), for up to \(Self.minutes(Self.recheckLimit)).", level: .info)
         pauseRecheck?.cancel()
         let every = Self.recheckEvery, limit = Self.recheckLimit
         pauseRecheck = Task { @MainActor [weak self] in
@@ -243,11 +246,11 @@ extension ServerController {
                 try? await Task.sleep(for: every)
                 guard !Task.isCancelled, let self, self.pauseLockOwner === token else { return }
                 guard self.process === process, self.state == .running else {
-                    self.letGoOfPauseLock(ownedBy: token, why: "The server stopped, so GilaMonster let go of the save-pause lock.")
+                    self.letGoOfPauseLock(ownedBy: token, why: "The server stopped, so GilaMonster let other backup tools copy again.")
                     return
                 }
                 if Date().timeIntervalSince(started) >= limit {
-                    self.letGoOfPauseLock(ownedBy: token, why: "The server still hasn't confirmed saving is on after \(Self.minutes(limit)). GilaMonster let go of the save-pause lock, so another backup tool isn't kept waiting for ever. The issue about saving stays.")
+                    self.letGoOfPauseLock(ownedBy: token, why: "The server still hasn't confirmed saving is on after \(Self.minutes(limit)). GilaMonster let other backup tools copy again, so they aren't kept waiting for ever. The issue about saving stays.")
                     return
                 }
                 process.send("save-on")
@@ -285,8 +288,8 @@ extension ServerController {
             stopLock = held
             return .go(note: nil)
         case .failed(let why):
-            appendWrapper("\(why) Stopping without it.", level: .warn)
-            return .go(note: "Stopped without the save-pause lock: \(why)")
+            appendWrapper("\(why) Stopping anyway, without checking for another backup tool's copy.", level: .warn)
+            return .go(note: "Stopped without checking for another backup tool's copy. \(why)")
         case .busy:
             let who = SavePauseLock.readWho(paths.root)
             if who.kind == .stop { return .go(note: "\(who.who) was already stopping it") }
@@ -318,8 +321,11 @@ extension ServerController {
 
     func waitForStopTurn(_ id: UUID, stillThere: @escaping @MainActor () -> Bool) async -> StopTurn {
         defer { if stopWait?.id == id { stopWait = nil } }
-        let turn = await lookForStopTurn(id, stillThere: stillThere)
+        let (turn, atLimit) = await lookForStopTurn(id, stillThere: stillThere)
         switch turn {
+        case .go where atLimit != nil:
+            // K943 review: the time limit isn't an ordinary stop, so it says the copy may be cut short.
+            stopWaitEnd = StopWaitEnd(words: "\(atLimit ?? "The other backup tool") was still copying at \(StopWait.clock(Date())), so \(displayName) is stopping now. That copy may be cut short.")
         case .go: stopWaitEnd = StopWaitEnd(words: "Stopping \(displayName) now.")
         case .gone: stopWaitEnd = StopWaitEnd(words: "\(displayName) stopped by itself, so there's nothing left to wait for.")
         // Don't Stop says it there; a stop taken over by Force Stop or a typed stop says nothing more.
@@ -328,25 +334,26 @@ extension ServerController {
         return turn
     }
 
-    private func lookForStopTurn(_ id: UUID, stillThere: @escaping @MainActor () -> Bool) async -> StopTurn {
+    /// The turn, and the tool still copying when it went ahead at its time limit.
+    private func lookForStopTurn(_ id: UUID, stillThere: @escaping @MainActor () -> Bool) async -> (StopTurn, atLimit: String?) {
         let step = min(Duration.milliseconds(250), Self.lockPoll)
         var lastLook = Date()
         while true {
             try? await Task.sleep(for: step)
-            guard let wait = stopWait, wait.id == id else { return .calledOff }
+            guard let wait = stopWait, wait.id == id else { return (.calledOff, nil) }
             let waited = Self.seconds(Date().timeIntervalSince(wait.since))
-            guard stillThere() else { return .gone }
+            guard stillThere() else { return (.gone, nil) }
             if wait.anyway {
                 appendWrapper("Stop Anyway: stopping now, after waiting \(waited) for \(wait.holder)'s copy.", level: .warn)
                 recordEvent(.stop, "Stop Anyway", detail: "Stopped while \(wait.holder) was still copying, after waiting \(waited).")
-                return .go(wait.source, note: "Stop Anyway chosen after waiting \(waited) for \(wait.holder)'s copy")
+                return (.go(wait.source, note: "Stop Anyway chosen after waiting \(waited) for \(wait.holder)'s copy"), nil)
             }
             if Date().timeIntervalSince(lastLook) >= Self.lockPoll.seconds {
                 lastLook = Date()
                 switch checkStopLock() {
                 case .go(let note):
                     appendWrapper("\(wait.holder) finished copying. Stopping now, after waiting \(waited).", level: .info)
-                    return .go(wait.source, note: ["Waited \(waited) for \(wait.holder)'s copy", note].compactMap { $0 }.joined(separator: ". "))
+                    return (.go(wait.source, note: ["Waited \(waited) for \(wait.holder)'s copy", note].compactMap { $0 }.joined(separator: ". ")), nil)
                 case .wait(let who):
                     if who.who != wait.holder { stopWait?.holder = who.who }
                 }
@@ -355,7 +362,7 @@ extension ServerController {
                 let detail = "\(wait.holder) was still copying after \(waited), the most a stop from \(wait.source.words()) waits, so it went ahead. That copy may be cut short."
                 appendWrapper(detail, level: .warn)
                 recordEvent(.stop, "A stop went ahead at its time limit", detail: detail)
-                return .go(wait.source, note: "Went ahead at its time limit after waiting \(waited) for \(wait.holder)'s copy")
+                return (.go(wait.source, note: "Went ahead at its time limit after waiting \(waited) for \(wait.holder)'s copy"), wait.holder)
             }
         }
     }
@@ -370,7 +377,10 @@ extension ServerController {
                 wait.deadline = deadline
                 wait.source = source
                 stopWait = wait
-                appendWrapper("\(source.words().prefix(1).uppercased() + source.words().dropFirst()) also asked to stop. The stop now goes ahead at \(StopWait.clock(deadline)) at the latest.", level: .info)
+                let asker = source.words().prefix(1).uppercased() + source.words().dropFirst()
+                appendWrapper("\(asker) also asked to stop. The stop now goes ahead at \(StopWait.clock(deadline)) at the latest.", level: .info)
+                // K943 review: a changed time is said, not only shown.
+                stopWaitEnd = StopWaitEnd(words: "\(asker) also asked to stop, so \(displayName) stops at \(StopWait.clock(deadline)) at the latest if \(wait.holder) is still copying.")
                 return
             }
         }

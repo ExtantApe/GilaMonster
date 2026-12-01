@@ -246,9 +246,9 @@ import Foundation
         start = c.console.count
         _ = try? await c.backupNow(trigger: "manual", scope: .worlds)
         check(c.pauseLock != nil, "save-on wasn't answered in time, so GilaMonster keeps the lock")
-        check(sinceLines(start).contains { $0.contains("keeps the save-pause lock while saving may be off") }, "and says why")
+        check(sinceLines(start).contains { $0.contains("keeps other backup tools from copying while saving may be off") }, "and says why")
         await checkUntil(10, "the autosave line lets go of the lock") { c.pauseLock == nil }
-        check(sinceLines(start).contains { $0.contains("the server says saving is on, so gilamonster let go of the save-pause lock") }, "and the log says so")
+        check(sinceLines(start).contains { $0.contains("the server says saving is on, so gilamonster let other backup tools copy again") }, "and the log says so")
         check(!c.issues.contains { $0.id == "wrapper:saving-off" }, "and the saving-off issue is cleared")
         try? fm.removeItem(at: root.appendingPathComponent("rpc-autosave-on"))
 
