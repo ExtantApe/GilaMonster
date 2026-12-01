@@ -243,6 +243,23 @@ struct ServerWindow: View {
                     Button("Dismiss") { server.notice = nil }.buttonStyle(.themed)
                 }
             }
+            if let wait = server.stopWait {
+                // K943: a stop held while another backup tool copies the worlds. Words and buttons, never colour alone.
+                Callout(tone: .warning, title: "Waiting to stop until \(wait.holder) finishes copying", detail: wait.words) {
+                    Button("Stop Anyway") { server.stopAnyway() }.buttonStyle(.themedPrimary)
+                        .accessibilityHint("Stops the server now. \(wait.holder)'s copy may be cut short.")
+                    if wait.canCallOff {
+                        Button("Don't Stop") { server.cancelStopWait() }.buttonStyle(.themed)
+                            .accessibilityHint("Calls off the stop. The server keeps running.")
+                    }
+                }
+            }
+            if let wait = server.copyWait {
+                Callout(tone: .info, title: "Waiting to start \(wait.what)", detail: "\(wait.reason). GilaMonster starts as soon as it's free, and skips it after \(ServerController.minutes(wait.limit)).") {
+                    Button("Cancel") { server.cancelCopyWait() }.buttonStyle(.themed)
+                        .accessibilityHint("Calls off \(wait.what). Nothing is copied.")
+                }
+            }
             if case let .external(pid) = server.state {
                 Callout(tone: .warning, title: "This server is already running outside GilaMonster", detail: "Process \(pid) is using this folder. Its console isn't available here. Stop it here to take over.") {
                     Button("Stop It") { Task { await server.stopExternalServer(by: .button("Stop It, for a server left running")) } }.buttonStyle(.themed)
@@ -255,7 +272,7 @@ struct ServerWindow: View {
             }
         }
         .padding(.horizontal, 20)
-        .padding(.top, server.notice == nil && model.appUpdate == nil && !isExternal && server.diskWarning == nil && server.trialPhase == nil && !KeychainBanner.isShown ? 0 : 12)
+        .padding(.top, server.notice == nil && model.appUpdate == nil && !isExternal && server.diskWarning == nil && server.trialPhase == nil && server.stopWait == nil && server.copyWait == nil && !KeychainBanner.isShown ? 0 : 12)
     }
 
     private var isExternal: Bool {

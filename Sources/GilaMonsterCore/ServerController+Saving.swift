@@ -50,6 +50,8 @@ extension ServerController {
 
     /// The longest the flush may take to be confirmed.
     static var flushTimeout: Duration = .seconds(120)
+    /// How long each save-on waits for its answer. Changed only by the checks.
+    static var saveOnTimeout: Duration = .seconds(20)
 
     /// Pauses saving for a copy, and returns only once the server has stopped saving and its flush is done (or timed
     /// out), so nothing is copied while the world is still being written. The first copy sends save-off and a flush
@@ -57,9 +59,12 @@ extension ServerController {
     /// saving paused joins it, sends nothing, and waits for the same flush, with its real result: "already off" then is
     /// GilaMonster's own pause, and a second flush would change files the first copy is reading. `saved` is false when
     /// the flush wasn't confirmed or the server stopped meanwhile. A stopped server gets an ended hold.
-    func beginSavingPause() async -> (hold: SavingHold, saved: Bool) {
+    func beginSavingPause(for what: String = "a copy") async throws -> (hold: SavingHold, saved: Bool) {
         guard let process, state == .running else { return (SavingHold(group: nil, first: false), false) }
-        if let group = savingGroup, group.process === process {
+        // The other backup tool's turn first (K943). Returns at once when the lock is free or GilaMonster's own.
+        let turn = try await waitForSavingTurn(process, for: what)
+        guard self.process === process, state == .running else { return (SavingHold(group: nil, first: false), false) }
+        if case .join(let group) = turn {
             group.holds += 1
             let hold = SavingHold(group: group, first: false)
             let saved = await group.ready?.value ?? false
@@ -68,6 +73,7 @@ extension ServerController {
         let group = SavingGroup(process: process)
         group.holds = 1
         savingGroup = group
+        pauseLockOwner = group
         let hold = SavingHold(group: group, first: true)
         let offTimeout = Duration.seconds(20), flushTimeout = Self.flushTimeout
         group.ready = Task { @MainActor [weak self] () -> Bool in
@@ -115,6 +121,7 @@ extension ServerController {
         guard group.holds == 0 else { return .stillHeld }
         guard group.process === process, state == .running else {
             if savingGroup === group { savingGroup = nil }
+            letGoOfPauseLock(ownedBy: group, why: nil)
             // A share from before a restart says nothing about the new process's issues.
             if process == nil { dropIssue(Self.savingOffIssue); dropIssue(Self.savingLeftOffIssue) }
             return .notRunning
@@ -122,8 +129,9 @@ extension ServerController {
         // Someone had turned saving off before this pause began. It's left as they had it, and said so (K923).
         if group.leftOffByOwner {
             if savingGroup === group { savingGroup = nil }
+            letGoOfPauseLock(ownedBy: group, why: nil)
             let now = Date()
-            let detail = "Saving was already off when GilaMonster paused it (typed save-off, or a plugin), so it was left off after \(what). While it's off, nothing played since is saved if the server crashes."
+            let detail = "Saving was already off when GilaMonster paused it (typed save-off, a plugin, or another backup tool), so it was left off after \(what). While it's off, nothing played since is saved if the server crashes."
             appendWrapper(detail + " Type save-on in the Console to turn it back on.", level: .warn)
             reportIssue(IssueRecord(
                 id: Self.savingLeftOffIssue, ruleID: "wrapper-saving-left-off", title: "Saving is off", severity: .error, category: "Backups",
@@ -133,7 +141,7 @@ extension ServerController {
             return .leftOff
         }
         for attempt in 1...2 {
-            let confirmed = Task { await waitForLine(exactly: Self.onReplies, timeout: .seconds(20)) }
+            let confirmed = Task { await waitForLine(exactly: Self.onReplies, timeout: Self.saveOnTimeout) }
             await Task.yield()
             // Checked with no wait between this and the send: a copy that joined meanwhile ends the group itself, and a
             // new group's save-off is never overtaken by this save-on.
@@ -145,6 +153,7 @@ extension ServerController {
             }
             guard let process, process === group.process, state == .running else {
                 if current === group { savingGroup = nil }
+                letGoOfPauseLock(ownedBy: group, why: nil)
                 if self.process == nil { dropIssue(Self.savingOffIssue) }
                 return .notRunning
             }
@@ -154,6 +163,7 @@ extension ServerController {
             if let line = await confirmed.value {
                 dropIssue(Self.savingOffIssue)
                 dropIssue(Self.savingLeftOffIssue)
+                letGoOfPauseLock(ownedBy: group, why: nil)
                 // Only the first answer counts: a second "already on" is the first save-on's, answered late.
                 return attempt == 1 && line.lowercased().contains("already") ? .alreadyOn : .enabled
             }
@@ -167,15 +177,24 @@ extension ServerController {
             steps: ["Type save-on in the Console and check it says \"Automatic saving is now enabled\".", "If the server doesn't answer, stop and start it."],
             action: IssueAction(page: "console", label: "Open Console"), sample: detail, firstSeen: now, lastSeen: now))
         recordEvent(.backup, "Saving may still be off", detail: detail)
+        // Kept: the other tool would read saving as already off and leave it off too (K943).
+        keepCheckingSaving(ownedBy: group)
         return .unconfirmed
     }
 
     /// The server said saving is on, whoever asked: an issue saying it's off is out of date (K923 review).
     func noteSavingReply(_ message: String) {
-        guard Self.onReplies.contains(Self.wholeReply(message)) else { return }
+        let reply = Self.wholeReply(message)
+        guard Self.onReplies.contains(reply) || reply == Self.autosaveOnReply else { return }
         dropIssue(Self.savingLeftOffIssue)
         dropIssue(Self.savingOffIssue)
+        if let token = pauseLockOwner as? SavingRecheck {
+            letGoOfPauseLock(ownedBy: token, why: "The server says saving is on, so GilaMonster let go of the save-pause lock.")
+        }
     }
+
+    /// Autosave turned on over the server's management connection (K943). Compared like the replies, whole line.
+    static let autosaveOnReply = "update autosave from false to true"
 
     /// A console message as the whole-line form the replies are compared in.
     static func wholeReply(_ message: String) -> String {

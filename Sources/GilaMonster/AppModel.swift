@@ -278,6 +278,9 @@ final class AppModel {
         await withTaskGroup(of: Void.self) { group in
             for server in leftOver { group.addTask { await server.stopExternalServer(by: source) } }
         }
+        // A stop held for another backup tool's copy (K943) goes ahead at its source's limit, so this ends; the
+        // 3 minutes for the stops themselves count from then.
+        while servers.contains(where: { $0.stopWait != nil }) { try? await Task.sleep(for: .milliseconds(250)) }
         for _ in 0..<(180 * 4) where anyLive { try? await Task.sleep(for: .milliseconds(250)) }
         DrillCopies.endAll()
     }

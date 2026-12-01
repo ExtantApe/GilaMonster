@@ -217,7 +217,12 @@ extension ServerController {
     /// A copy taken the way test copies are: a running server stops saving for the moment it takes.
     /// Shares the pause with any backup that overlaps it, and saving goes back on after the last (K923 review).
     func copyWithSavingPaused(to copy: URL) async throws {
-        let (hold, _) = await beginSavingPause()
+        let hold: SavingHold
+        do { (hold, _) = try await beginSavingPause(for: "copying the server") } catch is CancellationError {
+            throw AppError("The copy was called off while it waited for another backup tool. Nothing was copied.")
+        } catch let skip as LockWaitSkipped {
+            throw AppError("\(skip.message) Try again later, once the other tool has finished.")
+        }
         do {
             try await Trial.clone(paths.root, to: copy)
         } catch {

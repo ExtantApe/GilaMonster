@@ -196,12 +196,79 @@ import Foundation
         c.send("save-off")
         await checkUntil(10, "the stand-in turned saving off") { sinceLines(start).contains { $0.contains("automatic saving is now disabled") } }
         start = c.console.count
-        _ = try await c.backupNow(trigger: "manual", scope: .everything)
+        let leftOffRecord = try await c.backupNow(trigger: "manual", scope: .everything)
         check(!sinceLines(start).contains { $0.contains("automatic saving is now enabled") || $0.contains("saving is already turned on") }, "the backup didn't send save-on")
         check(c.issues.contains { $0.id == "wrapper:saving-left-off" }, "and it says saving is off, as an issue")
+        // K943: the backup says saving was already off, and that it can't tell whether the worlds match.
+        check(leftOffRecord.warning?.contains("Saving was already off when this backup began") == true
+              && leftOffRecord.warning?.contains("may not match each other exactly") == true, "the backup carries the already-off note: \(leftOffRecord.warning ?? "none")")
+        check(!sinceLines(start).contains { $0.contains("saving was paused for") }, "the log doesn't say saving was paused")
+        check(sinceLines(start).contains { $0.contains("saving was already off, so gilamonster left it off while") }, "it says saving was already off and left off")
+        check(c.issues.first { $0.id == "wrapper:saving-left-off" }?.explanation?.contains("(typed save-off, a plugin, or another backup tool)") == true, "the issue names what can turn saving off")
+
+        section("Save-pause lock (K943): a backup that joins a pause on saving that was already off gets the note too")
+        let ownerOffShare = try await c.beginSavingPause()
+        let joinedOff = try await c.backupNow(trigger: "manual", scope: .worlds)
+        check(joinedOff.warning?.contains("Saving was already off when this backup began") == true, "the joined backup carries the note: \(joinedOff.warning ?? "none")")
+        start = c.console.count
+        equal(await c.endSavingPause(ownerOffShare.hold, after: "a check"), .leftOff, "the last to end leaves saving off")
+        check(!sinceLines(start).contains { $0.contains("automatic saving is now enabled") }, "and sends no save-on")
+
+        section("Save-pause lock (K943): a backup with no clone on saving that was already off gets the note")
+        let link = root.appendingPathComponent("linked")
+        try fm.createSymbolicLink(at: link, withDestinationURL: root.appendingPathComponent("logs"))
+        start = c.console.count
+        let unclonedOff = try? await c.backupNow(trigger: "manual", scope: .everything)
+        check(sinceLines(start).contains { $0.contains("can't be cloned") }, "the link means no clone")
+        check(unclonedOff?.warning?.contains("Saving was already off when this backup began") == true, "the note is there without a clone too: \(unclonedOff?.warning ?? "none")")
+        try? fm.removeItem(at: link)
         start = c.console.count
         c.send("save-on")
         await checkUntil(10, "saving is back on") { sinceLines(start).contains { $0.contains("automatic saving is now enabled") } }
+
+        section("Save-pause lock (K943): with no clone, saving turned on by something else during the archive is noted")
+        try fm.createSymbolicLink(at: link, withDestinationURL: root.appendingPathComponent("logs"))
+        write("x", root.appendingPathComponent("turn-on-after-off"))
+        let archivedOn = try? await c.backupNow(trigger: "manual", scope: .everything)
+        try? fm.removeItem(at: root.appendingPathComponent("turn-on-after-off"))
+        try? fm.removeItem(at: link)
+        check(archivedOn?.warning?.contains("while the files were being archived") == true, "the backup carries the note: \(archivedOn?.warning ?? "none")")
+        if let archivedOn {
+            let listed = Backups.listAll(c.profile).first { $0.fileName == archivedOn.fileName }
+            check(listed?.warning?.contains("while the files were being archived") == true, "and so does its file beside the archive, read back: \(listed?.warning ?? "none")")
+        }
+
+        section("Save-pause lock (K943): autosave turned on over the management connection counts as saving on")
+        let savedTimeout = ServerController.saveOnTimeout, savedEvery = ServerController.recheckEvery, savedLimit = ServerController.recheckLimit
+        ServerController.saveOnTimeout = .milliseconds(100)
+        ServerController.recheckEvery = .milliseconds(500)
+        write("x", root.appendingPathComponent("rpc-autosave-on"))
+        start = c.console.count
+        _ = try? await c.backupNow(trigger: "manual", scope: .worlds)
+        check(c.pauseLock != nil, "save-on wasn't answered in time, so GilaMonster keeps the lock")
+        check(sinceLines(start).contains { $0.contains("keeps the save-pause lock while saving may be off") }, "and says why")
+        await checkUntil(10, "the autosave line lets go of the lock") { c.pauseLock == nil }
+        check(sinceLines(start).contains { $0.contains("the server says saving is on, so gilamonster let go of the save-pause lock") }, "and the log says so")
+        check(!c.issues.contains { $0.id == "wrapper:saving-off" }, "and the saving-off issue is cleared")
+        try? fm.removeItem(at: root.appendingPathComponent("rpc-autosave-on"))
+
+        section("Save-pause lock (K943): a server that never confirms saving on gets the lock back at the limit")
+        ServerController.recheckLimit = 2
+        write("x", root.appendingPathComponent("ignore-save-on"))
+        start = c.console.count
+        _ = try? await c.backupNow(trigger: "manual", scope: .worlds)
+        check(c.pauseLock != nil, "the lock is kept while saving may be off")
+        await checkUntil(10, "it lets go at the limit") { c.pauseLock == nil }
+        check(sinceLines(start).contains { $0.contains("still hasn't confirmed saving is on after") }, "the log says why")
+        check(c.issues.contains { $0.id == "wrapper:saving-off" }, "and the issue about saving stays")
+        try? fm.removeItem(at: root.appendingPathComponent("ignore-save-on"))
+        ServerController.saveOnTimeout = savedTimeout
+        ServerController.recheckEvery = savedEvery
+        ServerController.recheckLimit = savedLimit
+        start = c.console.count
+        c.send("save-on")
+        await checkUntil(10, "saving is back on") { sinceLines(start).contains { $0.contains("saving is") } }
+        check(!c.issues.contains { $0.id == "wrapper:saving-off" }, "the server's own answer clears it")
 
         section("Backup pause (K923): saving turned on by something else during the copy is noted")
         write("x", root.appendingPathComponent("turn-on-after-off"))
@@ -274,13 +341,13 @@ import Foundation
         section("Backup pause (K923): a copy that joins a pause waits for the flush, with its real result")
         write("x", root.appendingPathComponent("slow-flush"))
         start = c.console.count
-        let firstShare = Task { @MainActor in await c.beginSavingPause() }
+        let firstShare = Task { @MainActor in try await c.beginSavingPause() }
         while c.savingGroup == nil { await Task.yield() }
         let joinedAt = Date()
-        let joiner = await c.beginSavingPause()
+        let joiner = try await c.beginSavingPause()
         let joinerWaited = Date().timeIntervalSince(joinedAt)
         let flushedBefore = sinceLines(start).contains { $0.contains("saved the game") }
-        let firstResult = await firstShare.value
+        let firstResult = try await firstShare.value
         try? fm.removeItem(at: root.appendingPathComponent("slow-flush"))
         check(flushedBefore, "the joining copy returned only after \"Saved the game\" (waited \(String(format: "%.1f", joinerWaited)) s)")
         check(joiner.saved && firstResult.saved, "both copies see the flush confirmed")
@@ -292,10 +359,10 @@ import Foundation
 
         section("Backup pause (K923): a copy that joins sees a flush that failed")
         write("x", root.appendingPathComponent("crash-on-flush"))
-        let crashFirst = Task { @MainActor in await c.beginSavingPause() }
+        let crashFirst = Task { @MainActor in try await c.beginSavingPause() }
         while c.savingGroup == nil { await Task.yield() }
-        let crashJoiner = await c.beginSavingPause()
-        let crashResult = await crashFirst.value
+        let crashJoiner = try await c.beginSavingPause()
+        let crashResult = try await crashFirst.value
         try? fm.removeItem(at: root.appendingPathComponent("crash-on-flush"))
         check(!crashJoiner.saved, "the joining copy is told the flush wasn't confirmed")
         check(!crashResult.saved, "and so is the first")
@@ -306,7 +373,7 @@ import Foundation
         await checkUntil(30, "the stand-in is running again") { c.state == .running }
 
         section("Backup pause (K923): a share from before a restart leaves the new process's issues alone")
-        let oldShare = await c.beginSavingPause()
+        let oldShare = try await c.beginSavingPause()
         c.stop(by: .app("for a check"))
         await checkUntil(30, "the stand-in stopped") { !c.state.isLive }
         await c.start()
@@ -322,7 +389,7 @@ import Foundation
         await checkUntil(10, "saving is back on") { sinceLines(start).contains { $0.contains("saving is") } }
 
         section("Backup pause (K923): a backup that joined another copy's pause says so at its limit")
-        let labShare = await c.beginSavingPause()
+        let labShare = try await c.beginSavingPause()
         ServerController.backupPauseLimit = 0
         var limitMessage = ""
         do { _ = try await c.backupNow(trigger: "manual", scope: .worlds) } catch { limitMessage = error.localizedDescription }

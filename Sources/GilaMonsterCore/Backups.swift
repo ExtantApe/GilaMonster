@@ -102,7 +102,7 @@ public enum Backups {
             }
             return (worlds + settings + ["config", "plugins"].filter { FileOps.exists(root.appendingPathComponent($0)) }).sorted()
         case .everything:
-            return FileOps.children(root).map(\.lastPathComponent).filter { !skippedTopLevel.contains($0) }.sorted()
+            return FileOps.children(root).map(\.lastPathComponent).filter { !skippedTopLevel.contains($0) && !SavePauseLock.isOwnFile($0) }.sorted()
         }
     }
 
@@ -293,6 +293,13 @@ public enum Backups {
         try JSONStore.save(updated, to: sidecar(for: (folder ?? Self.folder(of: record, profile: profile)).appendingPathComponent(record.fileName)))
     }
 
+    /// Writes a record's sidecar again after the backup was made, the way pinning does: a note found later (K943).
+    static func rewriteSidecar(_ record: BackupRecord, in folder: URL) throws {
+        var updated = record
+        updated.location = nil
+        try JSONStore.save(updated, to: sidecar(for: folder.appendingPathComponent(record.fileName)))
+    }
+
     public static func delete(_ record: BackupRecord, profile: ServerProfile, in folder: URL? = nil) throws {
         let archive = (folder ?? Self.folder(of: record, profile: profile)).appendingPathComponent(record.fileName)
         try FileManager.default.removeItem(at: archive)
@@ -414,14 +421,16 @@ public enum Backups {
             if record.scope == .everything {
                 let restored = Set(FileOps.children(extracted).map(\.lastPathComponent))
                 let kept = Set(FileOps.children(root).map(\.lastPathComponent).filter { !withoutDestination([$0], root: root, destination: folder ?? destination(profile)).isEmpty })
-                for name in kept where !restored.contains(name) && !skippedTopLevel.contains(name) {
+                // The shared save-pause files (K943) stay: another tool may hold the lock through its open file.
+                for name in kept where !restored.contains(name) && !skippedTopLevel.contains(name) && !SavePauseLock.isOwnFile(name) {
                     let target = root.appendingPathComponent(name)
                     let saved = replaced.appendingPathComponent(name)
                     try FileOps.move(target, to: saved)
                     moved.append((target, target, saved))
                 }
             }
-            for item in FileOps.children(extracted) {
+            // An old backup made before they were left out never puts them back.
+            for item in FileOps.children(extracted) where !SavePauseLock.isOwnFile(item.lastPathComponent) {
                 let target = root.appendingPathComponent(item.lastPathComponent)
                 var saved: URL?
                 if FileOps.exists(target) {
