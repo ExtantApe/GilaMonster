@@ -170,6 +170,9 @@ final class AppModel {
             Alerts.keychainWait(purposes)
         }
         KeychainWait.shared.onCleared = { Alerts.keychainWaitEnded() }
+        // A stop that waited for another backup tool's copy (K943): its banner goes away silently, so how it ended
+        // is said, whether or not the server's window is open.
+        ServerController.stopWaitEnded = { end in Announcer.say(end.words, urgent: true, force: true, always: true) }
         // How it ended is said too, every time: a second no in a row is still news.
         KeychainWait.shared.onOutcome = { outcome in Announcer.say(KeychainWait.spoken(outcome), urgent: outcome != .allowed, always: true) }
         // A run's lab is listed while it exists, and dropped when it's deleted.
@@ -267,6 +270,9 @@ final class AppModel {
 
     /// `source` is why everything is stopping (a quit, the Mac shutting down, a signal), for each server's stop file.
     func stopAll(by source: StopSource) async {
+        // A stop held for another backup tool's copy (K943 review): with the main window closed nothing else would
+        // show it, so a small panel says what the quit waits for, while anything waits.
+        let quitWait = QuitStopWait.watch(servers)
         for server in servers {
             // A backup drill's throwaway server isn't on the list, and used to be left running (K813).
             server.stopDrill(by: source)
@@ -281,6 +287,7 @@ final class AppModel {
         // A stop held for another backup tool's copy (K943) goes ahead at its source's limit, so this ends; the
         // 3 minutes for the stops themselves count from then.
         while servers.contains(where: { $0.stopWait != nil }) { try? await Task.sleep(for: .milliseconds(250)) }
+        quitWait.end()
         for _ in 0..<(180 * 4) where anyLive { try? await Task.sleep(for: .milliseconds(250)) }
         DrillCopies.endAll()
     }

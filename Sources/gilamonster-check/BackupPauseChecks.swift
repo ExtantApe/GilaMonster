@@ -200,11 +200,11 @@ import Foundation
         check(!sinceLines(start).contains { $0.contains("automatic saving is now enabled") || $0.contains("saving is already turned on") }, "the backup didn't send save-on")
         check(c.issues.contains { $0.id == "wrapper:saving-left-off" }, "and it says saving is off, as an issue")
         // K943: the backup says saving was already off, and that it can't tell whether the worlds match.
-        check(leftOffRecord.warning?.contains("Saving was already off when this backup began") == true
-              && leftOffRecord.warning?.contains("may not match each other exactly") == true, "the backup carries the already-off note: \(leftOffRecord.warning ?? "none")")
+        check(leftOffRecord.warning?.contains("Saving was already off when this backup began. GilaMonster didn't turn it off and left it as it was. GilaMonster can't tell whether something turned saving back on while the worlds were copied, so they may not match each other exactly.") == true,
+              "the backup carries the whole already-off note: \(leftOffRecord.warning ?? "none")")
         check(!sinceLines(start).contains { $0.contains("saving was paused for") }, "the log doesn't say saving was paused")
         check(sinceLines(start).contains { $0.contains("saving was already off, so gilamonster left it off while") }, "it says saving was already off and left off")
-        check(c.issues.first { $0.id == "wrapper:saving-left-off" }?.explanation?.contains("(typed save-off, a plugin, or another backup tool)") == true, "the issue names what can turn saving off")
+        check(c.issues.first { $0.id == "wrapper:saving-left-off" }?.explanation.map { $0.hasPrefix("Saving was already off when GilaMonster paused it (typed save-off, a plugin, or another backup tool), so it was left off after ") && $0.hasSuffix("backup. While it's off, nothing played since is saved if the server crashes.") } == true, "the issue gives the whole already-off sentence: \(c.issues.first { $0.id == "wrapper:saving-left-off" }?.explanation ?? "none")")
 
         section("Save-pause lock (K943): a backup that joins a pause on saving that was already off gets the note too")
         let ownerOffShare = try await c.beginSavingPause()

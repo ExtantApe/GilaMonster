@@ -71,10 +71,13 @@ func deadPid() -> Int32 {
     return p.processIdentifier
 }
 
-/// The files of `.save-pause.lock` open in a process, by lsof.
-func openLockFiles(pid: Int32) async -> [String] {
-    let out = (try? await Tool.run("/usr/sbin/lsof", ["-n", "-P", "-p", "\(pid)", "-Fn"]))?.out ?? ""
-    return out.split(whereSeparator: \.isNewline).map(String.init).filter { $0.hasPrefix("n") && $0.hasSuffix(SavePauseLock.lockName) }
+/// The files of `.save-pause.lock` open in a process, by lsof. Nil when lsof failed or listed no files at all, so a
+/// check can't pass just because lsof saw nothing.
+func openLockFiles(pid: Int32) async -> [String]? {
+    guard let run = try? await Tool.run("/usr/sbin/lsof", ["-n", "-P", "-p", "\(pid)", "-Fn"]) else { return nil }
+    let names = run.out.split(whereSeparator: \.isNewline).map(String.init).filter { $0.hasPrefix("n") }
+    guard !names.isEmpty else { return nil }
+    return names.filter { $0.hasSuffix(SavePauseLock.lockName) }
 }
 
 @MainActor func savePauseLockChecks() async {
@@ -94,8 +97,11 @@ func openLockFiles(pid: Int32) async -> [String] {
     child.executableURL = URL(fileURLWithPath: "/bin/sleep")
     child.arguments = ["30"]
     try? child.run()
+    let own = await openLockFiles(pid: getpid())
+    check(own != nil, "lsof could list this process's files")
+    equal(own?.count, 1, "lsof does show the lock open in this process, so seeing none in a child means something")
     let inherited = await openLockFiles(pid: child.processIdentifier)
-    check(!inherited.isEmpty || child.isRunning, "lsof could look at the child")
+    check(child.isRunning && inherited != nil, "lsof could list the child's files while it ran")
     equal(inherited, [], "a process started while the lock is held doesn't inherit it (O_CLOEXEC), by lsof")
     child.terminate(); child.waitUntilExit()
     held.relabel(as: .stop)
@@ -170,6 +176,30 @@ func openLockFiles(pid: Int32) async -> [String] {
     chmod(readOnly.path, 0o555)
     check({ if case .failed = SavePauseLock.take(readOnly, as: .copy) { true } else { false } }(), "a read-only folder with no lock file fails")
     chmod(readOnly.path, 0o755)
+    // K943 review: a FIFO in its place would block an ordinary open for ever, and the app with it.
+    let piped = folder("save-pause/fifo")
+    check(mkfifo(piped.appendingPathComponent(SavePauseLock.lockName).path, 0o644) == 0, "made a FIFO at the lock's name")
+    let fifoBegan = Date()
+    let fifoTake = SavePauseLock.take(piped, as: .copy)
+    check(Date().timeIntervalSince(fifoBegan) < 1, "taking it returns at once instead of hanging")
+    check({ if case .failed(let why) = fifoTake { why.contains("isn't an ordinary file") } else { false } }(), "a FIFO in its place fails, saying it isn't an ordinary file: \(fifoTake)")
+    check(!fm.fileExists(atPath: piped.appendingPathComponent(SavePauseLock.whoName).path), "and no .who is written")
+    let dir = folder("save-pause/dir")
+    try? FileOps.ensureDir(dir.appendingPathComponent(SavePauseLock.lockName))
+    let dirTake = SavePauseLock.take(dir, as: .copy)
+    check({ if case .failed = dirTake { true } else { false } }(), "a folder in its place fails too: \(dirTake)")
+    // K943 review: a link planted at the temp name used for .who is replaced, never written through.
+    let planted = folder("save-pause/planted")
+    let victim = planted.appendingPathComponent("victim.txt")
+    write("untouched\n", victim)
+    try? fm.createSymbolicLink(at: planted.appendingPathComponent("\(SavePauseLock.prefix)tmp.\(getpid())"), withDestinationURL: victim)
+    if case .taken(let plantedHeld) = SavePauseLock.take(planted, as: .copy) {
+        equal(try? String(contentsOf: victim, encoding: .utf8), "untouched\n", "the file the link pointed at is untouched")
+        equal(try? String(contentsOf: planted.appendingPathComponent(SavePauseLock.whoName), encoding: .utf8), "copy GilaMonster \(getpid())\n", ".who is still written")
+        check((try? fm.destinationOfSymbolicLink(atPath: planted.appendingPathComponent(SavePauseLock.whoName).path)) == nil, "and .who is an ordinary file, not the link")
+        check(!fm.fileExists(atPath: planted.appendingPathComponent("\(SavePauseLock.prefix)tmp.\(getpid())").path), "and the temp name is gone")
+        plantedHeld.release()
+    } else { check(false, "the lock was taken beside a planted link") }
 
     section("Save-pause lock (K943): left out of backups, restores and copies")
     let server = folder("save-pause/excludes")
@@ -205,7 +235,22 @@ func openLockFiles(pid: Int32) async -> [String] {
     for source in [StopSource.quit, .mac(.shutdown), .signal("SIGTERM")] {
         check(!StopWait(id: UUID(), source: source, holder: "x", since: Date(), deadline: Date()).canCallOff, "\(source.words()) can't be called off: nobody would stop the server")
     }
-    check(StopWait(id: UUID(), source: .app("x"), holder: "PlayBackup", since: Date(), deadline: Date().addingTimeInterval(600)).words.contains("goes ahead anyway at"), "a limited wait says when it goes ahead")
+    let limitedAt = Date().addingTimeInterval(600)
+    let limited = StopWait(id: UUID(), source: .app("x"), holder: "PlayBackup", since: Date(), deadline: limitedAt)
+    check(limited.words.contains("If PlayBackup is still copying at \(StopWait.clock(limitedAt)), the server stops then"), "a limited wait says the clock time it goes ahead: \(limited.words)")
+    check(!waiting.words.contains("still copying at"), "a person's wait names no time")
+    equal(StopWait(id: UUID(), source: .quit, holder: "PlayBackup", since: Date(), deadline: nil).words.contains("Don't Stop"), false, "a wait that can't be called off doesn't offer Don't Stop")
+
+    section("Save-pause lock (K943): the limits as shipped, and the copy wait's words")
+    equal(ServerController.copyWaitLimit, 1200, "a copy waits up to 20 minutes for another tool")
+    equal(ServerController.lockPoll, .seconds(1), "and looks again every second")
+    equal(ServerController.recheckEvery, .seconds(30), "an unconfirmed save-on is sent again every 30 s")
+    equal(ServerController.recheckLimit, 600, "for up to 10 minutes")
+    equal(CopyWait.it("a backup"), "the backup", "a backup becomes the backup, for the Cancel label")
+    equal(CopyWait.it("copying the server"), "copying the server", "other words are kept")
+    let since = Date()
+    let copyWait = CopyWait(id: UUID(), what: "a backup", reason: "PlayBackup has saving paused to copy the worlds", holder: "PlayBackup", since: since, limit: 1200)
+    equal(copyWait.words, "PlayBackup has saving paused to copy the worlds. GilaMonster starts the backup as soon as PlayBackup finishes, and skips it at \(StopWait.clock(since.addingTimeInterval(1200))) if PlayBackup is still copying then.", "the copy wait names the tool and a clock time")
 }
 
 /// The lock on a stand-in server: copies waiting their turn, the 20-minute skip shortened, the ticker, and every
@@ -221,6 +266,12 @@ func openLockFiles(pid: Int32) async -> [String] {
         ServerController.copyWaitLimit = savedCopy
         ServerController.stopWaitLimit = savedStop
     }
+    // What VoiceOver would be told when a stop's wait ends; the app passes these to the announcer.
+    final class Heard { var words: [String] = [] }
+    let heard = Heard()
+    let savedEnded = ServerController.stopWaitEnded
+    ServerController.stopWaitEnded = { heard.words.append($0.words) }
+    defer { ServerController.stopWaitEnded = savedEnded }
     var holders: [LockHolder] = []
     defer { holders.forEach { $0.stop() } }
     func hold(_ line: String) -> LockHolder? {
@@ -310,6 +361,21 @@ func openLockFiles(pid: Int32) async -> [String] {
         equal(await cancelled.value, "The backup was called off while it waited for another backup tool. Nothing was copied.", "Cancel ends the wait and says nothing was copied")
         check(lines(start).contains { $0.contains("stopped waiting to start a backup: it was cancelled") }, "and the log says so")
 
+        section("Save-pause lock (K943): an automatic backup called off while it waits raises no issue")
+        c.dropIssue(ServerController.lockWaitIssue)
+        let issuesBefore = Set(c.issues.map(\.id))
+        c.profile.backup.enabled = true
+        c.profile.backup.lastRun = nil
+        c.backupRetryAfter = nil
+        await c.tick()
+        await checkUntil(3, "the automatic backup is waiting") { c.copyWait != nil && c.autoBackup != nil }
+        c.cancelCopyWait()
+        await checkUntil(5, "the automatic backup ended") { c.autoBackup == nil }
+        c.profile.backup.enabled = false
+        let newIssues = Set(c.issues.map(\.id)).subtracting(issuesBefore)
+        equal(newIssues.sorted(), [], "calling it off raised no issue")
+        c.backupRetryAfter = nil
+
         section("Save-pause lock (K943): the copy goes ahead once the other tool lets go")
         start = c.console.count
         let afterWait = Task { @MainActor () -> BackupRecord? in try? await c.backupNow(trigger: "manual", scope: .worlds) }
@@ -335,6 +401,14 @@ func openLockFiles(pid: Int32) async -> [String] {
         defer { if sleeper.isRunning { sleeper.terminate(); sleeper.waitUntilExit() } }
         let marker = root.appendingPathComponent("\(SavePauseLock.holdPrefix)\(sleeper.processIdentifier)")
         write("until \(sleeper.processIdentifier) PlayBackup restoring a world\n", marker)
+        var markerSkip = ""
+        do { _ = try await c.backupNow(trigger: "manual", scope: .worlds) } catch { markerSkip = error.localizedDescription }
+        let markerName = "\(SavePauseLock.holdPrefix)\(sleeper.processIdentifier)"
+        check(markerSkip.contains("PlayBackup still asked for no copies after 3 s (restoring a world)") && markerSkip.contains(markerName) && markerSkip.contains("program number \(sleeper.processIdentifier)"),
+              "a skip at the limit names the marker file and its program number: \(markerSkip)")
+        let markerSteps = c.issues.first { $0.id == ServerController.lockWaitIssue }?.steps.joined(separator: " ") ?? ""
+        check(markerSteps.contains("Remove \(markerName) from the server folder") && markerSteps.contains("program number \(sleeper.processIdentifier) is something else now"),
+              "and the issue's steps say what to remove if PlayBackup is gone: \(markerSteps)")
         let markerWait = Task { @MainActor () -> BackupRecord? in try? await c.backupNow(trigger: "manual", scope: .worlds) }
         await checkUntil(3, "the backup waits for the marker") { c.copyWait != nil }
         check(c.copyWait?.reason == "PlayBackup asked for no copies for now (restoring a world)", "and says why: \(c.copyWait?.reason ?? "nothing")")
@@ -356,6 +430,37 @@ func openLockFiles(pid: Int32) async -> [String] {
         check(!((try? fm.contentsOfDirectory(atPath: labTo.path)) ?? []).contains(where: SavePauseLock.isOwnFile), "with none of the save-pause files in it")
         try? fm.removeItem(at: labTo)
 
+        // K943 review: a link, FIFO or folder at the lock's name. Copies are skipped, and stops go ahead with a warning.
+        let lockPath = root.appendingPathComponent(SavePauseLock.lockName).path
+        let elsewhere = root.appendingPathComponent("made-up-target")
+        for kind in ["link", "FIFO", "folder"] {
+            section("Save-pause lock (K943): a \(kind) at the lock's name skips a backup, and a stop goes ahead with a warning")
+            check(c.pauseLock == nil && c.stopLock == nil, "GilaMonster holds nothing before the swap")
+            unlink(lockPath)
+            switch kind {
+            case "link": try? fm.createSymbolicLink(atPath: lockPath, withDestinationPath: elsewhere.path)
+            case "FIFO": mkfifo(lockPath, 0o644)
+            default: try? FileOps.ensureDir(URL(fileURLWithPath: lockPath))
+            }
+            start = c.console.count
+            let unusableBegan = Date()
+            var unusable = ""
+            do { _ = try await c.backupNow(trigger: "manual", scope: .worlds); unusable = "made" }
+            catch let skip as LockWaitSkipped { unusable = skip.message } catch { unusable = "other: \(error)" }
+            check(Date().timeIntervalSince(unusableBegan) < 2, "the backup didn't hang or wait")
+            check(unusable.contains("was skipped") && unusable.contains("can't tell whether another backup tool is copying"), "the backup was skipped, saying why: \(unusable)")
+            check(!lines(start).contains { $0.contains("automatic saving is now disabled") }, "saving was never paused")
+            c.stop(by: .button("toolbar"))
+            check(c.stopWait == nil, "the stop doesn't wait")
+            await checkUntil(10, "the stop went ahead") { !c.state.isLive }
+            check(lines(start).contains { $0.contains("stopping without it") }, "with a warning in the log")
+            check(lastAsked()?.note?.contains("Stopped without the save-pause lock") == true, "and in the stop file: \(lastAsked()?.note ?? "none")")
+            check(!fm.fileExists(atPath: elsewhere.path), "nothing was made where a link points")
+            if kind == "folder" { try? fm.removeItem(atPath: lockPath) } else { unlink(lockPath) }
+            fm.createFile(atPath: lockPath, contents: nil)
+            await up("after the \(kind) was replaced with a lock file")
+        }
+
         section("Save-pause lock (K943): no server process inherits the lock")
         c.stop(by: .app("for a check"))
         await checkUntil(30, "stopped") { !c.state.isLive }
@@ -376,6 +481,7 @@ func openLockFiles(pid: Int32) async -> [String] {
         check(c.stopWait?.words.contains("PlayBackup is copying") == true, "the banner says who: \(c.stopWait?.words ?? "")")
         let reply = SessionAccessService.stopReply(c)
         check((reply["waiting"] as? String)?.contains("PlayBackup") == true && reply["waitingFor"] as? String == "PlayBackup", "a session's reply says it's waiting and for whom")
+        check(reply["goesAheadAt"] == nil, "and no time, since a person's stop has no limit")
         var refusedBackup = ""
         do { _ = try await c.backupNow(trigger: "manual", scope: .worlds) } catch { refusedBackup = error.localizedDescription }
         check(refusedBackup.contains("waiting to stop"), "a backup isn't started while a stop waits: \(refusedBackup)")
@@ -401,6 +507,7 @@ func openLockFiles(pid: Int32) async -> [String] {
         check(c.state == .running && c.stopWait == nil, "Don't Stop: still running, no wait")
         check(lines(start).contains { $0.contains("don't stop") }, "and the log says so")
         check(c.timeline.contains { $0.title == "A waiting stop was called off" }, "and it's an event")
+        equal(heard.words.last, "The stop was called off. \(c.displayName) keeps running.", "VoiceOver is told the stop was called off")
         let calledOff = Task { @MainActor () -> String in
             do { try await c.stopAndWait("a check"); return "stopped" } catch { return error.localizedDescription }
         }
@@ -413,8 +520,10 @@ func openLockFiles(pid: Int32) async -> [String] {
         section("Save-pause lock (K943): the stop goes ahead when the copy finishes")
         c.stop(by: .button("toolbar"))
         check(c.stopWait != nil, "waiting")
+        heard.words = []
         h?.stop()
         await checkUntil(10, "it stopped once the holder let go") { !c.state.isLive }
+        equal(heard.words, ["Stopping \(c.displayName) now."], "VoiceOver is told once that it's stopping now")
         check(lastAsked()?.note?.contains("Waited") == true && lastAsked()?.note?.contains("PlayBackup") == true, "the stop file says how long it waited and for whom: \(lastAsked()?.note ?? "none")")
         await up("after the copy finished")
 
@@ -427,6 +536,9 @@ func openLockFiles(pid: Int32) async -> [String] {
         c.stop(by: .app("a check"))
         check(c.stopWait?.deadline != nil, "GilaMonster's own stop has a limit")
         check(c.stopWait?.canCallOff == true, "and can be called off")
+        let limitedReply = SessionAccessService.stopReply(c)
+        let goesAhead = (limitedReply["goesAheadAt"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
+        check(goesAhead.map { abs($0.timeIntervalSince(c.stopWait?.deadline ?? .distantPast)) < 1 } == true, "a session's reply says when it goes ahead: \(limitedReply["goesAheadAt"] ?? "nothing")")
         await checkUntil(10, "it went ahead at the limit") { !c.state.isLive }
         check(lines(start).contains { $0.contains("the most a stop from") }, "the log says it went ahead at its limit")
         check(c.timeline.contains { $0.title == "A stop went ahead at its time limit" }, "and it's an event")
@@ -443,8 +555,21 @@ func openLockFiles(pid: Int32) async -> [String] {
         check(c.stopWait != nil, "Don't Stop does nothing to a quit's wait")
         await checkUntil(10, "it went ahead at the quit's limit") { !c.state.isLive }
         check(lastAsked()?.source == StopSource.quit.key, "recorded as the quit")
+        equal(heard.words.last, "Stopping \(c.displayName) now.", "VoiceOver is told it's stopping now")
         ServerController.stopWaitLimit = savedStop
         await up("after the quit")
+
+        section("Save-pause lock (K943): a stop's wait ends when the server stops by itself")
+        start = c.console.count
+        c.stop(by: .button("toolbar"))
+        check(c.stopWait != nil, "the stop waits")
+        heard.words = []
+        if let pid = c.process?.pid { kill(pid, SIGKILL) } else { check(false, "the stand-in has a pid") }
+        await checkUntil(10, "the server went down by itself") { !c.state.isLive }
+        await checkUntil(3, "the wait ended") { c.stopWait == nil }
+        equal(heard.words, ["\(c.displayName) stopped by itself, so there's nothing left to wait for."], "VoiceOver is told there's nothing left to wait for")
+        check(!lines(start).contains { $0.contains("stopping the server") }, "and no stop was sent")
+        await up("after the server stopped by itself")
 
         section("Save-pause lock (K943): Force Stop is never held, and says what it cut short")
         start = c.console.count
@@ -477,11 +602,18 @@ func openLockFiles(pid: Int32) async -> [String] {
         h?.stop()
 
         section("Save-pause lock (K943): GilaMonster holds the lock as stop until its server exits")
+        // The stand-in takes 3 s to exit after `stop` while this marker is there, so the probe lands while Java runs.
+        let slowStop = root.appendingPathComponent("slow-stop")
+        write("", slowStop)
         c.stop(by: .button("toolbar"))
         equal(try? String(contentsOf: root.appendingPathComponent(SavePauseLock.whoName), encoding: .utf8), "stop GilaMonster \(getpid())\n", ".who says GilaMonster is stopping it")
+        let javaBefore = c.state.isLive
         let whileStopping = await otherProcessCanLock(root)
-        check(!whileStopping.flock || !c.state.isLive, "another process can't take it while the server is on its way down")
+        let javaAfter = c.state.isLive
+        check(javaBefore && javaAfter, "the server was still on its way down for the whole probe, so the probe means something")
+        check(!whileStopping.flock && !whileStopping.zsh, "another process can't take it while the server is on its way down")
         await checkUntil(10, "stopped") { !c.state.isLive }
+        try? fm.removeItem(at: slowStop)
         check(c.stopLock == nil && !fm.fileExists(atPath: root.appendingPathComponent(SavePauseLock.whoName).path), "let go once Java exited")
         let freeAfterStop = await otherProcessCanLock(root)
         check(freeAfterStop.flock, "and another process can take it")
@@ -497,35 +629,61 @@ func openLockFiles(pid: Int32) async -> [String] {
         let freeAfterShare = await otherProcessCanLock(root)
         check(freeAfterShare.flock, "another process can take it")
 
-        section("Save-pause lock (K943): a server left running waits too, before it's sent SIGTERM")
-        let java = Process()
-        java.executableURL = URL(fileURLWithPath: jdk.path)
-        java.arguments = ["-Xmx64m", "-jar", "standin.jar", "nogui"]
-        java.currentDirectoryURL = root
-        java.standardInput = Pipe()
-        java.standardOutput = FileHandle.nullDevice
-        java.standardError = FileHandle.nullDevice
-        try java.run()
-        defer { if java.isRunning { java.terminate(); java.waitUntilExit() } }
-        try JSONStore.save(java.processIdentifier, to: c.paths.pid)
-        // Seen the way the app sees one at launch: its pid file and a java command line in this folder.
-        var seen = false
-        for _ in 0..<40 where !seen {
-            await c.detectExternalServer()
-            if case .external = c.state { seen = true } else { try? await Task.sleep(for: .milliseconds(250)) }
+        var javas: [Process] = []
+        defer { for java in javas where java.isRunning { java.terminate(); java.waitUntilExit() } }
+        /// A stand-in started outside GilaMonster, seen the way the app sees one at launch: its pid file and a java
+        /// command line in this folder.
+        func leftRunning() async throws -> Process? {
+            let java = Process()
+            java.executableURL = URL(fileURLWithPath: jdk.path)
+            java.arguments = ["-Xmx64m", "-jar", "standin.jar", "nogui"]
+            java.currentDirectoryURL = root
+            java.standardInput = Pipe()
+            java.standardOutput = FileHandle.nullDevice
+            java.standardError = FileHandle.nullDevice
+            try java.run()
+            javas.append(java)
+            try JSONStore.save(java.processIdentifier, to: c.paths.pid)
+            for _ in 0..<40 {
+                await c.detectExternalServer()
+                if case .external = c.state { return java }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            check(false, "the left-over server is seen")
+            return nil
         }
-        check(seen, "the left-over server is seen")
+
+        section("Save-pause lock (K943): a server left running waits too, before it's sent SIGTERM")
         h = hold("copy PlayBackup PID")
-        let external = Task { @MainActor in await c.stopExternalServer(by: .button("Stop It, for a server left running")) }
-        await checkUntil(3, "the stop of the left-over server waits") { c.stopWait != nil }
-        check(java.isRunning, "and it's still running")
-        c.stopAnyway()
-        await external.value
-        _ = await until(15) { !java.isRunning }
-        check(!java.isRunning, "Stop Anyway sent it SIGTERM")
-        check(lastAsked()?.note?.contains("Stop Anyway") == true, "the stop file says so: \(lastAsked()?.note ?? "none")")
+        if let java = try await leftRunning() {
+            let external = Task { @MainActor in await c.stopExternalServer(by: .button("Stop It, for a server left running")) }
+            await checkUntil(3, "the stop of the left-over server waits") { c.stopWait != nil }
+            check(java.isRunning, "and it's still running")
+            c.stopAnyway()
+            await external.value
+            _ = await until(15) { !java.isRunning }
+            check(!java.isRunning, "Stop Anyway sent it SIGTERM")
+            check(lastAsked()?.note?.contains("Stop Anyway") == true, "the stop file says so: \(lastAsked()?.note ?? "none")")
+            check(c.stopLock == nil, "and GilaMonster let go once it exited")
+        }
+
+        section("Save-pause lock (K943): a quit that shortens a left-over server's wait is what the stop file names")
+        ServerController.stopWaitLimit = { source in source == .quit ? 1 : ServerController.defaultStopWaitLimit(source) }
+        if let java = try await leftRunning() {
+            let external = Task { @MainActor in await c.stopExternalServer(by: .button("Stop It, for a server left running")) }
+            await checkUntil(3, "the stop of the left-over server waits") { c.stopWait != nil }
+            await c.stopExternalServer(by: .quit)
+            check(c.stopWait?.source == .quit, "the quit's limit takes over")
+            await external.value
+            _ = await until(15) { !java.isRunning }
+            check(!java.isRunning, "it went ahead at the quit's limit")
+            equal(lastAsked()?.source, StopSource.quit.key, "and the stop file says the quit asked")
+        }
+        ServerController.stopWaitLimit = savedStop
         h?.stop()
         try? fm.removeItem(at: c.paths.pid)
         await c.detectExternalServer()
+        let freeAtEnd = await otherProcessCanLock(root)
+        check(freeAtEnd.flock && freeAtEnd.zsh, "nothing holds the lock at the end")
     } catch { failures.append("save-pause lock lifecycle: \(error)") }
 }

@@ -68,7 +68,8 @@ import Foundation
         "GilaMonsterCore/LinksWeb.swift": "the hourly tidy, begun only by startLinksPage, which asks the gate (listed above)",
         "GilaMonsterCore/SessionActions.swift": "the time-out on a session-access question, which only exists once one has been asked; it starts nothing",
         "GilaMonster/QuitDuringBackup.swift": "counts down the quit question, which only a quit during a backup opens; it reads a clock and starts nothing",
-        "GilaMonsterCore/ServerController+SavePauseLock.swift": "the save-on recheck after a pause GilaMonster began, and a stop's wait for another tool's copy, each begun only by a copy or a stop that was asked (K943); they start nothing on their own",
+        "GilaMonsterCore/ServerController+SavePauseLock.swift": "the save-on recheck after a pause GilaMonster began, a stop's wait for another tool's copy, and a left-over server's stop hold kept until its Java exits, each begun only by a copy or a stop that was asked (K943); they start nothing on their own",
+        "GilaMonster/QuitStopWait.swift": "looks at the servers while GilaMonster quits, to show what the quit waits for; it reads and starts nothing",
     ]
     var repeating = 0
     for (name, text) in files.sorted(by: { $0.key < $1.key }) {

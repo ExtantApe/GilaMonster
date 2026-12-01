@@ -63,7 +63,15 @@ extension ServerController {
         guard let process, state == .running else { return (SavingHold(group: nil, first: false), false) }
         // The other backup tool's turn first (K943). Returns at once when the lock is free or GilaMonster's own.
         let turn = try await waitForSavingTurn(process, for: what)
-        guard self.process === process, state == .running else { return (SavingHold(group: nil, first: false), false) }
+        guard self.process === process, state == .running else {
+            // A lock this copy just took, with nothing to own it: let go (or hand it to a stop under way).
+            if case .own = turn, pauseLockOwner == nil, pauseLock != nil {
+                let token = SavingRecheck()
+                pauseLockOwner = token
+                letGoOfPauseLock(ownedBy: token, why: nil)
+            }
+            return (SavingHold(group: nil, first: false), false)
+        }
         if case .join(let group) = turn {
             group.holds += 1
             let hold = SavingHold(group: group, first: false)

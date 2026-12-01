@@ -245,19 +245,24 @@ struct ServerWindow: View {
             }
             if let wait = server.stopWait {
                 // K943: a stop held while another backup tool copies the worlds. Words and buttons, never colour alone.
+                // Don't Stop carries the emphasis: Stop Anyway may cut the other tool's copy short. Stacked, so large
+                // text isn't squeezed.
                 Callout(tone: .warning, title: "Waiting to stop until \(wait.holder) finishes copying", detail: wait.words) {
-                    Button("Stop Anyway") { server.stopAnyway() }.buttonStyle(.themedPrimary)
-                        .accessibilityHint("Stops the server now. \(wait.holder)'s copy may be cut short.")
-                    if wait.canCallOff {
-                        Button("Don't Stop") { server.cancelStopWait() }.buttonStyle(.themed)
-                            .accessibilityHint("Calls off the stop. The server keeps running.")
+                    VStack(alignment: .trailing, spacing: 6) {
+                        if wait.canCallOff {
+                            Button("Don't Stop") { server.cancelStopWait() }.buttonStyle(.themedPrimary)
+                                .accessibilityHint("Calls off the stop. The server keeps running.")
+                        }
+                        Button("Stop Anyway") { server.stopAnyway() }.buttonStyle(.themed)
+                            .accessibilityHint("Stops the server now. \(wait.holder)'s copy may be cut short.")
                     }
                 }
             }
             if let wait = server.copyWait {
-                Callout(tone: .info, title: "Waiting to start \(wait.what)", detail: "\(wait.reason). GilaMonster starts as soon as it's free, and skips it after \(ServerController.minutes(wait.limit)).") {
+                Callout(tone: .info, title: "Waiting to start \(wait.what)", detail: wait.words) {
                     Button("Cancel") { server.cancelCopyWait() }.buttonStyle(.themed)
-                        .accessibilityHint("Calls off \(wait.what). Nothing is copied.")
+                        .accessibilityLabel("Cancel \(CopyWait.it(wait.what))")
+                        .accessibilityHint("Calls off \(CopyWait.it(wait.what)). Nothing is copied.")
                 }
             }
             if case let .external(pid) = server.state {
