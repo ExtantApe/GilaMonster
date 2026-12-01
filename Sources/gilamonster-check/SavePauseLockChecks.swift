@@ -168,7 +168,7 @@ func openLockFiles(pid: Int32) async -> [String]? {
     section("Save-pause lock (K943): a lock file that can't be used")
     let linked = folder("save-pause/linked")
     try? fm.createSymbolicLink(at: linked.appendingPathComponent(SavePauseLock.lockName), withDestinationURL: linked.appendingPathComponent("target"))
-    check({ if case .failed(let why) = SavePauseLock.take(linked, as: .copy) { why.contains("couldn't open") } else { false } }(), "a link in its place is refused, never followed")
+    check({ if case .failed(let why) = SavePauseLock.take(linked, as: .copy) { why.contains("couldn't open") && why.contains("a link is in its place") && !why.contains("(") } else { false } }(), "a link in its place is refused, never followed, in plain words")
     check(!fm.fileExists(atPath: linked.appendingPathComponent("target").path), "and nothing is made where it points")
     let missing = scratch.appendingPathComponent("save-pause/no-such-folder")
     check({ if case .failed = SavePauseLock.take(missing, as: .copy) { true } else { false } }(), "a folder that isn't there fails, not busy")
@@ -251,6 +251,40 @@ func openLockFiles(pid: Int32) async -> [String]? {
     let since = Date()
     let copyWait = CopyWait(id: UUID(), what: "a backup", reason: "PlayBackup has saving paused to copy the worlds", holder: "PlayBackup", since: since, limit: 1200)
     equal(copyWait.words, "PlayBackup has saving paused to copy the worlds. GilaMonster starts the backup as soon as PlayBackup finishes, and skips it at \(StopWait.clock(since.addingTimeInterval(1200))) if PlayBackup is still copying then.", "the copy wait names the tool and a clock time")
+    var asked = copyWait
+    asked.byRequest = true
+    asked.reason = "PlayBackup asked for no copies for now (restoring a world)"
+    equal(asked.words, "PlayBackup asked for no copies for now (restoring a world). GilaMonster starts the backup as soon as PlayBackup allows it, and skips it at \(StopWait.clock(since.addingTimeInterval(1200))) if PlayBackup still asks for no copies then.", "a request for no copies says as soon as it allows it")
+    // K943 second review: the quit panel's timer fires while a quit waits. A quit that answers .terminateLater runs the
+    // loop in the modal-panel mode, where a default-mode timer never fires.
+    // In a Cocoa app the common modes include the modal-panel mode (Apple's run loop guide); this tool has no NSApplication, so
+    // it does the same first, as the app would have.
+    let modalPanel = RunLoop.Mode("NSModalPanelRunLoopMode")
+    CFRunLoopAddCommonMode(CFRunLoopGetMain(), CFRunLoopMode(modalPanel.rawValue as CFString))
+    var fired = 0
+    let quitTimer = CommonModeTimer.every(0.05) { fired += 1 }
+    RunLoop.main.run(mode: modalPanel, before: Date().addingTimeInterval(0.4))
+    quitTimer.invalidate()
+    check(fired >= 2, "the quit panel's timer fires in the modal-panel mode a quit runs in (\(fired) times)")
+    let defaultOnly = Timer(timeInterval: 0.05, repeats: false) { _ in fired = -100 }
+    RunLoop.main.add(defaultOnly, forMode: .default)
+    RunLoop.main.run(mode: modalPanel, before: Date().addingTimeInterval(0.2))
+    defaultOnly.invalidate()
+    check(fired >= 2, "while a default-mode timer doesn't, which is why it matters")
+    let appSources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("GilaMonster")
+    let panelSource = (try? String(contentsOf: appSources.appendingPathComponent("QuitStopWait.swift"), encoding: .utf8)) ?? ""
+    let modelSource = (try? String(contentsOf: appSources.appendingPathComponent("AppModel.swift"), encoding: .utf8)) ?? ""
+    check(panelSource.contains("CommonModeTimer.every(") && !panelSource.contains("Timer.scheduledTimer"), "the quit panel uses that timer, not a default-mode one")
+    check(modelSource.contains("try? await Task.sleep(for: .milliseconds(250)); quitWait.look() }"), "and stopAll looks again in its own wait")
+    check(panelSource.contains("Button(\"Stop Anyway and Quit\")") && panelSource.contains(".focused($stopFocused)")
+          && panelSource.contains(".keyboardShortcut(.delete, modifiers: .command)") && !panelSource.contains(".defaultAction") && !panelSource.contains(".return"),
+          "the panel's button says it quits, starts with the focus for Space, has Command-Delete, and is never Return")
+    check(panelSource.contains(".typeRoot()") && panelSource.contains(".preferredColorScheme(scheme)"), "the panel follows the text size and appearance settings")
+    // K943 review: failures in plain words, without errno names.
+    equal(SavePauseLock.plainWhy(ELOOP), "a link is in its place", "a link is named plainly")
+    equal(SavePauseLock.plainWhy(EACCES), "GilaMonster isn't allowed to", "so is a refusal")
+    equal(SavePauseLock.plainWhy(EROFS), "the disk is read-only", "and a read-only disk")
+    equal(SavePauseLock.plainWhy(EIO), "macOS refused (error \(EIO))", "anything else gives its number")
 }
 
 /// The lock on a stand-in server: copies waiting their turn, the 20-minute skip shortened, the ticker, and every
@@ -407,7 +441,7 @@ func openLockFiles(pid: Int32) async -> [String]? {
         check(markerSkip.contains("PlayBackup still asked for no copies after 3 s (restoring a world)") && markerSkip.contains(markerName) && markerSkip.contains("program number \(sleeper.processIdentifier)"),
               "a skip at the limit names the marker file and its program number: \(markerSkip)")
         let markerSteps = c.issues.first { $0.id == ServerController.lockWaitIssue }?.steps.joined(separator: " ") ?? ""
-        check(markerSteps.contains("Remove \(markerName) from the server folder") && markerSteps.contains("program number \(sleeper.processIdentifier) is something else now"),
+        check(markerSteps.contains("Remove \(markerName) from the server folder") && markerSteps.contains("If PlayBackup has quit, its request was left behind."),
               "and the issue's steps say what to remove if PlayBackup is gone: \(markerSteps)")
         let markerWait = Task { @MainActor () -> BackupRecord? in try? await c.backupNow(trigger: "manual", scope: .worlds) }
         await checkUntil(3, "the backup waits for the marker") { c.copyWait != nil }
@@ -453,8 +487,8 @@ func openLockFiles(pid: Int32) async -> [String]? {
             c.stop(by: .button("toolbar"))
             check(c.stopWait == nil, "the stop doesn't wait")
             await checkUntil(10, "the stop went ahead") { !c.state.isLive }
-            check(lines(start).contains { $0.contains("stopping without it") }, "with a warning in the log")
-            check(lastAsked()?.note?.contains("Stopped without the save-pause lock") == true, "and in the stop file: \(lastAsked()?.note ?? "none")")
+            check(lines(start).contains { $0.contains("stopping anyway, without checking for another backup tool's copy") }, "with a warning in the log")
+            check(lastAsked()?.note?.contains("Stopped without checking for another backup tool's copy") == true, "and in the stop file: \(lastAsked()?.note ?? "none")")
             check(!fm.fileExists(atPath: elsewhere.path), "nothing was made where a link points")
             if kind == "folder" { try? fm.removeItem(atPath: lockPath) } else { unlink(lockPath) }
             fm.createFile(atPath: lockPath, contents: nil)
@@ -536,6 +570,7 @@ func openLockFiles(pid: Int32) async -> [String]? {
         c.stop(by: .app("a check"))
         check(c.stopWait?.deadline != nil, "GilaMonster's own stop has a limit")
         check(c.stopWait?.canCallOff == true, "and can be called off")
+        heard.words = []
         let limitedReply = SessionAccessService.stopReply(c)
         let goesAhead = (limitedReply["goesAheadAt"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
         check(goesAhead.map { abs($0.timeIntervalSince(c.stopWait?.deadline ?? .distantPast)) < 1 } == true, "a session's reply says when it goes ahead: \(limitedReply["goesAheadAt"] ?? "nothing")")
@@ -543,19 +578,25 @@ func openLockFiles(pid: Int32) async -> [String]? {
         check(lines(start).contains { $0.contains("the most a stop from") }, "the log says it went ahead at its limit")
         check(c.timeline.contains { $0.title == "A stop went ahead at its time limit" }, "and it's an event")
         check(lastAsked()?.note?.contains("time limit") == true, "and the stop file: \(lastAsked()?.note ?? "none")")
+        let limitWords = heard.words.last ?? ""
+        check(limitWords.hasPrefix("PlayBackup was still copying at ") && limitWords.hasSuffix(", so \(c.displayName) is stopping now. That copy may be cut short."),
+              "VoiceOver is told it went ahead while the copy ran, not that it's an ordinary stop: \(limitWords)")
         await up("after the limit")
 
         section("Save-pause lock (K943): a quit while a person's stop waits shortens it")
         c.stop(by: .button("toolbar"))
         check(c.stopWait?.deadline == nil, "no limit yet")
+        heard.words = []
         c.stop(by: .quit)
         check(c.stopWait?.deadline != nil && c.stopWait?.source == .quit, "the quit's limit takes over")
+        equal(heard.words.first, c.stopWait?.deadline.map { "Quitting GilaMonster also asked to stop, so \(c.displayName) stops at \(StopWait.clock($0)) at the latest if PlayBackup is still copying." },
+              "VoiceOver is told the new time")
         check(c.stopWait?.canCallOff == false, "and Don't Stop isn't offered for a quit")
         c.cancelStopWait()
         check(c.stopWait != nil, "Don't Stop does nothing to a quit's wait")
         await checkUntil(10, "it went ahead at the quit's limit") { !c.state.isLive }
         check(lastAsked()?.source == StopSource.quit.key, "recorded as the quit")
-        equal(heard.words.last, "Stopping \(c.displayName) now.", "VoiceOver is told it's stopping now")
+        check(heard.words.last?.hasSuffix("so \(c.displayName) is stopping now. That copy may be cut short.") == true, "VoiceOver is told it went ahead at the limit: \(heard.words.last ?? "nothing")")
         ServerController.stopWaitLimit = savedStop
         await up("after the quit")
 

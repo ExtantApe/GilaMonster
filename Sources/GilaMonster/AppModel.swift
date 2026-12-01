@@ -280,13 +280,17 @@ final class AppModel {
             if server.isLab, lab.isBusy { server.forceStop(by: source) }
             if server.state.isLive { server.stop(by: source) }
         }
+        // K943 second review: look straight after the stops were asked, so the panel doesn't wait for the timer.
+        quitWait.look()
         // Left-over servers stop alongside, each asked to save and shut down (K692).
         await withTaskGroup(of: Void.self) { group in
             for server in leftOver { group.addTask { await server.stopExternalServer(by: source) } }
         }
         // A stop held for another backup tool's copy (K943) goes ahead at its source's limit, so this ends; the
         // 3 minutes for the stops themselves count from then.
-        while servers.contains(where: { $0.stopWait != nil }) { try? await Task.sleep(for: .milliseconds(250)) }
+        quitWait.look()
+        // Only while GilaMonster quits, and only while a stop waits; the panel looks again each time round.
+        while servers.contains(where: { $0.stopWait != nil }) { try? await Task.sleep(for: .milliseconds(250)); quitWait.look() }
         quitWait.end()
         for _ in 0..<(180 * 4) where anyLive { try? await Task.sleep(for: .milliseconds(250)) }
         DrillCopies.endAll()

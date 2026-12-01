@@ -52,6 +52,18 @@ public enum SavePauseLock {
         case failed(String)
     }
 
+    /// Why an open or lock failed, in words a person can act on, for the log and issues.
+    static func plainWhy(_ code: Int32) -> String {
+        switch code {
+        case ELOOP: "a link is in its place"
+        case EACCES, EPERM: "GilaMonster isn't allowed to"
+        case ENOENT, ENOTDIR: "the server folder isn't there"
+        case EROFS: "the disk is read-only"
+        case ENOSPC, EDQUOT: "the disk is full"
+        default: "macOS refused (error \(code))"
+        }
+    }
+
     /// Tries once, without waiting. On success writes `.who` as `<kind> <who> <pid>`.
     public static func take(_ root: URL, as kind: Kind, who: String = "GilaMonster", pid: Int32 = getpid()) -> Take {
         let path = root.appendingPathComponent(lockName).path
@@ -59,19 +71,18 @@ public enum SavePauseLock {
         // O_NONBLOCK: a pipe planted at the name can't hang the open; only an ordinary file is used.
         let fd = open(path, O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o644)
         guard fd >= 0 else {
-            let why = String(cString: strerror(errno))
-            return .failed("GilaMonster couldn't open \(lockName) in the server folder (\(why)).")
+            return .failed("GilaMonster couldn't open \(lockName), the file it shares with other backup tools in the server folder: \(plainWhy(errno)).")
         }
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
             close(fd)
-            return .failed("\(lockName) in the server folder isn't an ordinary file, so GilaMonster can't use it.")
+            return .failed("\(lockName), the file GilaMonster shares with other backup tools in the server folder, isn't an ordinary file, so GilaMonster can't use it.")
         }
         if flock(fd, LOCK_EX | LOCK_NB) != 0 {
             let code = errno
             close(fd)
             if code == EWOULDBLOCK { return .busy }
-            return .failed("GilaMonster couldn't lock \(lockName) in the server folder (\(String(cString: strerror(code)))).")
+            return .failed("GilaMonster couldn't use \(lockName), the file it shares with other backup tools in the server folder: \(plainWhy(code)).")
         }
         let held = Held(root: root, kind: kind, fd: fd)
         writeWho(root, line: whoLine(kind, who: who, pid: pid), pid: pid)

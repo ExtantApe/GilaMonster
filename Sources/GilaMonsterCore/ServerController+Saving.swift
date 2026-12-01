@@ -197,7 +197,7 @@ extension ServerController {
         dropIssue(Self.savingLeftOffIssue)
         dropIssue(Self.savingOffIssue)
         if let token = pauseLockOwner as? SavingRecheck {
-            letGoOfPauseLock(ownedBy: token, why: "The server says saving is on, so GilaMonster let go of the save-pause lock.")
+            letGoOfPauseLock(ownedBy: token, why: "The server says saving is on, so GilaMonster let other backup tools copy again.")
         }
     }
 
