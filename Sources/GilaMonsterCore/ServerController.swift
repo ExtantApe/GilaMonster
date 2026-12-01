@@ -163,6 +163,22 @@ public final class ServerController: Identifiable {
     private var backingUp = false
     /// GilaMonster's pause of saving now in progress on this server, shared by overlapping copies (K923).
     var savingGroup: SavingGroup?
+    /// The shared save-pause lock while one of this server's pauses holds it (K943), and what it's held for: a
+    /// SavingGroup, or a SavingRecheck while save-on is still unconfirmed. One fd per server: a second one would see
+    /// this one's hold as busy.
+    var pauseLock: SavePauseLock.Held?
+    var pauseLockOwner: AnyObject?
+    var pauseRecheck: Task<Void, Never>?
+    /// GilaMonster's own stop holds the lock as `stop` until Java exits (K943).
+    var stopLock: SavePauseLock.Held?
+    /// A copy waiting for the other backup tool, for the page (K943). Nil when none is.
+    public internal(set) var copyWait: CopyWait?
+    var copyWaitCancels = 0
+    /// A stop waiting for the other backup tool's copy to finish (K943). Nil when none is.
+    public internal(set) var stopWait: StopWait?
+    var stopWaitTask: Task<Void, Never>?
+    /// The automatic backup the ticker started. The ticker doesn't wait for it (K943), so it can wait its turn.
+    var autoBackup: Task<Void, Never>?
     private var startedStopWhileStarting = false
     private var sleepAssertion: NSObjectProtocol?
     private var pendingRestorePoint: BackupRecord?
@@ -572,10 +588,39 @@ public final class ServerController: Identifiable {
         StopLog.append(record, to: StopLog.file(paths))
     }
 
-    /// Stops the server with a save. `source` is who or what asked, and goes in the server's stop file.
+    /// Stops the server with a save. `source` is who or what asked, and goes in the server's stop file. While another
+    /// backup tool's copy holds the save-pause lock, the stop waits for it, shown on the page, up to the source's time
+    /// limit (K943). When the lock is free it's taken as `stop` and the stop is sent at once.
     public func stop(by source: StopSource) {
         guard state == .running || state == .starting, let process else { return }
-        noteStopAsked(source)
+        if stopWait != nil { noteStopWhileWaiting(source); return }
+        switch checkStopLock() {
+        case .go(let note):
+            sendStop(source, note: note)
+        case .wait(let who):
+            stopWaitTask?.cancel()
+            let id = startStopWait(source, holder: who)
+            stopWaitTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let turn = await self.waitForStopTurn(id) { [weak self] in
+                    guard let self else { return false }
+                    return self.process === process && (self.state == .running || self.state == .starting)
+                }
+                self.stopWaitTask = nil
+                if case .go(let finalSource, let note) = turn, self.process === process, self.state == .running || self.state == .starting {
+                    self.sendStop(finalSource, note: note)
+                }
+            }
+        }
+    }
+
+    /// The stop itself. The deadlines start here, once `stop` is sent, never while waiting for a copy.
+    private func sendStop(_ source: StopSource, note: String?) {
+        guard state == .running || state == .starting, let process else { return }
+        stopWait = nil
+        stopWaitTask?.cancel()
+        stopWaitTask = nil
+        noteStopAsked(source, note: note)
         expectingStop = true
         startedStopWhileStarting = state == .starting
         state = .stopping
@@ -598,13 +643,24 @@ public final class ServerController: Identifiable {
         }
     }
 
-    /// Stops the server immediately, without waiting for a clean save.
+    /// Stops the server immediately, without waiting for a clean save. Never held by the save-pause lock (K943), but
+    /// says so when it cuts another tool's copy short.
     public func forceStop(by source: StopSource) {
         guard process != nil else { return }
-        noteStopAsked(source, note: "Forced, without waiting for a save")
+        stopWait = nil
+        stopWaitTask?.cancel()
+        stopWaitTask = nil
+        var note = "Forced, without waiting for a save"
+        if case .wait(let who) = checkStopLock() {
+            appendWrapper("Force Stop cut short \(who.who)'s copy of the worlds. That copy may be incomplete.", level: .warn)
+            note += ". It cut short \(who.who)'s copy of the worlds"
+        }
+        noteStopAsked(source, note: note)
         expectingStop = true
         process?.kill()
     }
+
+    func cancelRestartAfterStop() { restartAfterStop = false }
 
     public func restart(reason: String = "Restart", by source: StopSource) {
         guard state == .running || state == .starting else { return }
@@ -620,6 +676,12 @@ public final class ServerController: Identifiable {
         let failedToStart = state == .starting && !expectingStop
         stopDeadline?.cancel()
         stopDeadline = nil
+        stopWait = nil
+        stopWaitTask?.cancel()
+        stopWaitTask = nil
+        // The stop's hold ends with the process (K943). A pause's is let go by the pause, which sees the server gone.
+        stopLock?.release()
+        stopLock = nil
         process = nil
         metrics = nil
         startedAt = nil
@@ -722,8 +784,25 @@ public final class ServerController: Identifiable {
             await detectExternalServer()
             return
         }
+        if stopWait != nil { noteStopWhileWaiting(source); return }
+        // The other backup tool's copy first (K943), with the same rules as a server GilaMonster started.
+        var note = "A server GilaMonster hadn't started"
+        switch checkStopLock() {
+        case .go(let why): if let why { note += ". \(why)" }
+        case .wait(let who):
+            let turn = await waitForStopTurn(startStopWait(source, holder: who)) { [weak self] in
+                guard let self, case .external(let now) = self.state, now == pid else { return false }
+                return SystemInfo.isAlive(pid: pid)
+            }
+            switch turn {
+            case .go(_, let waited): if let waited { note += ". \(waited)" }
+            case .calledOff: return
+            case .gone: await detectExternalServer(); return
+            }
+        }
+        defer { stopLock?.release(); stopLock = nil }
         // GilaMonster didn't start this one, so there's no exit code to read: the file says it was asked, then gone.
-        let ask = StopRecord.asked(source, restart: false, note: "A server GilaMonster hadn't started")
+        let ask = StopRecord.asked(source, restart: false, note: note)
         StopLog.append(ask, to: StopLog.file(paths))
         kill(pid, SIGTERM)
         for _ in 0..<60 where SystemInfo.isAlive(pid: pid) { try? await Task.sleep(for: .seconds(1)) }
@@ -748,6 +827,13 @@ public final class ServerController: Identifiable {
         let bare = text.hasPrefix("/") ? String(text.dropFirst()) : text
         if bare == "stop" {
             noteStopAsked(source)
+            // The person's own command isn't held (K943), but they're told when it cuts another tool's copy short.
+            stopWait = nil
+            stopWaitTask?.cancel()
+            stopWaitTask = nil
+            if case .wait(let who) = checkStopLock() {
+                appendWrapper("\(who.who) is copying this server's worlds. Stopping now may cut that copy short.", level: .warn)
+            }
             expectingStop = true
             state = .stopping
         }
@@ -1211,7 +1297,7 @@ public final class ServerController: Identifiable {
         }
         // Automatic backups run only while the server is up: a stopped world isn't changing.
         var dueTrigger: String?
-        if profile.backup.enabled, !backingUp, state == .running, hasWorld, now >= (backupRetryAfter ?? .distantPast) {
+        if profile.backup.enabled, !backingUp, autoBackup == nil, stopWait == nil, state == .running, hasWorld, now >= (backupRetryAfter ?? .distantPast) {
             switch profile.backup.smart.timing {
             case .interval:
                 if now.timeIntervalSince(profile.backup.lastRun ?? .distantPast) >= Double(profile.backup.intervalHours) * 3600 { dueTrigger = "scheduled" }
@@ -1231,30 +1317,47 @@ public final class ServerController: Identifiable {
                 appendWrapper("Skipped the scheduled backup: Folia can only be backed up while stopped.", level: .warn)
                 profile.backup.lastRun = now
             } else {
-                do { try await backupNow(trigger: dueTrigger); backupRetryAfter = nil }
-                catch {
-                    backupRetryAfter = now.addingTimeInterval(3600)
-                    let detail = error.localizedDescription
-                    reportIssue(IssueRecord(
-                        id: "wrapper:backup-refused", ruleID: "wrapper-backup-refused", title: "An automatic backup didn't run", severity: .error, category: "Backups",
-                        explanation: "\(detail) GilaMonster tries again in an hour.",
-                        steps: profile.backup.fallback != nil
-                            ? ["Check \(DriveCheck.name(Backups.destination(profile))) is connected and has room. Backups go only there, and nothing is written anywhere else.", "Or back up by hand once it's back or has room."]
-                            : ["Free up space, or add a storage drive with room on the Backups page.", "Or back up by hand once there's room."],
-                        action: IssueAction(page: "backups", label: "Open Backups"), sample: detail, firstSeen: now, lastSeen: now))
-                    appendWrapper("Scheduled backup failed: \(error.localizedDescription)", level: .error)
-                    raiseAlert("\(displayName)'s backup failed", error.localizedDescription)
+                // Not awaited (K943): a backup may wait up to 20 minutes for another backup tool, and the ticker keeps
+                // restarts, warnings and player counts going meanwhile.
+                autoBackup = Task { @MainActor [weak self] in
+                    await self?.runAutomaticBackup(dueTrigger, at: now)
+                    self?.autoBackup = nil
                 }
             }
         }
         // Daily background checks, spread out by only running while nothing else is happening.
         let day: TimeInterval = 86_400
-        if activity == nil, !checkingPlugins, now.timeIntervalSince(profile.lastPluginCheck ?? .distantPast) > day {
+        if activity == nil, autoBackup == nil, !checkingPlugins, now.timeIntervalSince(profile.lastPluginCheck ?? .distantPast) > day {
             profile.lastPluginCheck = now
             await checkPluginUpdates(autoInstall: true)
         }
-        if activity == nil, now.timeIntervalSince(profile.software.lastCheck ?? .distantPast) > day {
+        if activity == nil, autoBackup == nil, now.timeIntervalSince(profile.software.lastCheck ?? .distantPast) > day {
             await checkSoftwareUpdate(autoInstall: true)
+        }
+    }
+
+    /// One automatic backup, started by the ticker. A failure waits an hour before the next try, if one is still due.
+    func runAutomaticBackup(_ trigger: String, at now: Date) async {
+        do { try await backupNow(trigger: trigger); backupRetryAfter = nil }
+        catch is LockWaitSkipped {
+            // Its own issue is raised already, with its own steps.
+            backupRetryAfter = Date().addingTimeInterval(3600)
+        } catch is CopyWaitCalledOff {
+            // Cancel, Quit or a stop while it waited: nobody needs an alert, and the next try is an hour on as usual.
+            backupRetryAfter = Date().addingTimeInterval(3600)
+            appendWrapper("The automatic backup was called off while it waited. GilaMonster tries again in an hour if a backup is still due then.", level: .info)
+        } catch {
+            backupRetryAfter = Date().addingTimeInterval(3600)
+            let detail = error.localizedDescription
+            reportIssue(IssueRecord(
+                id: "wrapper:backup-refused", ruleID: "wrapper-backup-refused", title: "An automatic backup didn't run", severity: .error, category: "Backups",
+                explanation: "\(detail) GilaMonster tries again in an hour if a backup is still due then.",
+                steps: profile.backup.fallback != nil
+                    ? ["Check \(DriveCheck.name(Backups.destination(profile))) is connected and has room. Backups go only there, and nothing is written anywhere else.", "Or back up by hand once it's back or has room."]
+                    : ["Free up space, or add a storage drive with room on the Backups page.", "Or back up by hand once there's room."],
+                action: IssueAction(page: "backups", label: "Open Backups"), sample: detail, firstSeen: now, lastSeen: now))
+            appendWrapper("Scheduled backup failed: \(error.localizedDescription)", level: .error)
+            raiseAlert("\(displayName)'s backup failed", error.localizedDescription)
         }
     }
 
@@ -1848,6 +1951,7 @@ public final class ServerController: Identifiable {
         if state == .running, profile.software.flavor == .folia {
             throw AppError("Folia can't pause saving, so it can only be backed up while stopped. Stop the server, then back up.")
         }
+        guard stopWait == nil else { throw AppError("The server is waiting to stop, so it isn't backed up now. Back up once it has stopped: a stopped server needs no pause.") }
         backingUp = true
         defer { backingUp = false }
         pinBackupFolder()
@@ -1870,10 +1974,19 @@ public final class ServerController: Identifiable {
             // The slow looking is done before saving is paused.
             let prepared = await prepareClone(scope: effectiveScope)
             clone = prepared.clone?.folder
+            let paused: (hold: SavingHold, saved: Bool)
+            do { paused = try await beginSavingPause(for: "a backup") } catch is CancellationError {
+                throw CopyWaitCalledOff(message: "The backup was called off while it waited for another backup tool. Nothing was copied.")
+            }
+            // Counted from save-off, after any wait for the other tool (K943).
             let pausedAt = Date()
-            let paused = await beginSavingPause()
             hold = paused.hold
             if !paused.saved { appendWrapper("The server didn't confirm its save in time. Backing up anyway.", level: .warn) }
+            // Saving was off before this pause, so the copy was made with it off, and nothing here kept it off (K943).
+            let leftOff = paused.hold.group?.leftOffByOwner == true
+            if leftOff {
+                notes.append("Saving was already off when this backup began. GilaMonster didn't turn it off and left it as it was. GilaMonster can't tell whether something turned saving back on while the worlds were copied, so they may not match each other exactly.")
+            }
             if !paused.hold.first, !paused.hold.ended {
                 appendWrapper("Another of GilaMonster's copies of this server already has saving paused, so this backup shares that pause. Saving goes back on when the last of them ends.", level: .info)
             }
@@ -1891,8 +2004,11 @@ public final class ServerController: Identifiable {
                 let seconds = Int(Date().timeIntervalSince(pausedAt).rounded())
                 let files = plan.held.count - plan.worlds.count
                 let rest = plan.after.isEmpty ? "" : " Copying the other \(plan.after.count) item\(plan.after.count == 1 ? "" : "s") now"
+                let worldWords = "\(plan.worlds.count) world folder\(plan.worlds.count == 1 ? "" : "s") and \(files) file\(files == 1 ? "" : "s")"
                 appendWrapper(reply == .stillHeld
-                              ? "The worlds were copied in \(seconds) s (\(plan.worlds.count) world folder\(plan.worlds.count == 1 ? "" : "s") and \(files) file\(files == 1 ? "" : "s")). Saving stays paused until GilaMonster's other copy of this server finishes.\(rest.isEmpty ? "" : rest + ".")"
+                              ? "The worlds were copied in \(seconds) s (\(worldWords)). Saving stays paused until GilaMonster's other copy of this server finishes.\(rest.isEmpty ? "" : rest + ".")"
+                              : reply == .leftOff
+                              ? "Saving was already off, so GilaMonster left it off while \(worldWords) were copied, in \(seconds) s.\(rest.isEmpty ? "" : rest + ".")"
                               : "Saving was paused for \(seconds) s while \(plan.worlds.count) world folder\(plan.worlds.count == 1 ? "" : "s") and \(files) file\(files == 1 ? "" : "s") were copied.\(rest.isEmpty ? "" : rest + ", with saving on.")", level: .info)
                 let careful = plan.why.keys.sorted().map { "\($0) (\(plan.why[$0]!))" }
                 if !careful.isEmpty { appendWrapper("Copied with saving paused, to be safe: \(careful.joined(separator: "; ")).", level: .info) }
@@ -1988,7 +2104,15 @@ public final class ServerController: Identifiable {
         let expectedSize = everything.filter { $0.scope == effectiveScope }.max(by: BackupCaps.older)?.size ?? sourceBytes / 2
         var record = try await Backups.create(profile, root: clone ?? paths.root, trigger: trigger, scope: scope, into: into, alsoStopIf: capWatch, expected: expectedSize,
                                             note: notes.isEmpty ? nil : notes.joined(separator: " "))
-        if let hold, !hold.ended { await endSavingPause(hold, after: "a backup") }
+        if let hold, !hold.ended {
+            // No clone: the archive was made from the live files, so a save-on by someone else during it matters (K943).
+            if await endSavingPause(hold, after: "a backup") == .alreadyOn {
+                let line = "Saving was turned back on by something else while the files were being archived, so the worlds may not match each other exactly."
+                appendWrapper("Something turned saving back on while the backup was being made. The backup is kept, with a note.", level: .warn)
+                record.warning = [record.warning, line].compactMap { $0 }.joined(separator: " ")
+                try? Backups.rewriteSidecar(record, in: into ?? Backups.destination(profile))
+            }
+        }
         record.location = (into ?? Backups.destination(profile)).path
         profile.backup.lastRun = record.date
         if Self.routineTriggers.contains(trigger) { profile.backup.playedSinceBackup = false }
@@ -2270,6 +2394,10 @@ public final class ServerController: Identifiable {
     /// Stops the server if it's running, for actions that need it down.
     func stopAndWait(_ what: String) async throws {
         if state == .running || state == .starting { stop(by: .app(what)) }
+        // A wait for another backup tool's copy has its own limit; the 3 minutes count from the stop being sent.
+        while stopWait != nil { try? await Task.sleep(for: .milliseconds(250)) }
+        // Don't Stop was chosen while it waited: nothing to wait for.
+        if state == .running || state == .starting { throw AppError("The stop was called off, so nothing was changed.") }
         for _ in 0..<(180 * 4) where state.isLive { try? await Task.sleep(for: .milliseconds(250)) }
         guard state.canStart else { throw AppError("The server didn't stop, so nothing was changed.") }
     }

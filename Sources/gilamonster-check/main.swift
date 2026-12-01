@@ -297,6 +297,7 @@ if CommandLine.arguments.contains("--connections") {
     stopLogChecks()
     backupCloneChecks()
     await backupPausePlanChecks()
+    await savePauseLockChecks()
     drillCopyChecks()
     quitReasonChecks()
     await sessionAccessChecks()
@@ -340,13 +341,30 @@ if CommandLine.arguments.contains("--connections") {
     exit(failures.isEmpty ? 0 : 1)
 }
 
-// ... --backup-pause  Only the K923 backup pause checks: offline, then on a stand-in server (needs a JDK). No TCP port.
+// ... --backup-pause  Only the K923 backup pause and K943 save-pause lock checks: offline, then on a stand-in server (needs a JDK). No TCP port.
 if CommandLine.arguments.contains("--backup-pause") {
     await backupPausePlanChecks()
+    await savePauseLockChecks()
     if let jdk = await JavaManager.discover().first(where: { FileManager.default.isExecutableFile(atPath: URL(fileURLWithPath: $0.path).deletingLastPathComponent().appendingPathComponent("javac").path) }) {
         let jar = folder("pause-jar").appendingPathComponent("standin.jar")
         do { try await buildStandIn(jdk: jdk, into: jar) } catch { failures.append("stand-in: \(error)") }
         await backupPauseLifecycle(jar: jar, jdk: jdk)
+        await savePauseLockLifecycle(jar: jar, jdk: jdk)
+    } else { print("  skipped the stand-in part: no JDK found") }
+    ProcessWatch.shared.killLeftovers()
+    cleanUpScratch()
+    print("\n\(passed) passed, \(failures.count) failed")
+    for failure in failures { print("  - \(failure)") }
+    exit(failures.isEmpty ? 0 : 1)
+}
+
+// ... --save-pause-lock  Only the K943 save-pause lock and stop guard checks: offline, then on a stand-in. No TCP port.
+if CommandLine.arguments.contains("--save-pause-lock") {
+    await savePauseLockChecks()
+    if let jdk = await JavaManager.discover().first(where: { FileManager.default.isExecutableFile(atPath: URL(fileURLWithPath: $0.path).deletingLastPathComponent().appendingPathComponent("javac").path) }) {
+        let jar = folder("lock-jar").appendingPathComponent("standin.jar")
+        do { try await buildStandIn(jdk: jdk, into: jar) } catch { failures.append("stand-in: \(error)") }
+        await savePauseLockLifecycle(jar: jar, jdk: jdk)
     } else { print("  skipped the stand-in part: no JDK found") }
     ProcessWatch.shared.killLeftovers()
     cleanUpScratch()
@@ -4264,6 +4282,8 @@ func localAddresses() -> [String] {
         await drillCopyLifecycle(jar: root.appendingPathComponent("standin.jar"), jdk: jdk)
         // What a backup copies with saving paused, and what after (K923).
         await backupPauseLifecycle(jar: root.appendingPathComponent("standin.jar"), jdk: jdk)
+        // The save-pause lock shared with another backup tool, and the stop guard (K943).
+        await savePauseLockLifecycle(jar: root.appendingPathComponent("standin.jar"), jdk: jdk)
     } catch { failures.append("lifecycle: \(error)") }
 }
 
@@ -4317,7 +4337,12 @@ func buildStandIn(jdk: JavaRuntime, into jar: URL) async throws {
                 if (!dir.isBlank()) { Files.createDirectories(Path.of(dir)); Files.writeString(Path.of(dir, "late-save-on.txt"), "written at save-on"); }
               }
               // echo-save-on plays a broadcast that only quotes the reply, in place of the reply itself (K923 review).
-              if (new File("echo-save-on").exists()) log("INFO", "[Server] Automatic saving is now enabled");
+              // rpc-autosave-on plays autosave turned on over the management connection instead of a reply (K943).
+              if (new File("rpc-autosave-on").exists()) new Thread(() -> {
+                try { Thread.sleep(300); } catch (InterruptedException e) { return; }
+                log("INFO", "Update autosave from false to true");
+              }).start();
+              else if (new File("echo-save-on").exists()) log("INFO", "[Server] Automatic saving is now enabled");
               else if (!new File("ignore-save-on").exists()) log("INFO", was ? "Saving is already turned on" : "Automatic saving is now enabled");
             }
             // slow-flush takes 3 seconds over the flush; crash-on-flush dies part way, as a server can (K923 review).
@@ -5100,6 +5125,7 @@ func makePack(_ name: String, _ files: [String: String], inside: String? = nil) 
     stopLogChecks()
     backupCloneChecks()
     await backupPausePlanChecks()
+    await savePauseLockChecks()
     drillCopyChecks()
     quitReasonChecks()
     await sessionAccessChecks()

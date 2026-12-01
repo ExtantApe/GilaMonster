@@ -32,7 +32,7 @@ import Foundation
     // Every banner the server window shows is in that one row.
     let row = rootView.components(separatedBy: "@ViewBuilder private var banners: some View {\n").dropFirst().first?.components(separatedBy: "\n    private var isExternal").first ?? ""
     check(row.hasPrefix("        VStack(spacing: 8) {\n            KeychainBanner()\n"), "the row starts with the Keychain banner")
-    equal(row.components(separatedBy: "Callout(").count - 1, 4, "then its four callouts: disk space, a notice, a server running outside GilaMonster and an app update")
+    equal(row.components(separatedBy: "Callout(").count - 1, 6, "then its six callouts: disk space, a notice, a stop waiting for another backup tool, a copy waiting its turn, a server running outside GilaMonster and an app update")
     check(row.contains("TrialBanner(server: server)"), "and the test copy's banner")
     func uses(_ call: String) -> Int { sources.values.reduce(0) { $0 + $1.components(separatedBy: call).count - 1 } }
     equal(uses("KeychainBanner()"), 2, "the Keychain banner is shown in two places: that row and the welcome screen, which has no inspector")

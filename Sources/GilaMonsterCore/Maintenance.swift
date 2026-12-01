@@ -369,5 +369,15 @@ public enum Trial {
             result = try await Tool.run("/bin/cp", ["-RL", source.path, target.path])
         }
         guard result.ok else { throw AppError("Couldn't copy the server: \(result.err.prefix(200))") }
+        dropSavePauseFiles(target)
+    }
+
+    /// The copy is GilaMonster's own server: the real one's save-pause files (K943) mean nothing in it, and a hold
+    /// marker copied across would stop its copies. Only those names, only at the top, only files.
+    static func dropSavePauseFiles(_ copy: URL) {
+        for item in FileOps.children(copy) where SavePauseLock.isOwnFile(item.lastPathComponent) {
+            let values = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if values?.isDirectory != true || values?.isSymbolicLink == true { unlink(item.path) }
+        }
     }
 }

@@ -223,6 +223,18 @@ extension SessionAccessService {
         return answer
     }
 
+    /// The state after a stop or restart, and when the stop is waiting for another backup tool's copy (K943), what
+    /// for and until when, so the caller knows the server is still running on purpose.
+    @MainActor static func stopReply(_ server: ServerController) -> [String: Any] {
+        var out: [String: Any] = ["state": server.state.title]
+        if let wait = server.stopWait {
+            out["waiting"] = wait.words
+            out["waitingFor"] = wait.holder
+            if let deadline = wait.deadline { out["goesAheadAt"] = ISO8601DateFormatter().string(from: deadline) }
+        }
+        return out
+    }
+
     func act(_ action: SessionAction, request: SessionAccess.Request, server: ServerController?, log: URL) async -> Data {
         // The caller's name is shown in prompts, notices, the menu and the server's log, so control and format
         // characters (line breaks, bidi overrides) are taken out.
@@ -432,12 +444,12 @@ extension SessionAccessService {
                 let server = server!
                 server.appendWrapper("A session (\(caller)) stopped the server.", level: .info)
                 server.stop(by: .session(caller: caller))
-                return done(["state": server.state.title])
+                return done(Self.stopReply(server))
 
             case .restart:
                 let server = server!
                 server.restart(reason: "Restart asked for by a session (\(caller))", by: .session(caller: caller))
-                return done(["state": server.state.title])
+                return done(Self.stopReply(server))
 
             case .publish:
                 let server = server!
