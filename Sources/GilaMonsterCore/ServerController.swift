@@ -177,6 +177,12 @@ public final class ServerController: Identifiable {
     /// A stop waiting for the other backup tool's copy to finish (K943). Nil when none is.
     public internal(set) var stopWait: StopWait?
     var stopWaitTask: Task<Void, Never>?
+    /// How the last stop wait ended, for VoiceOver to say (K943 review).
+    public internal(set) var stopWaitEnd: StopWaitEnd? {
+        didSet { if let stopWaitEnd { Self.stopWaitEnded?(stopWaitEnd) } }
+    }
+    /// Set by the app to have each end said by VoiceOver, whether or not the server's window is open.
+    public static var stopWaitEnded: (@MainActor (StopWaitEnd) -> Void)?
     /// The automatic backup the ticker started. The ticker doesn't wait for it (K943), so it can wait its turn.
     var autoBackup: Task<Void, Never>?
     private var startedStopWhileStarting = false
@@ -676,6 +682,8 @@ public final class ServerController: Identifiable {
         let failedToStart = state == .starting && !expectingStop
         stopDeadline?.cancel()
         stopDeadline = nil
+        // A stop still waiting for another tool's copy: the server went by itself, and VoiceOver is told so.
+        if stopWait != nil { stopWaitEnd = StopWaitEnd(words: "\(displayName) stopped by itself, so there's nothing left to wait for.") }
         stopWait = nil
         stopWaitTask?.cancel()
         stopWaitTask = nil
@@ -787,6 +795,8 @@ public final class ServerController: Identifiable {
         if stopWait != nil { noteStopWhileWaiting(source); return }
         // The other backup tool's copy first (K943), with the same rules as a server GilaMonster started.
         var note = "A server GilaMonster hadn't started"
+        // Quit or a signal can shorten the wait; the stop file names whatever asked last.
+        var source = source
         switch checkStopLock() {
         case .go(let why): if let why { note += ". \(why)" }
         case .wait(let who):
@@ -795,18 +805,22 @@ public final class ServerController: Identifiable {
                 return SystemInfo.isAlive(pid: pid)
             }
             switch turn {
-            case .go(_, let waited): if let waited { note += ". \(waited)" }
+            case .go(let finalSource, let waited):
+                source = finalSource
+                if let waited { note += ". \(waited)" }
             case .calledOff: return
             case .gone: await detectExternalServer(); return
             }
         }
-        defer { stopLock?.release(); stopLock = nil }
         // GilaMonster didn't start this one, so there's no exit code to read: the file says it was asked, then gone.
         let ask = StopRecord.asked(source, restart: false, note: note)
         StopLog.append(ask, to: StopLog.file(paths))
         kill(pid, SIGTERM)
         for _ in 0..<60 where SystemInfo.isAlive(pid: pid) { try? await Task.sleep(for: .seconds(1)) }
-        let gone = StopRecord.exited(code: nil, outcome: SystemInfo.isAlive(pid: pid) ? .stillRunning : .gone, ask: ask)
+        let alive = SystemInfo.isAlive(pid: pid)
+        // The stop's hold lasts until that Java process exits, as for a server GilaMonster started.
+        if alive { keepStopLockUntilGone(pid) } else { stopLock?.release(); stopLock = nil }
+        let gone = StopRecord.exited(code: nil, outcome: alive ? .stillRunning : .gone, ask: ask)
         StopLog.append(gone, to: StopLog.file(paths))
         lastStop = gone
         await detectExternalServer()

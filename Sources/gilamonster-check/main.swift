@@ -4377,7 +4377,8 @@ func buildStandIn(jdk: JavaRuntime, into jar: URL) async throws {
             }
             case "tps" -> log("INFO", "TPS from last 1m, 5m, 15m: *20.0, 19.5, 18.25");
             case "mspt" -> { log("INFO", "Server tick times (avg/min/max) from last 5s, 10s, 1m:"); log("INFO", "1.2/0.9/3.1, 1.5/0.8/4.0, 2.5/0.7/9.9"); }
-            case "stop" -> { log("INFO", "Stopping the server"); socket.close(); System.exit(0); }
+            // slow-stop takes 3 seconds to shut down, as a real world's save does (K943 review).
+            case "stop" -> { log("INFO", "Stopping the server"); if (new File("slow-stop").exists()) Thread.sleep(3000); socket.close(); System.exit(0); }
             default -> log("INFO", "Unknown command");
           }
         }

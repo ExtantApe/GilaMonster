@@ -56,10 +56,16 @@ public enum SavePauseLock {
     public static func take(_ root: URL, as kind: Kind, who: String = "GilaMonster", pid: Int32 = getpid()) -> Take {
         let path = root.appendingPathComponent(lockName).path
         // O_NOFOLLOW: a link in its place is refused, never followed. O_CREAT only makes an empty file; it's never written.
-        let fd = open(path, O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o644)
+        // O_NONBLOCK: a pipe planted at the name can't hang the open; only an ordinary file is used.
+        let fd = open(path, O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o644)
         guard fd >= 0 else {
             let why = String(cString: strerror(errno))
             return .failed("GilaMonster couldn't open \(lockName) in the server folder (\(why)).")
+        }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            close(fd)
+            return .failed("\(lockName) in the server folder isn't an ordinary file, so GilaMonster can't use it.")
         }
         if flock(fd, LOCK_EX | LOCK_NB) != 0 {
             let code = errno
@@ -81,7 +87,14 @@ public enum SavePauseLock {
         let who = root.appendingPathComponent(whoName)
         let temp = root.appendingPathComponent("\(prefix)tmp.\(pid)")
         unlink(who.path)
-        guard (try? Data((line + "\n").utf8).write(to: temp)) != nil else { return }
+        // A link or anything else left at the temp name is removed, never followed: O_EXCL with O_NOFOLLOW makes a new file.
+        unlink(temp.path)
+        let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { return }
+        let bytes = Array((line + "\n").utf8)
+        let written = bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        close(fd)
+        guard written == bytes.count else { unlink(temp.path); return }
         if rename(temp.path, who.path) != 0 { unlink(temp.path) }
     }
 

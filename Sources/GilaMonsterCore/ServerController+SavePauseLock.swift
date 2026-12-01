@@ -7,8 +7,29 @@ public struct CopyWait: Equatable, Sendable {
     public var what: String
     /// Who has it, in words: "PlayBackup has saving paused (copying worlds)".
     public var reason: String
+    /// The tool it waits for, as it named itself, made safe to show.
+    public var holder: String
     public var since: Date
     public var limit: TimeInterval
+
+    /// When the copy is skipped if it's still waiting.
+    public var skipsAt: Date { since.addingTimeInterval(limit) }
+
+    /// One sentence for the banner: what happens next, with a clock time rather than a length.
+    public var words: String {
+        "\(reason). GilaMonster starts \(Self.it(what)) as soon as \(holder) finishes, and skips it at \(StopWait.clock(skipsAt)) if \(holder) is still copying then."
+    }
+
+    /// "a backup" becomes "the backup", for a button's spoken label and the sentence above.
+    public static func it(_ what: String) -> String {
+        what.hasPrefix("a ") ? "the " + what.dropFirst(2) : what
+    }
+}
+
+/// How a stop's wait for another tool's copy ended, for VoiceOver (K943 review). A new id each time.
+public struct StopWaitEnd: Equatable, Sendable {
+    public var id = UUID()
+    public var words: String
 }
 
 /// A stop waiting for the other backup tool's copy to finish (K943), for the page and the session reply.
@@ -35,11 +56,12 @@ public struct StopWait: Equatable, Sendable {
 
     /// One sentence for the banner and the log.
     public var words: String {
-        let limit = deadline.map { " It goes ahead anyway at \(Self.clock($0))." } ?? " Stop Anyway stops it now; Don't Stop keeps it running."
-        return "\(holder) is copying this server's worlds, so the stop waits until it finishes.\(limit)"
+        let limit = deadline.map { " If \(holder) is still copying at \(Self.clock($0)), the server stops then and that copy may be cut short." }
+            ?? (canCallOff ? " Stop Anyway stops it now. Don't Stop keeps it running." : " Stop Anyway stops it now.")
+        return "\(holder) is copying this server's worlds. The server stops as soon as \(holder) finishes.\(limit)"
     }
 
-    static func clock(_ date: Date) -> String {
+    public static func clock(_ date: Date) -> String {
         let f = DateFormatter()
         f.timeStyle = .short
         f.dateStyle = .none
@@ -109,12 +131,16 @@ extension ServerController {
         let quit = BackupClones.stopCheck(since: stops)
         let cancels = copyWaitCancels
         var shown: String?
+        var lastHold: SavePauseLock.Hold?
         defer { if copyWait?.id == id { copyWait = nil } }
         while true {
             let holds = SavePauseLock.liveHolds(root)
             var reason: String
+            var holder: String
+            lastHold = holds.first
             if let hold = holds.first {
                 reason = "\(hold.who) asked for no copies for now (\(hold.why))"
+                holder = hold.who
             } else if let group = savingGroup, group.process === process {
                 return .join(group)
             } else if let held = pauseLock, held.isHeld {
@@ -133,15 +159,16 @@ extension ServerController {
                 case .busy:
                     let who = SavePauseLock.readWho(root)
                     reason = who.kind == .stop ? "\(who.who) is stopping the server" : "\(who.who) has saving paused to copy the worlds"
+                    holder = who.who
                 }
             }
             if shown != reason {
                 appendWrapper("Waiting to start \(what): \(reason). GilaMonster checks again every \(Self.seconds(Self.lockPoll.seconds)), for up to \(Self.minutes(Self.copyWaitLimit)).", level: .info)
                 shown = reason
-                copyWait = CopyWait(id: id, what: what, reason: reason, since: started, limit: Self.copyWaitLimit)
+                copyWait = CopyWait(id: id, what: what, reason: reason, holder: holder, since: started, limit: Self.copyWaitLimit)
             }
             if Date().timeIntervalSince(started) >= Self.copyWaitLimit {
-                throw skipped(what, because: nil)
+                throw skipped(what, because: nil, hold: lastHold)
             }
             try? await Task.sleep(for: Self.lockPoll)
             if let why = quit() { appendWrapper("Stopped waiting to start \(what): \(why).", level: .info); throw CancellationError() }
@@ -157,9 +184,19 @@ extension ServerController {
     }
 
     /// The skip: logged, kept as an event, and raised as its own issue with what happens next.
-    private func skipped(_ what: String, because: String?) -> LockWaitSkipped {
+    /// `hold`: the other tool's hold marker that kept it waiting, named with its file and program number so the owner
+    /// knows what to remove if that tool is gone and the number now belongs to something else.
+    private func skipped(_ what: String, because: String?, hold: SavePauseLock.Hold? = nil) -> LockWaitSkipped {
+        let file = hold.map { "\(SavePauseLock.holdPrefix)\($0.pid)" }
+        let skippedWhat = what == "a backup" ? "this backup" : what
         let message = because.map { "\(what.prefix(1).uppercased() + what.dropFirst()) was skipped. \($0)" }
-            ?? "Another backup tool was still copying after \(Self.minutes(Self.copyWaitLimit)), so \(what == "a backup" ? "this backup" : what) was skipped."
+            ?? hold.map { "\($0.who) still asked for no copies after \(Self.minutes(Self.copyWaitLimit)) (\($0.why)), so \(skippedWhat) was skipped. The request is the file \(file ?? "") in the server folder, and it lasts while program number \($0.pid) is running." }
+            ?? "Another backup tool was still copying after \(Self.minutes(Self.copyWaitLimit)), so \(skippedWhat) was skipped."
+        var steps = ["An automatic backup is tried again after an hour if one is still due. A backup, Lab copy or plugin check started by hand isn't: start it again once the other tool has finished.",
+                     "If the other tool seems stuck, check it's still running and what it's doing."]
+        if let hold, let file {
+            steps.append("If \(hold.who) isn't running, program number \(hold.pid) is something else now. Remove \(file) from the server folder, and copies can start again.")
+        }
         appendWrapper(message, level: .warn)
         recordEvent(.backup, "Skipped while another backup tool was copying", detail: message)
         let now = Date()
@@ -167,8 +204,7 @@ extension ServerController {
             id: Self.lockWaitIssue, ruleID: "wrapper-backup-lock-wait",
             title: because == nil ? "A copy waited too long for another backup tool" : "A copy was skipped: the save-pause lock couldn't be used", severity: .warning, category: "Backups",
             explanation: message,
-            steps: ["An automatic backup is tried again after an hour if one is still due. A backup, Lab copy or plugin check started by hand isn't: start it again once the other tool has finished.",
-                    "If the other tool seems stuck, check it's still running and what it's doing."],
+            steps: steps,
             action: IssueAction(page: "backups", label: "Open Backups"), sample: message, firstSeen: now, lastSeen: now))
         return LockWaitSkipped(message: message)
     }
@@ -221,6 +257,21 @@ extension ServerController {
 
     // MARK: Stops
 
+    /// A left-over server that's still alive after its SIGTERM wait keeps the stop's hold until it exits, so the other
+    /// tool doesn't start a copy of a server on its way down. Ends early only if the hold was let go another way.
+    func keepStopLockUntilGone(_ pid: Int32) {
+        guard let held = stopLock, held.isHeld else { return }
+        Task { @MainActor [weak self] in
+            while SystemInfo.isAlive(pid: pid) {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, self.stopLock === held else { return }
+            }
+            guard let self, self.stopLock === held else { return }
+            held.release()
+            self.stopLock = nil
+        }
+    }
+
     enum StopCheck {
         case go(note: String?)
         case wait(SavePauseLock.Who)
@@ -267,6 +318,17 @@ extension ServerController {
 
     func waitForStopTurn(_ id: UUID, stillThere: @escaping @MainActor () -> Bool) async -> StopTurn {
         defer { if stopWait?.id == id { stopWait = nil } }
+        let turn = await lookForStopTurn(id, stillThere: stillThere)
+        switch turn {
+        case .go: stopWaitEnd = StopWaitEnd(words: "Stopping \(displayName) now.")
+        case .gone: stopWaitEnd = StopWaitEnd(words: "\(displayName) stopped by itself, so there's nothing left to wait for.")
+        // Don't Stop says it there; a stop taken over by Force Stop or a typed stop says nothing more.
+        case .calledOff: break
+        }
+        return turn
+    }
+
+    private func lookForStopTurn(_ id: UUID, stillThere: @escaping @MainActor () -> Bool) async -> StopTurn {
         let step = min(Duration.milliseconds(250), Self.lockPoll)
         var lastLook = Date()
         while true {
@@ -327,6 +389,7 @@ extension ServerController {
         stopWait = nil
         cancelRestartAfterStop()
         appendWrapper("Don't Stop: the stop asked by \(wait.source.words()) was called off. The server keeps running.", level: .info)
+        stopWaitEnd = StopWaitEnd(words: "The stop was called off. \(displayName) keeps running.")
         recordEvent(.stop, "A waiting stop was called off", detail: "Asked by \(wait.source.words()), while \(wait.holder) was copying.")
     }
 
