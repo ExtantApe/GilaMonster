@@ -165,7 +165,7 @@ final class ProcessWatch: @unchecked Sendable {
         for pid in pids where pid != me { for child in ProcessWatch.children(of: pid) { pids.insert(child) } }
         var foundJVMs: [SeenJVM] = []
         var foundListeners: [SeenListener] = []
-        lock.lock(); let settled = Set(jvms.filter { $0.value.directory != nil }.keys); lock.unlock()
+        lock.lock(); let settled = Set(jvms.filter { ProcessWatch.isSettled($0.value.directory) }.keys); lock.unlock()
         for pid in [me] + pids.sorted() {
             let program = ProcessWatch.path(of: pid) ?? ""
             let name = URL(fileURLWithPath: program).lastPathComponent
@@ -181,12 +181,20 @@ final class ProcessWatch: @unchecked Sendable {
         known = pids.filter { SystemInfo.isAlive(pid: $0) }
         for jvm in foundJVMs {
             // Keep the first full reading: a process that is exiting can lose its folder.
-            if let old = jvms[jvm.pid], old.path == jvm.path, old.directory != nil { continue }
+            if let old = jvms[jvm.pid], old.path == jvm.path, ProcessWatch.isSettled(old.directory) { continue }
+            if let old = jvms[jvm.pid], old.path == jvm.path, old.directory != nil, jvm.directory == nil { continue }
             jvms[jvm.pid] = jvm
         }
         listeners.formUnion(foundListeners)
         samples += 1
         lock.unlock()
+    }
+
+    /// A reading of where a JVM runs that can be kept. HotSpot steps into its hsperfdata_<user> folder for a moment
+    /// while it makes or removes its performance-data file, then steps back, so a sample taken just then is read again.
+    static func isSettled(_ directory: String?) -> Bool {
+        guard let directory else { return false }
+        return !URL(fileURLWithPath: directory).lastPathComponent.hasPrefix("hsperfdata_")
     }
 
     /// One spelling for a path, whether or not it still exists. Foundation writes /private/tmp as /tmp only for
@@ -375,6 +383,8 @@ func adoptStandInPorts() {
     equal(problems(java("-version")), [], "asking Java its version runs no program")
     equal(ExemptionAudit.problems(jvms: [java("-Xmx512M -jar standin.jar", in: "/private/tmp/made-up-scratch/test-copies/gone")], listeners: [], scratch: "/tmp/made-up-scratch"), [],
           "a folder that's since been deleted is still matched to the scratch folder, with or without /private")
+    check(!ProcessWatch.isSettled("/private/var/folders/xx/made-up/T/hsperfdata_someone") && ProcessWatch.isSettled("/made/up/scratch/server") && !ProcessWatch.isSettled(nil),
+          "a JVM seen for a moment in its hsperfdata folder is read again, and a real folder is kept")
     check(problems(java("-d out StandIn.java", tool: "/made/up/jdk/bin/javac")).contains { $0.contains("no -Xmx") }, "the compiler is a JVM too")
     equal(problems(java("-J-Xmx256m -d out StandIn.java", in: "/made/up/elsewhere", tool: "/made/up/jdk/bin/javac")), [], "and takes its heap behind -J")
     equal(ExemptionAudit.problems(jvms: [], listeners: [SeenListener(pid: 9, program: "java", port: 25597)], scratch: home), ["java (pid 9) listened on TCP port 25597"], "any listening TCP port is caught")
