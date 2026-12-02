@@ -83,9 +83,15 @@ func trialLog(_ log: URL) -> [String] {
     check(TrialCopyPlan.make(fileAt, clones: clones).kept["logs"]?.contains("isn't a folder") == true, "a file at a listed name is kept")
     check(TrialCopyPlan.whyKept(odd, "nothing-here") == "it isn't there", "a missing folder is simply not there")
 
-    section("Test copy (K935): the room check, with a floor of 5 GB or 5% of the disk")
-    equal(TrialCopyPlan.floor(total: 50_000_000_000), 5_000_000_000, "a small disk keeps 5 GB")
-    equal(TrialCopyPlan.floor(total: 1_000_000_000_000), 50_000_000_000, "a big one keeps 5%")
+    section("Test copy (K935): the room check, with a floor of 5 GB or 5% of the disk, whichever is smaller")
+    equal(TrialCopyPlan.floor(total: 900_000_000_000), 5_000_000_000, "a made-up 900 GB disk keeps 5 GB, though 5% would be 45 GB (owner, 2026-12-02)")
+    equal(TrialCopyPlan.floor(total: 50_000_000_000), 2_500_000_000, "a small disk, where 5% is under 5 GB, keeps 5%")
+    equal(TrialCopyPlan.floor(total: 100_000_000_000), 5_000_000_000, "at 100 GB the two are the same")
+    var anyPlan = TrialCopyPlan(); anyPlan.bytes = 1_000_000
+    check(anyPlan.roomRefusal(free: 6_000_000_000, total: 900_000_000_000) == nil, "6 GB free on the 900 GB disk is enough: the floor is the smaller one")
+    check(anyPlan.roomRefusal(free: 3_000_000_000, total: 50_000_000_000) == nil, "3 GB free on the small disk is enough")
+    check(anyPlan.roomRefusal(free: 2_000_000_000, total: 50_000_000_000)?.contains("2.5 GB free to start") == true,
+          "under both is refused: \(anyPlan.roomRefusal(free: 2_000_000_000, total: 50_000_000_000) ?? "")")
     var clonePlan = TrialCopyPlan(); clonePlan.bytes = 80_000_000_000
     check(clonePlan.roomRefusal(free: nil, total: nil)?.contains("couldn't read how much free space") == true, "unknown free space is refused")
     check(clonePlan.roomRefusal(free: 10, total: 0) != nil, "a disk with no size is refused")
@@ -97,6 +103,45 @@ func trialLog(_ log: URL) -> [String] {
     check(tooFull.contains("full copy is needed (linked is a link)") && tooFull.contains("25 GB free") && tooFull.contains("The disk has 24 GB free"),
           "a full copy needs its size plus the floor, and the refusal says so: \(tooFull)")
     check(fullPlan.roomRefusal(free: 25_000_000_000, total: 100_000_000_000) == nil, "with room for both, a full copy goes ahead")
+
+    section("Test copy (K935 review): a link deeper down is followed when planning, as cp -RL follows it")
+    let deep = base.appendingPathComponent("deep-link-server", isDirectory: true)
+    let outside = folder("trial-plan/outside")
+    write(String(repeating: "z", count: 20_000), outside.appendingPathComponent("data/big.bin"))
+    write("level", outside.appendingPathComponent("a-world/level.dat"))
+    write("region", outside.appendingPathComponent("a-world/region/r.0.0.mca"))
+    file("world/level.dat", in: deep)
+    file("plugins/MadeUp.jar", in: deep)
+    file("maps/readme.txt", in: deep)
+    file("server.properties", "level-name=world\n", in: deep)
+    try? fm.createSymbolicLink(at: deep.appendingPathComponent("plugins/linked-data"), withDestinationURL: outside.appendingPathComponent("data"))
+    try? fm.createSymbolicLink(at: deep.appendingPathComponent("maps/linked-world"), withDestinationURL: outside.appendingPathComponent("a-world"))
+    let deepPlan = TrialCopyPlan.make(deep, clones: clones)
+    check(deepPlan.fullCopyWhy?.contains("is a link") == true, "a link inside a folder means a full copy: \(deepPlan.fullCopyWhy ?? "clones")")
+    check(deepPlan.bytes >= 20_000, "and what the link reaches is counted: \(deepPlan.bytes)")
+    check(deepPlan.unreadable == nil, "everything could be read: \(deepPlan.unreadable ?? "")")
+    check(deepPlan.plan.held.contains("maps") && !deepPlan.plan.after.contains("maps"), "a folder with a link to a world is copied with saving paused: \(deepPlan.plan)")
+    check(deepPlan.plan.why["maps"]?.contains("links to a world") == true, "and the log says why: \(deepPlan.plan.why["maps"] ?? "")")
+    check(deepPlan.plan.after.contains("plugins"), "a link to plain data is still copied with saving on")
+    equal(Set(deepPlan.plan.held + deepPlan.plan.after), Set(deepPlan.items), "every item is still copied once")
+    let tight = deepPlan.roomRefusal(free: 5_000_010_000, total: 100_000_000_000) ?? ""
+    check(tight.contains("A full copy is needed") && tight.contains("is a link"), "room for the floor but not the linked data is refused: \(tight)")
+    check(deepPlan.roomRefusal(free: 6_000_000_000, total: 100_000_000_000) == nil, "with room for both it goes ahead")
+    // Fails closed: a link to nothing, a link back up, or a folder that can't be read refuses the copy.
+    try? fm.createSymbolicLink(at: deep.appendingPathComponent("plugins/dangling"), withDestinationURL: outside.appendingPathComponent("not-there"))
+    let dangling = TrialCopyPlan.make(deep, clones: clones)
+    check(dangling.unreadable?.contains("plugins/dangling") == true, "a link to nothing is caught: \(dangling.unreadable ?? "")")
+    check(dangling.roomRefusal(free: 900_000_000_000, total: 1_000_000_000_000)?.contains("couldn't look through plugins/dangling") == true, "and refuses the copy, however much room there is")
+    unlink(deep.appendingPathComponent("plugins/dangling").path)
+    try? fm.createSymbolicLink(at: deep.appendingPathComponent("plugins/loop"), withDestinationURL: deep.appendingPathComponent("plugins"))
+    let loop = TrialCopyPlan.make(deep, clones: clones)
+    check(loop.unreadable?.contains("a link back into a folder that holds it") == true, "a link back up is caught: \(loop.unreadable ?? "")")
+    unlink(deep.appendingPathComponent("plugins/loop").path)
+    chmod(outside.appendingPathComponent("data").path, 0)
+    let shut = TrialCopyPlan.make(deep, clones: clones)
+    chmod(outside.appendingPathComponent("data").path, 0o755)
+    check(shut.unreadable?.contains("plugins/linked-data") == true, "a linked folder that can't be read is caught: \(shut.unreadable ?? "")")
+    check(TrialCopyPlan.make(deep, clones: clones).unreadable == nil, "and once it can be read, the plan is fine again")
 
     section("Test copy (K935): marks, names and the folder rules")
     let copies = folder("trial-marks/GilaMonster").appendingPathComponent(DrillCopies.usualFolderName, isDirectory: true)
@@ -253,6 +298,9 @@ func trialLog(_ log: URL) -> [String] {
     check(model.contains("if Backups.writing || TrialCopies.copying, !Self.quitApproved {"), "Quit asks first while a test copy is being made")
     check(model.contains("if reason.unattended, Backups.writing || TrialCopies.copying, !Self.quitApproved {"), "and so does a shutdown, restart or log out")
     check(model.contains("TrialCopies.sweep(besideServers:") && model.contains("resumeSavingIfMarked()"), "the launch sweep and the save-off note are acted on at launch")
+    let quitAsk = (try? String(contentsOf: app.appendingPathComponent("QuitDuringBackup.swift"), encoding: .utf8)) ?? ""
+    check(quitAsk.contains("if TrialCopies.waitIsOver(backupsRunning: state.progress.count) { finish(.wait) }"), "Wait, Then Quit goes ahead only through waitIsOver, which the lifecycle checks")
+    check(quitAsk.contains("heading(for: \"a test copy is still being made\")") && !quitAsk.contains("being made and is"), "the test copy's heading reads plainly (K935 review)")
 }
 
 /// The stand-in half: order, refusal before save-off, failures, Quit, the pause limit, and the note at launch.
@@ -310,6 +358,54 @@ func trialLog(_ log: URL) -> [String] {
         check(c.savingGroup == nil && !FileOps.exists(c.savingPausedMark), "before it returned: no pause held, and the note is gone")
         check(FileOps.exists(copy.appendingPathComponent("world/level.dat")), "the copy has the world")
         TrialCopies.finish(copy)
+
+        section("Test copy (K935 review): a link to a world deeper down is copied with saving paused, as a full copy")
+        let outsideWorld = folder("trial-live/outside-world")
+        write("level", outsideWorld.appendingPathComponent("level.dat"))
+        write("region", outsideWorld.appendingPathComponent("region/r.0.0.mca"))
+        write("made up", root.appendingPathComponent("maps/readme.txt"))
+        try fm.createSymbolicLink(at: root.appendingPathComponent("maps/linked-world"), withDestinationURL: outsideWorld)
+        TrialCopyPlan.spaceProbe = { _ in (free: 5_000_000_000, total: 100_000_000_000) }
+        try? fm.removeItem(at: log)
+        copy = next()
+        start = c.console.count
+        var linkMsg = ""
+        do { try await c.copyServerForTrial(to: copy) } catch { linkMsg = error.localizedDescription }
+        check(linkMsg.contains("A full copy is needed (maps/linked-world is a link)"), "room for the floor only is refused, because the link means a full copy: \(linkMsg)")
+        check(trialLog(log).isEmpty && gone(copy) && !sinceLines(start).contains { $0.contains("automatic saving is now disabled") }, "before anything is copied or paused")
+        TrialCopyPlan.spaceProbe = { _ in (free: 900_000_000_000, total: 1_000_000_000_000) }
+        copy = next()
+        start = c.console.count
+        do { try await c.copyServerForTrial(to: copy) } catch { check(false, "the copy with a linked world failed: \(error)") }
+        let linkCalls = trialLog(log)
+        check(linkCalls.contains { $0.hasPrefix("paused -RL ") && $0.hasSuffix("/maps") }, "the folder holding the linked world was copied with saving paused, as a full copy: \(linkCalls)")
+        check(!linkCalls.contains { $0.hasPrefix("on ") && $0.hasSuffix("/maps") }, "and never with saving on")
+        check(DrillCopies.kind(copy.appendingPathComponent("maps/linked-world")) == S_IFDIR && FileOps.exists(copy.appendingPathComponent("maps/linked-world/level.dat")),
+              "the linked world became a real folder in the copy, so the test server never writes to the real one")
+        equal(saveOns(start), 1, "saving was turned back on once")
+        TrialCopies.finish(copy)
+        unlink(root.appendingPathComponent("maps/linked-world").path)
+        try? fm.removeItem(at: root.appendingPathComponent("maps"))
+        try? fm.removeItem(at: outsideWorld)
+
+        section("Test copy (K935 review): Wait, Then Quit holds until the test copy ends")
+        try? fm.removeItem(at: log)
+        BackupPause.copyTool = trialTool("slow-cp-wait", log: log, note: c.savingPausedMark, body: "case \"$2\" in */world) sleep 3;; esac\nexec /bin/cp \"$@\"")
+        copy = next()
+        let waitCopy = copy
+        check(TrialCopies.waitIsOver(backupsRunning: 0), "with nothing running, the wait is over at once")
+        let waited = Task { @MainActor () -> String? in
+            do { try await c.copyServerForTrial(to: waitCopy); return nil } catch { return error.localizedDescription }
+        }
+        await checkUntil(15, "the slow world copy began") { trialLog(log).contains { $0.hasPrefix("paused") && $0.hasSuffix("/world") } }
+        check(!TrialCopies.waitIsOver(backupsRunning: 0), "while the copy runs, Wait, Then Quit keeps waiting")
+        check(!TrialCopies.waitIsOver(backupsRunning: 1), "and so it does with a backup running too")
+        let waitError = await waited.value
+        check(waitError == nil, "the copy finished: \(waitError ?? "")")
+        check(TrialCopies.waitIsOver(backupsRunning: 0), "once it ends, the quit goes ahead")
+        check(!TrialCopies.waitIsOver(backupsRunning: 1), "but not while a backup still runs")
+        TrialCopies.finish(waitCopy)
+        BackupPause.copyTool = trialTool("order-cp", log: log, note: c.savingPausedMark)
 
         section("Test copy (K935): too little room is refused before save-off")
         TrialCopyPlan.spaceProbe = { _ in (free: 2_000_000_000, total: 100_000_000_000) }
@@ -398,6 +494,94 @@ func trialLog(_ log: URL) -> [String] {
         check(!refused.isEmpty, "the pause is refused: \(refused)")
         check(!sinceLines(start).contains { $0.contains("automatic saving is now disabled") }, "save-off was never sent")
         check(c.savingGroup == nil && c.pauseLock == nil, "and nothing is held")
+
+        section("Test copy (K935 review): a backup refused because the note can't be written fails where the person sees it")
+        let backupClones = BackupClones.folder(besideServer: root)
+        let clonesBefore = Set(FileOps.children(backupClones).map(\.lastPathComponent))
+        chmod(meta.path, 0o500)
+        start = c.console.count
+        var backupError: Error?
+        do { _ = try await c.backupNow(trigger: "manual", scope: .worlds) } catch { backupError = error }
+        let alertsBefore = c.recentAlerts.count
+        await c.runAutomaticBackup("scheduled", at: Date())
+        chmod(meta.path, 0o755)
+        check(backupError is SavingNoteUnwritable, "Back Up Now is refused with the note's own error: \(backupError.map { "\($0)" } ?? "it ran")")
+        check(backupError?.localizedDescription.contains("couldn't write its note that saving is paused") == true, "which says what went wrong")
+        check(!sinceLines(start).contains { $0.contains("automatic saving is now disabled") }, "save-off was never sent, for either")
+        let refusedIssue = c.issues.first { $0.id == "wrapper:backup-refused" }
+        check(refusedIssue?.explanation?.contains("couldn't write its note") == true, "a scheduled backup refused this way raises the backup issue: \(refusedIssue?.explanation ?? "none")")
+        check(refusedIssue?.steps.joined(separator: " ").contains(".gilamonster folder") == true, "with steps about the folder, not about room: \(refusedIssue?.steps ?? [])")
+        check(c.recentAlerts.count == alertsBefore + 1 && c.recentAlerts.last?.contains("backup failed") == true, "and an alert: \(c.recentAlerts.suffix(1))")
+        check(Set(FileOps.children(backupClones).map(\.lastPathComponent)) == clonesBefore, "no clone is left behind")
+        check(c.savingGroup == nil && c.pauseLock == nil && !FileOps.exists(c.savingPausedMark), "and nothing is held")
+        c.dropIssue("wrapper:backup-refused")
+
+        section("Test copy (K935 review): a save-on the server doesn't confirm keeps the note")
+        let savedTimeout = ServerController.saveOnTimeout, savedEvery = ServerController.recheckEvery, savedLimit = ServerController.recheckLimit
+        ServerController.saveOnTimeout = .seconds(1); ServerController.recheckEvery = .milliseconds(500); ServerController.recheckLimit = 2
+        write("x", root.appendingPathComponent("ignore-save-on"))
+        start = c.console.count
+        c.send("save-off")
+        await checkUntil(10, "the stand-in turned saving off") { sinceLines(start).contains { $0.contains("automatic saving is now disabled") } }
+        check(c.writeSavingPausedMark(pid: c.process?.pid ?? 0), "a note from a GilaMonster that went away")
+        await c.resumeSavingIfMarked()
+        check(FileOps.exists(c.savingPausedMark), "with no answer to save-on, the note stays")
+        check(c.issues.contains { $0.id == ServerController.savingOffIssue }, "and the person is told saving may still be off")
+        try? fm.removeItem(at: root.appendingPathComponent("ignore-save-on"))
+        start = c.console.count
+        c.send("save-on")
+        await checkUntil(10, "the server's own answer clears the note") { !FileOps.exists(c.savingPausedMark) }
+        await checkUntil(10, "and lets go of the lock") { c.pauseLock == nil }
+        ServerController.saveOnTimeout = savedTimeout; ServerController.recheckEvery = savedEvery; ServerController.recheckLimit = savedLimit
+
+        section("Test copy (K935 review): a note that can't be read never sends save-on to a server started at this launch")
+        c.stop(by: .app("for a check"))
+        _ = await until(30) { !c.state.isLive }
+        write("not json", c.savingPausedMark)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: c.savingPausedMark.path)
+        equal(c.readSavingPausedMark(), .unreadable, "the note can't be read")
+        // As at launch: the start and the note's check race, and the check may come once the server is up.
+        await c.start()
+        await checkUntil(30, "the stand-in started again") { c.state == .running }
+        start = c.console.count
+        await c.resumeSavingIfMarked()
+        check(!sinceLines(start).contains { $0.contains("save-on") || $0.contains("saving is") }, "nothing is sent to a server that started after the note: \(sinceLines(start))")
+        check(!FileOps.exists(c.savingPausedMark), "and the out-of-date note is removed")
+
+        section("Test copy (K935 review): a server still running from before gets the issue, not a command")
+        c.stop(by: .app("for a check"))
+        _ = await until(30) { !c.state.isLive }
+        let leftOver = Process()
+        leftOver.executableURL = URL(fileURLWithPath: jdk.path)
+        leftOver.arguments = ["-Xmx64m", "-jar", "standin.jar", "nogui"]
+        leftOver.currentDirectoryURL = root
+        leftOver.standardInput = Pipe()
+        leftOver.standardOutput = FileHandle.nullDevice
+        leftOver.standardError = FileHandle.nullDevice
+        try leftOver.run()
+        defer { if leftOver.isRunning { leftOver.terminate(); leftOver.waitUntilExit() } }
+        try JSONStore.save(leftOver.processIdentifier, to: c.paths.pid)
+        var seen = false
+        for _ in 0..<40 where !seen {
+            await c.detectExternalServer()
+            if case .external = c.state { seen = true } else { try? await Task.sleep(for: .milliseconds(250)) }
+        }
+        check(seen, "the left-over server is seen")
+        c.dropIssue(ServerController.savingOffIssue)
+        check(c.writeSavingPausedMark(pid: leftOver.processIdentifier), "a note naming it")
+        start = c.console.count
+        await c.resumeSavingIfMarked()
+        let leftIssue = c.issues.first { $0.id == ServerController.savingOffIssue }
+        check(leftIssue?.title == "Saving may still be off" && leftIssue?.steps.first?.contains("Stop the server from GilaMonster") == true,
+              "the person is told saving may be off, and what to do: \(leftIssue?.steps ?? [])")
+        check(FileOps.exists(c.savingPausedMark), "the note stays until the server stops")
+        check(leftOver.isRunning, "and the server is left running")
+        leftOver.terminate(); leftOver.waitUntilExit()
+        try? fm.removeItem(at: c.paths.pid)
+        await c.detectExternalServer()
+        await c.resumeSavingIfMarked()
+        check(!FileOps.exists(c.savingPausedMark), "once it has stopped, the note is removed at the next check")
+        c.dropIssue(ServerController.savingOffIssue)
 
         c.stop(by: .app("for a check"))
         _ = await until(30) { !c.state.isLive }

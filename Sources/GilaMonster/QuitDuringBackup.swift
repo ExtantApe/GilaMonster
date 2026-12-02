@@ -13,16 +13,17 @@ enum QuitButton: Hashable { case keepUsing, cancelAndQuit, wait, waitSpace }
 
 extension QuitReason {
     /// The question's heading.
-    var backupHeading: String { heading(for: "a backup is") }
+    var backupHeading: String { heading(for: "a backup is still running") }
+    /// The heading when only a test copy is being made (K935).
+    var testCopyHeading: String { heading(for: "a test copy is still being made") }
 
-    /// The heading for what's running: a backup, or a test copy being made (K935).
-    func heading(for running: String) -> String {
-        let capital = running.prefix(1).uppercased() + running.dropFirst()
+    /// The heading for what's still going on, as a whole clause.
+    func heading(for still: String) -> String {
         switch self {
-        case .user: return "\(capital) still running"
-        case .shutdown: return "Your Mac is shutting down, but \(running) still running"
-        case .restart: return "Your Mac is restarting, but \(running) still running"
-        case .logout: return "You're logging out, but \(running) still running"
+        case .user: return still.prefix(1).uppercased() + still.dropFirst()
+        case .shutdown: return "Your Mac is shutting down, but \(still)"
+        case .restart: return "Your Mac is restarting, but \(still)"
+        case .logout: return "You're logging out, but \(still)"
         }
     }
 }
@@ -51,7 +52,7 @@ struct QuitDuringBackupView: View {
 
     /// The sentence at the top: a test copy says so when no backup is running (K935).
     private var heading: String {
-        state.progress.isEmpty && state.testCopy ? state.reason.heading(for: "a test copy is being made and is") : state.reason.backupHeading
+        state.progress.isEmpty && state.testCopy ? state.reason.testCopyHeading : state.reason.backupHeading
     }
 
     var body: some View {
@@ -210,7 +211,7 @@ private final class QuitPanel: NSPanel {
         state.progress = Backups.running()
         state.testCopy = TrialCopies.copying
         // Done: the quit that was asked for goes ahead, whether or not Wait was clicked.
-        if state.progress.isEmpty, !state.testCopy { finish(.wait) } else { fit() }
+        if TrialCopies.waitIsOver(backupsRunning: state.progress.count) { finish(.wait) } else { fit() }
     }
 
     /// Fits the panel to its content, keeping its bottom edge, so the buttons stay where they are (K860 review).

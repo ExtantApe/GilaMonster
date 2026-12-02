@@ -74,6 +74,15 @@ public struct StopWait: Equatable, Sendable {
 
 /// A backup skipped because another backup tool kept the lock past the wait limit, or the lock couldn't be used.
 /// Its own type so the ticker raises its own issue for it and not the general one.
+/// Saving wasn't paused because GilaMonster's note that it's paused couldn't be written (K935). Its own type so a
+/// scheduled backup refused this way says what to check, instead of the usual advice about room on the drive.
+public struct SavingNoteUnwritable: LocalizedError {
+    public init() {}
+    public var errorDescription: String? {
+        "GilaMonster couldn't write its note that saving is paused, in the server's .gilamonster folder, so it didn't pause saving. Nothing was copied."
+    }
+}
+
 public struct LockWaitSkipped: LocalizedError {
     public let message: String
     public var errorDescription: String? { message }

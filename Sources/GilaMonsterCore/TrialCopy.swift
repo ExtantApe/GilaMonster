@@ -168,6 +168,11 @@ public enum TrialCopies {
     }
 }
 
+extension TrialCopies {
+    /// Whether Wait, Then Quit can go ahead: no backup running and no test copy being made (K935 review).
+    public static func waitIsOver(backupsRunning: Int) -> Bool { backupsRunning == 0 && !copying }
+}
+
 /// What a test copy copies, and whether the disk has room for it (K935). Worked out with saving on.
 public struct TrialCopyPlan: Sendable {
     /// One folder from the fixed list that was left out, with its size, for the log.
@@ -182,8 +187,64 @@ public struct TrialCopyPlan: Sendable {
     public var plan = BackupPause.Plan()
     /// Why the copy can't be clones, when it can't: then it's a full copy, if there's room.
     public var fullCopyWhy: String?
-    /// The measured size of everything copied.
+    /// The measured size of everything copied, with every link followed the way `cp -RL` follows it.
     public var bytes: Int64 = 0
+    /// Something the walk couldn't read, a link to nothing, or a link back into a folder that holds it. Any of these
+    /// refuses the copy, because what `cp -RL` would make of it can't be known beforehand (K935 review).
+    public var unreadable: String?
+
+    /// What `cp -RL` really copies from the planned items: every link is followed, at the top and deeper down.
+    struct FollowedWalk {
+        var bytes: Int64 = 0
+        /// The first link inside a planned folder. Top-level links are found by `cannotClone`.
+        var nestedLink: String?
+        /// The first thing reached on another disk than the server folder.
+        var otherDisk: String?
+        /// Planned items with a link inside that reaches something only a world has, and that thing.
+        var linkedWorld: [String: String] = [:]
+        var unreadable: String?
+    }
+
+    /// Walks every planned item the way `cp -RL` copies it. Stops at the first thing it can't read. Not limited by an
+    /// entry count, because the copy itself isn't either; it runs before saving is paused.
+    static func followedWalk(_ root: URL, items: [String]) -> FollowedWalk {
+        var out = FollowedWalk()
+        var rootInfo = stat()
+        guard stat(root.path, &rootInfo) == 0 else { out.unreadable = "the server folder"; return out }
+        var ancestors: [String] = []
+        func visit(_ path: String, _ rel: String, item: String, viaLink: Bool) -> Bool {
+            var info = stat()
+            guard lstat(path, &info) == 0 else { out.unreadable = rel; return false }
+            var linked = viaLink
+            if info.st_mode & S_IFMT == S_IFLNK {
+                guard stat(path, &info) == 0 else { out.unreadable = "\(rel), a link to something that isn't there or can't be read"; return false }
+                if rel != item, out.nestedLink == nil { out.nestedLink = rel }
+                linked = true
+            }
+            let name = (rel as NSString).lastPathComponent
+            if linked, out.linkedWorld[item] == nil,
+               BackupPause.markerNames.contains(name) || BackupPause.markerExtensions.contains((name as NSString).pathExtension.lowercased()) {
+                out.linkedWorld[item] = rel
+            }
+            if info.st_dev != rootInfo.st_dev, out.otherDisk == nil { out.otherDisk = rel }
+            switch info.st_mode & S_IFMT {
+            case S_IFDIR:
+                let key = "\(info.st_dev):\(info.st_ino)"
+                guard !ancestors.contains(key) else { out.unreadable = "\(rel), a link back into a folder that holds it"; return false }
+                guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else { out.unreadable = rel; return false }
+                ancestors.append(key)
+                defer { ancestors.removeLast() }
+                for child in names.sorted() where !visit(path + "/" + child, rel + "/" + child, item: item, viaLink: linked) { return false }
+            case S_IFREG:
+                out.bytes += Int64(info.st_size)
+            default:
+                break
+            }
+            return true
+        }
+        for item in items where !visit(root.appendingPathComponent(item).path, item, item: item, viaLink: false) { break }
+        return out
+    }
 
     /// The fixed list, as paths inside the server folder, each with why a test copy doesn't need it. A path is left
     /// out only when it, and every folder above it, is a real folder (not a link), and nothing in it looks like a world.
@@ -241,8 +302,22 @@ public struct TrialCopyPlan: Sendable {
             }
         }
         for item in Backups.items(root, scope: .everything) { add(item) }
+        // cp -cRL follows links deeper down too, and quietly makes a full copy of whatever it can't clone, so the
+        // whole tree is walked first (K935 review).
+        let walk = followedWalk(root, items: out.items)
+        out.unreadable = walk.unreadable
         out.fullCopyWhy = BackupPause.cannotClone(root, items: out.items, clones: clones)
+            ?? walk.nestedLink.map { "\($0) is a link" }
+            ?? walk.otherDisk.map { "\($0) is on another disk" }
         var plan = BackupPause.plan(root, items: out.items, budget: budget)
+        // A folder with a link inside to a world's files is a world: copied with saving paused.
+        let linkedWorlds = plan.after.filter { walk.linkedWorld[$0] != nil }
+        if !linkedWorlds.isEmpty {
+            plan.after.removeAll { linkedWorlds.contains($0) }
+            for item in linkedWorlds { plan.why[item] = "it links to a world (\(walk.linkedWorld[item] ?? item))" }
+            plan.worlds = (plan.worlds + linkedWorlds).sorted()
+            plan.held = plan.worlds + plan.held.filter { !plan.worlds.contains($0) }
+        }
         // A loose file inside a folder that was split up (a plugin's jar, say) isn't a world's: copied after, unless
         // its name is one a world's files have.
         let nestedFiles = plan.held.filter { item in
@@ -255,22 +330,18 @@ public struct TrialCopyPlan: Sendable {
             plan.after = (plan.after + nestedFiles).sorted()
         }
         out.plan = plan
-        out.bytes = out.items.reduce(Int64(0)) { total, item in
-            let url = root.appendingPathComponent(item)
-            // A linked item is copied as what it points to, so that's what's measured.
-            let real = DrillCopies.kind(url) == S_IFLNK ? url.resolvingSymlinksInPath() : url
-            return total + (FileOps.isDirectory(real) ? FileOps.directorySize(real) : FileOps.size(real))
-        }
+        out.bytes = walk.bytes
         return out
     }
 
     // MARK: Room on the disk
 
-    /// The least free space a test copy leaves: 5 GB, or 5% of the disk if that's more (owner, 2026-12-02).
+    /// The least free space a test copy leaves: 5 GB, or 5% of the disk if that's less, so a copy is refused only
+    /// when free space is under both (owner, 2026-12-02).
     public static let floorBytes: Int64 = 5_000_000_000
     public static let floorShare = 0.05
 
-    public static func floor(total: Int64) -> Int64 { max(floorBytes, Int64(Double(total) * floorShare)) }
+    public static func floor(total: Int64) -> Int64 { min(floorBytes, Int64(Double(total) * floorShare)) }
 
     /// The free and total space of the disk a folder is on. Changed only by the checks.
     nonisolated(unsafe) static var spaceProbe: (URL) -> (free: Int64, total: Int64)? = { url in
@@ -283,6 +354,9 @@ public struct TrialCopyPlan: Sendable {
 
     /// Nil when there's room, or why not, in words for the person. Unknown free space is no room.
     public func roomRefusal(free: Int64?, total: Int64?) -> String? {
+        if let unreadable {
+            return "GilaMonster couldn't look through \(unreadable), so it couldn't tell what the test copy would hold. Nothing was copied."
+        }
         guard let free, let total, total > 0 else { return "GilaMonster couldn't read how much free space the disk has, so it made no copy." }
         let floor = Self.floor(total: total)
         if fullCopyWhy != nil {
