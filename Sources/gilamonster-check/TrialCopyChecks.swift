@@ -32,7 +32,7 @@ func trialLog(_ log: URL) -> [String] {
     let root = base.appendingPathComponent("made-up-server", isDirectory: true)
     func file(_ path: String, _ text: String = "made up", in r: URL? = nil) { write(text, (r ?? root).appendingPathComponent(path)) }
     file("world/level.dat"); file("world/region/r.0.0.mca")
-    file("logs/latest.log", String(repeating: "x", count: 4000))
+    file("logs/latest.log", String(repeating: "x", count: 400_000))
     file("crash-reports/crash-1.txt")
     file("plugins/MadeUp.jar")
     file("plugins/dynmap/configuration.txt"); file("plugins/dynmap/web/index.html"); file("plugins/dynmap/web/tiles/world/t.png")
@@ -44,7 +44,7 @@ func trialLog(_ log: URL) -> [String] {
     try? FileOps.ensureDir(clones)
     let made = TrialCopyPlan.make(root, clones: clones)
     equal(Set(made.skipped.map(\.path)), ["logs", "crash-reports", "plugins/dynmap/web/tiles", "bluemap/web/maps"], "the four listed folders are left out")
-    check((made.skipped.first { $0.path == "logs" }?.bytes ?? 0) >= 4000, "each with its size, for the log")
+    check((made.skipped.first { $0.path == "logs" }?.bytes ?? 0) >= 400_000, "each with its size, for the log")
     check(made.skipped.allSatisfy { !$0.reason.isEmpty }, "and its reason")
     for kept in ["world", "cache", "big-old-folder", "server.properties", "plugins/MadeUp.jar", "plugins/dynmap/configuration.txt", "plugins/dynmap/web/index.html", "bluemap/web/settings.json", "bluemap/config.conf"] {
         check(made.items.contains(kept), "\(kept) is copied")
@@ -59,7 +59,7 @@ func trialLog(_ log: URL) -> [String] {
     }
     check(made.fullCopyWhy == nil, "on one APFS disk the copy is clones: \(made.fullCopyWhy ?? "")")
     check(made.bytes >= 9000, "the size counts what's copied: \(made.bytes)")
-    check(made.bytes < 9000 + 4000 + 2000, "and leaves out what isn't: \(made.bytes)")
+    check(made.bytes < 400_000, "and leaves out what isn't: \(made.bytes)")
 
     section("Test copy (K935): a listed folder that might hold a world, or isn't a plain folder, is copied after all")
     let odd = base.appendingPathComponent("odd-server", isDirectory: true)
@@ -142,6 +142,72 @@ func trialLog(_ log: URL) -> [String] {
     chmod(outside.appendingPathComponent("data").path, 0o755)
     check(shut.unreadable?.contains("plugins/linked-data") == true, "a linked folder that can't be read is caught: \(shut.unreadable ?? "")")
     check(TrialCopyPlan.make(deep, clones: clones).unreadable == nil, "and once it can be read, the plan is fine again")
+
+    section("Test copy (K984): a file or folder that vanishes during the walk is skipped; links still fail closed")
+    let busy = base.appendingPathComponent("vanish-server", isDirectory: true)
+    file("world/level.dat", in: busy)
+    file("world/playerdata/made-up-player.dat.tmp", in: busy)                      // written, then renamed, by a save
+    file("world/data/gone/a.dat", in: busy)
+    file("server.properties", "level-name=world\n", in: busy)
+    TrialCopyPlan.walkListed = { path in
+        // As a save does: the temp file goes between the folder being read and the walk reaching it.
+        if path == busy.appendingPathComponent("world/playerdata").path { unlink(path + "/made-up-player.dat.tmp") }
+        if path == busy.appendingPathComponent("world/data").path { try? fm.removeItem(atPath: path + "/gone") }
+    }
+    let vanishWalk = TrialCopyPlan.followedWalk(busy, items: ["world", "server.properties"])
+    TrialCopyPlan.walkListed = nil
+    check(vanishWalk.unreadable == nil, "a vanished file or folder doesn't refuse the copy: \(vanishWalk.unreadable ?? "")")
+    equal(Set(vanishWalk.vanished), ["world/playerdata/made-up-player.dat.tmp", "world/data/gone"], "both are skipped, and seen as gone")
+    check(TrialCopyPlan.make(busy, clones: clones).unreadable == nil && TrialCopyPlan.make(busy, clones: clones).roomRefusal(free: 900_000_000_000, total: 1_000_000_000_000) == nil,
+          "and the plan goes ahead")
+    // A link whose target goes during the walk is a link to nothing: still refused.
+    let gonePlace = folder("trial-plan/vanish-outside")
+    write("made up", gonePlace.appendingPathComponent("target/a.txt"))
+    try? fm.createSymbolicLink(at: busy.appendingPathComponent("world/data/linked"), withDestinationURL: gonePlace.appendingPathComponent("target"))
+    TrialCopyPlan.walkListed = { path in
+        if path == busy.appendingPathComponent("world/data").path { try? fm.removeItem(at: gonePlace.appendingPathComponent("target")) }
+    }
+    let goneLink = TrialCopyPlan.followedWalk(busy, items: ["world"])
+    TrialCopyPlan.walkListed = nil
+    check(goneLink.unreadable?.contains("world/data/linked") == true, "a link whose target vanished still refuses: \(goneLink.unreadable ?? "none")")
+    unlink(busy.appendingPathComponent("world/data/linked").path)
+
+    section("Test copy (K984): a link to one world file, or to a part of a world with no marker names, is a linked world")
+    let partLinks = base.appendingPathComponent("part-link-server", isDirectory: true)
+    let farWorld = folder("trial-plan/far-world")
+    write("level", farWorld.appendingPathComponent("level.dat"))
+    write("player", farWorld.appendingPathComponent("playerdata/made-up-player.dat"))
+    write("stats", farWorld.appendingPathComponent("stats/made-up-player.json"))
+    write("plain", folder("trial-plan/far-plain").appendingPathComponent("notes/a.txt"))
+    file("world/level.dat", in: partLinks)
+    file("server.properties", "level-name=world\n", in: partLinks)
+    file("plugins/MadeUp.jar", in: partLinks); file("extras/readme.txt", in: partLinks); file("notes/readme.txt", in: partLinks)
+    try? fm.createSymbolicLink(at: partLinks.appendingPathComponent("plugins/settings.bin"), withDestinationURL: farWorld.appendingPathComponent("level.dat"))
+    try? fm.createSymbolicLink(at: partLinks.appendingPathComponent("extras/players"), withDestinationURL: farWorld.appendingPathComponent("playerdata"))
+    try? fm.createSymbolicLink(at: partLinks.appendingPathComponent("notes/plain"), withDestinationURL: folder("trial-plan/far-plain").appendingPathComponent("notes"))
+    let partPlan = TrialCopyPlan.make(partLinks, clones: clones)
+    check(partPlan.plan.held.contains("plugins") && !partPlan.plan.after.contains("plugins"),
+          "a file link named after something else, to a world's level.dat, is held for the pause: \(partPlan.plan)")
+    check(partPlan.plan.why["plugins"]?.contains("plugins/settings.bin") == true, "and the log names the link: \(partPlan.plan.why["plugins"] ?? "")")
+    check(partPlan.plan.held.contains("extras") && partPlan.plan.why["extras"]?.contains("extras/players") == true,
+          "a link to a world's playerdata, with no marker names in it, is held too: \(partPlan.plan.why["extras"] ?? "")")
+    check(partPlan.plan.after.contains("notes"), "a link to a plain folder outside any world is still copied with saving on")
+    equal(Set(partPlan.plan.held + partPlan.plan.after), Set(partPlan.items), "every item is still copied once")
+    check(TrialCopyPlan.worldAbove(linkTarget: farWorld.appendingPathComponent("stats/made-up-player.json").path) != nil, "a file deep in a world is seen from its folders above")
+    check(TrialCopyPlan.worldAbove(linkTarget: folder("trial-plan/far-plain").appendingPathComponent("notes/a.txt").path) == nil, "a plain file isn't")
+
+    section("Test copy (K984): sizing counts disk use, not file lengths")
+    let sparse = base.appendingPathComponent("sparse-server", isDirectory: true)
+    file("world/level.dat", in: sparse)
+    let holey = sparse.appendingPathComponent("big-sparse.bin")
+    FileManager.default.createFile(atPath: holey.path, contents: nil)
+    if let h = try? FileHandle(forWritingTo: holey) { try? h.truncate(atOffset: 2_000_000_000); try? h.close() }
+    let sparseWalk = TrialCopyPlan.followedWalk(sparse, items: ["world", "big-sparse.bin"])
+    check((try? fm.attributesOfItem(atPath: holey.path)[.size] as? Int64) == 2_000_000_000, "a made-up 2 GB sparse file")
+    check(sparseWalk.bytes < 10_000_000, "counts the blocks it uses, not its 2 GB length: \(sparseWalk.bytes)")
+    let solid = TrialCopyPlan.followedWalk(root, items: ["big-old-folder"])
+    check(solid.bytes >= 9000, "a written file counts at least its length: \(solid.bytes)")
+    try? fm.removeItem(at: holey)
 
     section("Test copy (K935): marks, names and the folder rules")
     let copies = folder("trial-marks/GilaMonster").appendingPathComponent(DrillCopies.usualFolderName, isDirectory: true)
