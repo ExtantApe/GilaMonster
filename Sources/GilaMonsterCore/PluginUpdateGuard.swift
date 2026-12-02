@@ -26,23 +26,41 @@ public enum PluginVersions {
     private static let corePattern = regex(#"^[vV]?(\d+(?:\.\d+)*)(.*)$"#)
     private static let prePattern = regex(#"^(snapshot|alpha|beta|pre|preview|rc)[-_.]?(\d+(?:\.\d+)*)?$"#, .caseInsensitive)
 
-    private static func parse(_ text: String) -> Parsed? {
+    /// Why a version couldn't be read.
+    private enum Unreadable: Error {
+        case notAVersion
+        /// A digit run too long to hold as a number (K919). Never treated as newer, and never a crash.
+        case tooLong
+    }
+
+    /// Each dot-separated part as a number. A part too long for an Int makes the whole version unreadable: dropping
+    /// it (as `compactMap` did) turned `2.99999999999999999999` into `2`, which could order as newer (K919).
+    private static func numbers(_ text: Substring) throws(Unreadable) -> [Int] {
+        var out: [Int] = []
+        for part in text.split(separator: ".") {
+            guard let n = Int(part) else { throw part.allSatisfy({ $0.isASCII && $0.isNumber }) ? .tooLong : .notAVersion }
+            out.append(n)
+        }
+        return out
+    }
+
+    private static func read(_ text: String) throws(Unreadable) -> Parsed {
         var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
         // Build metadata and Jenkins build numbers don't order releases.
         if let plus = s.firstIndex(of: "+") { s = String(s[..<plus]) }
         s = buildNote.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
         // A file name's plugin name (`MadeUpThing-1.2.0`) is not part of the version.
         if let m = namePrefix.firstMatch(in: s), let r = Range(m.range, in: s) { s = String(s[r.upperBound...]) }
-        guard let m = corePattern.firstMatch(in: s), let coreRange = Range(m.range(at: 1), in: s) else { return nil }
-        let core = s[coreRange].split(separator: ".").compactMap { Int($0) }
-        guard !core.isEmpty else { return nil }
+        guard let m = corePattern.firstMatch(in: s), let coreRange = Range(m.range(at: 1), in: s) else { throw .notAVersion }
+        let core = try numbers(s[coreRange])
+        guard !core.isEmpty else { throw .notAVersion }
         var rest = Range(m.range(at: 2), in: s).map { String(s[$0]) } ?? ""
         while let first = rest.first, "-_. ".contains(first) { rest.removeFirst() }
         if rest.isEmpty { return Parsed(core: core, suffix: nil) }
         if let p = prePattern.firstMatch(in: rest), let tagRange = Range(p.range(at: 1), in: rest) {
             let tag = rest[tagRange].lowercased()
             let rank = ["snapshot": 0, "alpha": 1, "beta": 2, "pre": 2, "preview": 2, "rc": 3][tag] ?? 0
-            let number = Range(p.range(at: 2), in: rest).map { rest[$0].split(separator: ".").compactMap { Int($0) } } ?? []
+            let number = try Range(p.range(at: 2), in: rest).map { r throws(Unreadable) in try numbers(rest[r]) } ?? []
             return Parsed(core: core, suffix: .prerelease(rank: rank, number: number))
         }
         return Parsed(core: core, suffix: .label(rest.lowercased()))
@@ -68,8 +86,17 @@ public enum PluginVersions {
     public static func order(_ candidate: String, against installed: String) -> PluginVersionOrder {
         let shownNew = candidate.trimmingCharacters(in: .whitespaces), shownOld = installed.trimmingCharacters(in: .whitespaces)
         if shownOld.isEmpty { return .unordered("The installed jar doesn't state its version, so \(shownNew) can't be compared with it.") }
-        guard let new = parse(candidate) else { return .unordered("\(shownNew) isn't a version number GilaMonster can compare with \(shownOld).") }
-        guard let old = parse(installed) else { return .unordered("The installed version, \(shownOld), isn't one GilaMonster can compare with \(shownNew).") }
+        let new: Parsed, old: Parsed
+        do { new = try read(candidate) } catch {
+            return .unordered(error == .tooLong
+                ? "\(shownNew) has a number too long to compare, so GilaMonster can't tell whether it's newer than \(shownOld)."
+                : "\(shownNew) isn't a version number GilaMonster can compare with \(shownOld).")
+        }
+        do { old = try read(installed) } catch {
+            return .unordered(error == .tooLong
+                ? "The installed version, \(shownOld), has a number too long to compare with \(shownNew)."
+                : "The installed version, \(shownOld), isn't one GilaMonster can compare with \(shownNew).")
+        }
         let core = compare(new.core, old.core)
         if core != .orderedSame { return result(core) }
         switch (new.suffix, old.suffix) {
@@ -123,6 +150,39 @@ public enum PluginRecordRefresh {
     }
 }
 
+/// What the plugins folder must look like before GilaMonster writes a jar into it (K919). Each check says no when
+/// it can't tell, and nothing is written or deleted when it says no.
+public enum PluginFolderGuard {
+    /// Every jar (on or switched off) that says it is the plugin `key`, when there's more than one.
+    public static func duplicates(of key: String, in plugins: [InstalledPlugin]) -> [InstalledPlugin] {
+        let same = plugins.filter { $0.key == key }
+        return same.count > 1 ? same : []
+    }
+
+    /// Why nothing can be installed for `name` while two jars share its plugin name.
+    public static func duplicateRefusal(name: String, in plugins: [InstalledPlugin]) -> String? {
+        let same = duplicates(of: name.lowercased(), in: plugins)
+        guard !same.isEmpty else { return nil }
+        let files = same.map(\.fileName).sorted().joined(separator: " and ")
+        return "\(name) wasn't updated: \(files) in the plugins folder both say they are \(name), so GilaMonster can't tell which one to replace. Remove the one you don't want, then try again."
+    }
+
+    /// Why `target` can't be written into a folder holding `files`: a file of that name (or its switched-off copy)
+    /// is already there and isn't the jar being replaced. Names are compared ignoring case, as the Mac's disks do.
+    public static func clashRefusal(installing name: String, version: String, as target: String, replacing: String?,
+                                    files: [String], plugins: [InstalledPlugin]) -> String? {
+        let wanted = target.lowercased(), replaced = replacing?.lowercased()
+        guard let taken = files.first(where: {
+            let f = $0.lowercased()
+            return (f == wanted || f == wanted + ".disabled") && f != replaced
+        }) else { return nil }
+        let owner = plugins.first { $0.fileName.lowercased() == taken.lowercased() }
+        let shown = version.isEmpty ? name : "\(name) \(version)"
+        let whose = owner.map { $0.key == name.lowercased() ? "another copy of \(name)" : $0.name } ?? "another file"
+        return "\(shown) wasn't installed: its file name, \(target), is already used by \(whose) in the plugins folder (\(taken)). Installing it would overwrite that file, so nothing was changed."
+    }
+}
+
 /// One line of the Update All list: what's on disk now and what it would become.
 public struct UpdateAllItem: Identifiable, Equatable, Sendable {
     public var id: String { plugin.key }
@@ -130,16 +190,55 @@ public struct UpdateAllItem: Identifiable, Equatable, Sendable {
     public let candidate: UpdateCandidate
     public var from: String { plugin.version }
     public var to: String { candidate.version }
+    public init(plugin: InstalledPlugin, candidate: UpdateCandidate) { self.plugin = plugin; self.candidate = candidate }
 }
 
 public enum UpdateAll {
-    /// What Update All would install: downloadable, not kept at its version, and newer than the jar on disk.
+    /// What Update All would install: downloadable, not kept at its version, newer than the jar on disk, and not
+    /// something the install would refuse (K919), so no line is shown that can only fail.
     public static func items(plugins: [InstalledPlugin], records: [String: PluginRecord]) -> [UpdateAllItem] {
         plugins.compactMap { plugin in
             guard let record = records[plugin.key], record.policy != .pinned, let offer = record.available, offer.downloadURL != nil,
-                  PluginVersions.order(offer.version, against: plugin.version) == .newer else { return nil }
+                  blocker(plugin: plugin, offer: offer, plugins: plugins) == nil else { return nil }
             return UpdateAllItem(plugin: plugin, candidate: offer)
         }
+    }
+
+    /// Why installing `offer` over `plugin` would be refused, as far as can be told before downloading; nil if it
+    /// wouldn't be. The install itself checks all of this again against the folder on disk.
+    public static func blocker(plugin: InstalledPlugin, offer: UpdateCandidate, plugins: [InstalledPlugin]) -> String? {
+        if let why = PluginVersions.refusal(offer.version, installed: plugin.version, name: plugin.name) { return why }
+        if let why = PluginFolderGuard.duplicateRefusal(name: plugin.name, in: plugins) { return why }
+        if let target = offer.fileName.map({ ($0 as NSString).lastPathComponent }), !target.isEmpty,
+           let why = PluginFolderGuard.clashRefusal(installing: plugin.name, version: offer.version, as: target, replacing: plugin.fileName,
+                                                    files: plugins.map(\.fileName), plugins: plugins) {
+            return why
+        }
+        return nil
+    }
+
+    /// The jar on disk is still the one a line was shown for.
+    public static func sameJar(_ a: InstalledPlugin, _ b: InstalledPlugin) -> Bool {
+        if let x = a.digests?.sha1, let y = b.digests?.sha1 { return x == y }
+        return a.fileName == b.fileName && a.version == b.version
+    }
+
+    /// Why a line shown earlier no longer stands, or nil if it still does: the offer or the jar changed since (K919).
+    public static func staleReason(shown: UpdateAllItem, offer: UpdateCandidate?, current: InstalledPlugin) -> String? {
+        let name = shown.plugin.name
+        guard let offer else {
+            return "\(name) was skipped: \(shown.to) was shown, but it's no longer offered. Check for updates to see what's offered now."
+        }
+        if offer.version != shown.candidate.version {
+            return "\(name) was skipped: \(shown.to) was shown, but the offer has changed to \(offer.version) since. Open the list again to review it."
+        }
+        if offer != shown.candidate {
+            return "\(name) was skipped: the download offered as \(shown.to) changed after it was shown. Open the list again to review it."
+        }
+        if !sameJar(shown.plugin, current) {
+            return "\(name) was skipped: the jar in the plugins folder changed after the list was shown (now \(current.fileName)\(current.version.isEmpty ? "" : ", \(current.version)")). Open the list again to review it."
+        }
+        return nil
     }
 
     /// Made-up lines for the snapshot's picture of the Update All list.

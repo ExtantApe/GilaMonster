@@ -156,7 +156,7 @@ struct OverviewPage: View {
         f.driveWarning = server.backupDriveWarning
         f.seriousIssues = server.issues.filter { $0.status == .open && $0.severity >= .error }.count
         f.connectionProblems = server.connectionProblems
-        f.pluginUpdates = server.plugins.filter { server.record(for: $0).available != nil }.map(\.name)
+        f.pluginUpdates = server.plugins.filter { server.updateOffer(for: $0) != nil }.map(\.name)
         f.softwareUpdate = server.softwareUpdate.map { u in u.build.map { "build \($0)" } ?? "version" }
         return f
     }
@@ -310,7 +310,7 @@ struct OverviewPage: View {
             } else if server.profile.software.supportStatus == "UNSUPPORTED" {
                 Badge(text: "This version no longer gets updates", tone: .warning)
             }
-            let updates = server.plugins.filter { server.record(for: $0).available != nil }.count
+            let updates = server.plugins.filter { server.updateOffer(for: $0) != nil }.count
             Fact(label: "Plugins installed", value: "\(server.plugins.filter(\.enabled).count)")
             Fact(label: "Plugin updates", value: "\(updates)")
             Fact(label: "Plugins without a source", value: "\(server.plugins.filter { !server.record(for: $0).source.isSet }.count)")

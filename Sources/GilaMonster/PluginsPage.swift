@@ -88,6 +88,8 @@ struct PluginsPage: View {
             Badge(text: "Kept at this version", tone: .neutral, icon: "pin.fill")
         } else if server.pending.contains(where: { $0.target == "plugin:\(p.key)" || $0.target == "file:\(p.fileName)" }) {
             Badge(text: "Waiting for restart", tone: .warning, icon: "clock.fill")
+        } else if record.available != nil, let held = server.updateBlocker(for: p) {
+            Badge(text: "Update can't install", tone: .warning, icon: "exclamationmark.triangle.fill").helped(held)
         } else if let available = record.available {
             Badge(text: Overflow.updateBadge(available.version), tone: available.compatibility.verdict == .unknown ? .neutral : .info, icon: "arrow.down.circle.fill")
                 .helped("\(available.compatibility.verdict.title): \(available.compatibility.reason)")
@@ -130,7 +132,14 @@ struct PluginDetail: View {
                 if let problem = PluginScanner.staticProblems(server.plugins, mc: server.profile.software.gameVersion)[plugin.fileName] {
                     Callout(tone: .danger, title: problem)
                 }
-                if let available = record.available { updateCallout(available) }
+                if let available = record.available {
+                    // An offer the install would refuse shows why, with no Install button that can only fail (K919).
+                    if let held = server.updateBlocker(for: plugin) {
+                        Callout(tone: .warning, title: "\(available.version) is offered, but it can't be installed", detail: held)
+                    } else {
+                        updateCallout(available)
+                    }
+                }
                 if let error = record.lastError { Callout(tone: .warning, title: "The last check failed", detail: error) }
                 if let note = record.note { Callout(tone: .info, title: note) }
                 if record.policy == .auto {
@@ -194,7 +203,10 @@ struct PluginDetail: View {
                         .buttonStyle(.themed).disabled(server.trialPhase != nil)
                         .helped("Tries this update on a throwaway copy of the server first")
                     }
-                    Button("Install") { server.attempt { try await server.installUpdate(for: plugin) } }
+                    Button("Install") {
+                        let shown = UpdateAllItem(plugin: plugin, candidate: c)
+                        server.attempt { try await server.installUpdate(for: plugin, shown: shown) }
+                    }
                         .buttonStyle(.themedPrimary).disabled(server.activity != nil)
                 }
             }
@@ -564,14 +576,12 @@ struct UpdateAllSheet: View {
     }
 
     private func install() {
-        let chosen = items.map(\.plugin)
+        let chosen = items
         dismiss()
         server.attempt {
-            var problems: [String] = []
-            for plugin in chosen {
-                do { try await server.installUpdate(for: plugin) } catch { problems.append(error.localizedDescription) }
-            }
-            if !problems.isEmpty { throw AppError(problems.joined(separator: "\n")) }
+            // Each line installs only the version it showed; a changed offer is skipped and named (K919).
+            let result = await server.installUpdates(chosen)
+            if !result.problems.isEmpty { throw AppError(result.problems.joined(separator: "\n")) }
         }
     }
 }
