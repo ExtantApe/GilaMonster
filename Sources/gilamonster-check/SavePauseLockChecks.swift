@@ -457,6 +457,8 @@ func openLockFiles(pid: Int32) async -> [String]? {
         // Test copies go in a marked folder since K935; plenty of room is made up.
         let savedProbe = TrialCopyPlan.spaceProbe
         TrialCopyPlan.spaceProbe = { _ in (free: 900_000_000_000, total: 1_000_000_000_000) }
+        // Restored however this part ends, a throw included (K935 review).
+        defer { TrialCopyPlan.spaceProbe = savedProbe }
         let labTo = folder("save-pause-live/lab").appendingPathComponent(DrillCopies.usualFolderName).appendingPathComponent("trial-lock-1", isDirectory: true)
         check(TrialCopies.begin(labTo), "the test copy's folder was made, with its mark")
         var labMessage = ""
@@ -469,7 +471,6 @@ func openLockFiles(pid: Int32) async -> [String]? {
         check(fm.fileExists(atPath: labTo.appendingPathComponent("world/level.dat").path), "the Lab copy was made")
         check(!((try? fm.contentsOfDirectory(atPath: labTo.path)) ?? []).contains(where: SavePauseLock.isOwnFile), "with none of the save-pause files in it")
         TrialCopies.finish(labTo)
-        TrialCopyPlan.spaceProbe = savedProbe
 
         // K943 review: a link, FIFO or folder at the lock's name. Copies are skipped, and stops go ahead with a warning.
         let lockPath = root.appendingPathComponent(SavePauseLock.lockName).path

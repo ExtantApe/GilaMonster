@@ -97,7 +97,7 @@ extension ServerController {
                 letGoOfPauseLock(ownedBy: token, why: nil)
             }
             appendWrapper("GilaMonster couldn't write its note that saving is paused, in the server's .gilamonster folder, so it didn't pause saving.", level: .warn)
-            throw AppError("GilaMonster couldn't write its note that saving is paused, in the server's .gilamonster folder, so it didn't pause saving. Nothing was copied.")
+            throw SavingNoteUnwritable()
         }
         let group = SavingGroup(process: process)
         group.holds = 1
@@ -430,6 +430,11 @@ extension ServerController {
         if DrillCopies.kind(savingPausedMark) == S_IFREG { try? FileManager.default.removeItem(at: savingPausedMark) }
     }
 
+    /// When the note was last written, from the file itself, so an unreadable note still has a time.
+    var savingPausedMarkWritten: Date? {
+        (try? FileManager.default.attributesOfItem(atPath: savingPausedMark.path))?[.modificationDate] as? Date
+    }
+
     /// The note's server number, or nil when there's no note. A note that can't be read counts as GilaMonster's, for
     /// any server running now: it fails closed.
     enum SavingPausedFinding: Equatable { case none, pid(Int32), unreadable }
@@ -447,7 +452,12 @@ extension ServerController {
         let found = readSavingPausedMark()
         guard found != .none else { return }
         await detectExternalServer()
-        // A server GilaMonster started since then has saving on from its start.
+        // A server GilaMonster started since then has saving on from its start. Its start time settles it even when
+        // the note can't be read, or names a number the system has given out again, so save-on never goes to a
+        // server that started at this launch (K935 review).
+        if process != nil, let started = startedAt, let written = savingPausedMarkWritten, started > written {
+            clearSavingPausedMark(); return
+        }
         if let process, case .pid(let pid) = found, pid != process.pid { clearSavingPausedMark(); return }
         if let process, state == .running, savingGroup == nil {
             appendWrapper("GilaMonster went away while this server's saving was paused. Turning saving back on.", level: .warn)

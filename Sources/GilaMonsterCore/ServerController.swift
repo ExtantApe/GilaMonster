@@ -1385,7 +1385,9 @@ public final class ServerController: Identifiable {
             reportIssue(IssueRecord(
                 id: "wrapper:backup-refused", ruleID: "wrapper-backup-refused", title: "An automatic backup didn't run", severity: .error, category: "Backups",
                 explanation: "\(detail) GilaMonster tries again in an hour if a backup is still due then.",
-                steps: profile.backup.fallback != nil
+                steps: error is SavingNoteUnwritable
+                    ? ["Check that the server's .gilamonster folder, inside the server folder, can be written to and that its disk has room.", "Then back up by hand, or wait for the next try."]
+                    : profile.backup.fallback != nil
                     ? ["Check \(DriveCheck.name(Backups.destination(profile))) is connected and has room. Backups go only there, and nothing is written anywhere else.", "Or back up by hand once it's back or has room."]
                     : ["Free up space, or add a storage drive with room on the Backups page.", "Or back up by hand once there's room."],
                 action: IssueAction(page: "backups", label: "Open Backups"), sample: detail, firstSeen: now, lastSeen: now))
