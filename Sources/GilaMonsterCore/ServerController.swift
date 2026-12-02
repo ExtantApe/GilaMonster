@@ -188,6 +188,9 @@ public final class ServerController: Identifiable {
     private var startedStopWhileStarting = false
     private var sleepAssertion: NSObjectProtocol?
     private var pendingRestorePoint: BackupRecord?
+    /// For each queued plugin install the restart check passed, the sha1 of the jar it read as that plugin's. Apply
+    /// archives `replaces` only when it still holds those bytes (K919 review).
+    var vettedReplaces: [UUID: String] = [:]
 
     public static let consoleLimit = 5000
     /// Only turned off by tests that run a stand-in jar rather than Minecraft.
@@ -1084,6 +1087,12 @@ public final class ServerController: Identifiable {
     public var needsRestart: Bool { state.isLive && (!pending.isEmpty || launchChangedSinceStart) }
 
     func enqueue(_ change: PendingChange) {
+        // A newer download for the same plugin takes the place of the waiting one, so its staged file goes too.
+        for old in pending where old.target == change.target {
+            if case let .pluginInstall(_, oldFile, _, _, _) = old.kind, case let .pluginInstall(_, newFile, _, _, _) = change.kind, oldFile != newFile {
+                try? FileManager.default.removeItem(at: paths.staged.appendingPathComponent(oldFile))
+            }
+        }
         pending.removeAll { $0.target == change.target }
         pending.append(change)
         savePending()
@@ -1170,7 +1179,7 @@ public final class ServerController: Identifiable {
         for i in pending.indices where matches(pending[i]) { pending[i].conflict = reason }
     }
 
-    private func applyOne(_ change: PendingChange) throws -> String? {
+    func applyOne(_ change: PendingChange) throws -> String? {
         switch change.kind {
         case let .config(path):
             let format = configs.first { $0.path == path }?.format ?? ConfigCatalog.format(for: path)
@@ -1191,16 +1200,21 @@ public final class ServerController: Identifiable {
         case let .pluginInstall(name, file, finalName, replaces, upstreamID):
             let staged = paths.staged.appendingPathComponent(file)
             guard FileOps.exists(staged) else { throw AppError("The staged file for \(name) is missing.") }
-            // Checked again just before anything moves: never overwrite another file (K919).
-            if let why = PluginFolderGuard.clashRefusal(installing: name, version: "", as: finalName, replacing: replaces,
-                                                        files: FileOps.children(paths.plugins).map(\.lastPathComponent), plugins: plugins) {
+            // Checked again just before anything moves, by the disk's own rules: never overwrite another file (K919).
+            if let why = PluginFolderGuard.diskClash(installing: name, version: "", as: finalName, replacing: replaces,
+                                                     folder: paths.plugins, plugins: plugins) {
                 throw AppError(why)
             }
             if let replaces, FileOps.exists(paths.plugins.appendingPathComponent(replaces)) {
-                try FileOps.move(paths.plugins.appendingPathComponent(replaces), to: paths.pluginArchive.appendingPathComponent(replaces))
+                // Only the jar the restart check read as this plugin's is archived: the same bytes, or nothing moves.
+                let old = paths.plugins.appendingPathComponent(replaces)
+                guard let vetted = vettedReplaces[change.id], let now = try? Hashing.digests(of: old).sha1, now == vetted else {
+                    throw AppError("\(name) wasn't installed: \(replaces) in the plugins folder couldn't be confirmed as \(name)'s jar, so nothing was changed.")
+                }
+                try archivePlugin(replaces)
             }
             let installed = paths.plugins.appendingPathComponent(finalName)
-            try FileOps.move(staged, to: installed)
+            try FileOps.moveNew(staged, to: installed)
             var record = records[name.lowercased()] ?? PluginRecord()
             record.installedUpstreamID = upstreamID ?? record.installedUpstreamID
             record.available = nil
@@ -1211,7 +1225,7 @@ public final class ServerController: Identifiable {
             return nil
         case let .pluginRemove(fileName):
             let source = paths.plugins.appendingPathComponent(fileName)
-            if FileOps.exists(source) { try FileOps.move(source, to: paths.pluginArchive.appendingPathComponent(fileName)) }
+            if FileOps.exists(source) { try archivePlugin(fileName) }
             return nil
         case let .playerRestore(folder, uuid, _, inventoryOnly, containers):
             guard let snapshot = PlayerSnapshots.list(uuid: uuid, profile: profile).first(where: { $0.folder == folder }) else {
@@ -1743,7 +1757,7 @@ public final class ServerController: Identifiable {
         }
         setActivity("Downloading \(plugin.name) \(candidate.version)…", progress: 0)
         defer { setActivity(nil) }
-        let (name, descriptor, staged) = try await fetchPlugin(link: link, candidate: candidate, expectedName: plugin.name)
+        let (name, descriptor, staged, stagedName) = try await fetchPlugin(link: link, candidate: candidate, expectedName: plugin.name)
         if let why = folderClash(installing: plugin.name, version: descriptor.version, as: name, replacing: current.fileName,
                                  onDisk: await PluginScanner.scan(paths)) {
             try? FileManager.default.removeItem(at: staged)
@@ -1761,7 +1775,6 @@ public final class ServerController: Identifiable {
             await refuseUpdate(plugin.key, why)
             throw AppError(why)
         }
-        let stagedName = "plugins/\(name)"
         let change = PendingChange(
             kind: .pluginInstall(name: plugin.name, stagedFile: stagedName, finalName: name, replaces: current.fileName, upstreamID: candidate.upstreamID),
             summary: "Update \(plugin.name) to \(descriptor.version.isEmpty ? candidate.version : descriptor.version)")
@@ -1772,8 +1785,7 @@ public final class ServerController: Identifiable {
     /// Why `target` can't go into the plugins folder (K919): a file of that name that isn't the one being replaced is
     /// there, or another queued install for a different plugin uses the same name.
     func folderClash(installing name: String, version: String, as target: String, replacing: String?, onDisk: [InstalledPlugin]) -> String? {
-        let files = FileOps.children(paths.plugins).map(\.lastPathComponent)
-        if let why = PluginFolderGuard.clashRefusal(installing: name, version: version, as: target, replacing: replacing, files: files, plugins: onDisk) {
+        if let why = PluginFolderGuard.diskClash(installing: name, version: version, as: target, replacing: replacing, folder: paths.plugins, plugins: onDisk) {
             return why
         }
         for change in pending {
@@ -1797,6 +1809,7 @@ public final class ServerController: Identifiable {
         let installs = pending.filter { if case .pluginInstall = $0.kind { true } else { false } }
         guard !installs.isEmpty else { return }
         let onDisk = await PluginScanner.scan(paths)
+        vettedReplaces = [:]
         func refuse(_ change: PendingChange, _ name: String, _ why: String, clearOffer: Bool) {
             discard(change)
             if clearOffer { records[name.lowercased()]?.available = nil }
@@ -1818,13 +1831,24 @@ public final class ServerController: Identifiable {
                 continue
             }
             let current = onDisk.first { $0.key == name.lowercased() }
-            if let why = PluginFolderGuard.clashRefusal(installing: name, version: stagedJar?.version ?? "", as: finalName,
-                                                        replacing: current?.fileName ?? replaces, files: FileOps.children(paths.plugins).map(\.lastPathComponent),
-                                                        plugins: onDisk) {
+            // An update whose plugin has left the folder has nothing it may replace: the recorded name could be
+            // another plugin's jar by now, so it's refused (K919 review).
+            if replaces != nil, current == nil {
+                refuse(change, name, "\(name) isn't in the plugins folder any more, so its waiting update wasn't installed.", clearOffer: true)
+                continue
+            }
+            if let why = PluginFolderGuard.diskClash(installing: name, version: stagedJar?.version ?? "", as: finalName,
+                                                     replacing: current?.fileName, folder: paths.plugins, plugins: onDisk) {
                 refuse(change, name, why, clearOffer: false)
                 continue
             }
             guard let current else { continue }
+            // What apply may archive: this jar's bytes, read as this plugin's just now.
+            guard let sha = current.digests?.sha1 else {
+                refuse(change, name, "\(name)'s jar in the plugins folder couldn't be read, so its waiting update wasn't installed.", clearOffer: false)
+                continue
+            }
+            vettedReplaces[change.id] = sha
             let stagedVersion = stagedJar?.version ?? ""
             if let why = PluginVersions.refusal(stagedVersion, installed: current.version, name: current.name) {
                 refuse(change, name, why, clearOffer: true)
@@ -1846,7 +1870,7 @@ public final class ServerController: Identifiable {
         }
         setActivity("Downloading \(candidate.version)…", progress: 0)
         defer { setActivity(nil) }
-        let (name, descriptor, staged) = try await fetchPlugin(link: link, candidate: candidate, expectedName: nil)
+        let (name, descriptor, staged, stagedName) = try await fetchPlugin(link: link, candidate: candidate, expectedName: nil)
         if plugins.contains(where: { $0.key == descriptor.name.lowercased() }) {
             try? FileManager.default.removeItem(at: staged)
             throw AppError("\(descriptor.name) is already installed. Set its source from the plugin's details instead.")
@@ -1860,12 +1884,12 @@ public final class ServerController: Identifiable {
         records[descriptor.name.lowercased()] = record
         saveRecords()
         enqueue(PendingChange(
-            kind: .pluginInstall(name: descriptor.name, stagedFile: "plugins/\(name)", finalName: name, replaces: nil, upstreamID: candidate.upstreamID),
+            kind: .pluginInstall(name: descriptor.name, stagedFile: stagedName, finalName: name, replaces: nil, upstreamID: candidate.upstreamID),
             summary: "Add \(descriptor.name) \(descriptor.version)"))
         if state.canStart { await applyPending() }
     }
 
-    private func fetchPlugin(link: String, candidate: UpdateCandidate, expectedName: String?) async throws -> (String, PluginDescriptor, URL) {
+    private func fetchPlugin(link: String, candidate: UpdateCandidate, expectedName: String?) async throws -> (String, PluginDescriptor, URL, String) {
         let temp = paths.staged.appendingPathComponent("plugins/download-\(UUID().uuidString).part")
         let result = try await HTTP.download(HTTP.url(link), to: temp, expect: candidate.hashes) { [weak self] value in
             Task { @MainActor in self?.activityProgress = value }
@@ -1876,9 +1900,11 @@ public final class ServerController: Identifiable {
             let suggested = candidate.fileName ?? result.suggestedName ?? ""
             let name = suggested.lowercased().hasSuffix(".jar") ? suggested : "\(descriptor!.name)-\(descriptor!.version).jar"
             let safeName = (name as NSString).lastPathComponent
-            let staged = paths.staged.appendingPathComponent("plugins/\(safeName)")
-            try FileOps.move(temp, to: staged)
-            return (safeName, descriptor!, staged)
+            // Staged under a name of its own, so it can never land on another waiting download (K919 review).
+            let relative = "plugins/staged-\(UUID().uuidString)-\(safeName)"
+            let staged = paths.staged.appendingPathComponent(relative)
+            try FileOps.moveNew(temp, to: staged)
+            return (safeName, descriptor!, staged, relative)
         } catch {
             try? FileManager.default.removeItem(at: temp)
             throw error
@@ -1897,6 +1923,14 @@ public final class ServerController: Identifiable {
         if state.canStart { await applyPending() }
     }
 
+    /// Moves a jar from the plugins folder into the archive under a name not used there yet, so an older archived
+    /// copy of the same name is kept (K919 review).
+    func archivePlugin(_ fileName: String) throws {
+        try FileManager.default.createDirectory(at: paths.pluginArchive, withIntermediateDirectories: true)
+        let name = FileOps.freeName(fileName, in: paths.pluginArchive)
+        try FileOps.moveNew(paths.plugins.appendingPathComponent(fileName), to: paths.pluginArchive.appendingPathComponent(name))
+    }
+
     public var archivedPlugins: [String] {
         FileOps.children(paths.pluginArchive).filter { $0.lastPathComponent.hasSuffix(".jar") }.map(\.lastPathComponent).sorted()
     }
@@ -1908,9 +1942,9 @@ public final class ServerController: Identifiable {
         let archived = paths.pluginArchive.appendingPathComponent(fileName)
         guard let descriptor = await PluginYAML.read(jar: archived) else { throw AppError("That jar can't be read.") }
         if let current = plugins.first(where: { $0.key == descriptor.name.lowercased() }) {
-            try FileOps.move(paths.plugins.appendingPathComponent(current.fileName), to: paths.pluginArchive.appendingPathComponent(current.fileName))
+            try archivePlugin(current.fileName)
         }
-        try FileOps.move(archived, to: paths.plugins.appendingPathComponent(fileName))
+        try FileOps.moveNew(archived, to: paths.plugins.appendingPathComponent(fileName))
         records[descriptor.name.lowercased()]?.available = nil
         await refreshPlugins()
     }

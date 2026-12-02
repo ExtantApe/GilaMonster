@@ -59,8 +59,12 @@ import Foundation
     }
 
     section("Update All: a line installs only as it was shown (K919)")
+    func digests(_ tag: String) -> Hashing.Digests { Hashing.Digests(sha1: tag, sha256: tag, sha512: tag, md5: tag) }
+    func read(_ file: String, _ name: String, _ version: String, _ tag: String?) -> InstalledPlugin {
+        InstalledPlugin(fileName: file, enabled: true, descriptor: PluginDescriptor(name: name, version: version), digests: tag.map(digests), size: 1)
+    }
     do {
-        let cave = jar("MadeUpCave-0.8.0.jar", "MadeUpCave", "0.8.0")
+        let cave = read("MadeUpCave-0.8.0.jar", "MadeUpCave", "0.8.0", "aaa")
         let shown = UpdateAllItem(plugin: cave, candidate: offer("0.9.1"))
         check(UpdateAll.staleReason(shown: shown, offer: offer("0.9.1"), current: cave) == nil, "an unchanged offer and jar go ahead")
         let newer = UpdateAll.staleReason(shown: shown, offer: offer("0.9.2"), current: cave)
@@ -68,8 +72,58 @@ import Foundation
         var moved = offer("0.9.1"); moved.downloadURL = "https://example.invalid/elsewhere.jar"
         check(UpdateAll.staleReason(shown: shown, offer: moved, current: cave)?.contains("download offered as 0.9.1 changed") == true, "a changed download for the same version is skipped")
         check(UpdateAll.staleReason(shown: shown, offer: nil, current: cave)?.contains("no longer offered") == true, "a withdrawn offer is skipped")
-        check(UpdateAll.staleReason(shown: shown, offer: offer("0.9.1"), current: jar("MadeUpCave-0.8.5.jar", "MadeUpCave", "0.8.5"))?.contains("jar in the plugins folder changed") == true,
+        check(UpdateAll.staleReason(shown: shown, offer: offer("0.9.1"), current: read("MadeUpCave-0.8.5.jar", "MadeUpCave", "0.8.5", "bbb"))?.contains("jar in the plugins folder changed") == true,
               "a jar changed on disk since the list was shown is skipped")
+        let rebuilt = read("MadeUpCave-0.8.0.jar", "MadeUpCave", "0.8.0", "ccc")
+        check(UpdateAll.staleReason(shown: shown, offer: offer("0.9.1"), current: rebuilt)?.contains("jar in the plugins folder changed") == true,
+              "so is a different jar under the same file name and version")
+        // A jar that couldn't be read can't be shown to be the same one, so the answer is no (K919 review).
+        check(!UpdateAll.sameJar(read("MadeUpCave-0.8.0.jar", "MadeUpCave", "0.8.0", nil), read("MadeUpCave-0.8.0.jar", "MadeUpCave", "0.8.0", nil)),
+              "two unread jars with one name and version aren't taken as the same")
+        check(!UpdateAll.sameJar(cave, read("MadeUpCave-0.8.0.jar", "MadeUpCave", "0.8.0", nil)), "nor is a read one and an unread one")
+        let unread = UpdateAll.staleReason(shown: shown, offer: offer("0.9.1"), current: read("MadeUpCave-0.8.0.jar", "MadeUpCave", "0.8.0", nil))
+        check(unread?.contains("couldn't be read to confirm") == true, "a line whose jar can't be read now is skipped and says so: \(unread ?? "nil")")
+    }
+
+    section("Plugin folder: the disk decides what a name clashes with (K919)")
+    do {
+        let dir = folder("k919-disk")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func put(_ name: String) { FileManager.default.createFile(atPath: dir.appendingPathComponent(name).path, contents: Data(name.utf8)) }
+        put("MadeUpOther.jar"); put("MadeUpCave-0.8.0.jar"); put("MadeUpQuiet.jar.disabled")
+        let known = [jar("MadeUpOther.jar", "MadeUpOther", "1.0"), jar("MadeUpCave-0.8.0.jar", "MadeUpCave", "0.8.0")]
+        func clash(_ target: String, replacing: String? = "MadeUpCave-0.8.0.jar") -> String? {
+            PluginFolderGuard.diskClash(installing: "MadeUpCave", version: "0.9.1", as: target, replacing: replacing, folder: dir, plugins: known)
+        }
+        check(clash("MadeUpCave-0.9.1.jar") == nil, "a free name is free")
+        check(clash("MadeUpCave-0.8.0.jar") == nil, "the very jar being replaced may be reused")
+        check(clash("MadeUpCave-0.8.0.jar", replacing: nil)?.contains("another copy of MadeUpCave") == true, "but not when nothing is being replaced")
+        check(clash("MadeUpOther.jar")?.contains("already used by MadeUpOther") == true, "another plugin's name is taken")
+        check(clash("MadeUpQuiet.jar")?.contains("(MadeUpQuiet.jar.disabled)") == true, "so is a switched-off file's name, naming the file")
+        // A disk that ignores case also folds letters a lowercased() comparison keeps apart: a final sigma is one.
+        put("MadeUpΣ.jar")
+        let ignoresCase = FileManager.default.fileExists(atPath: dir.appendingPathComponent("madeupother.jar").path)
+        let foldsSigma = FileManager.default.fileExists(atPath: dir.appendingPathComponent("MadeUpς.jar").path)
+        if ignoresCase {
+            let upper = clash("MADEUPOTHER.JAR")
+            check(upper?.contains("(MadeUpOther.jar)") == true, "a name differing only by case is taken, named as it is on disk: \(upper ?? "nil")")
+        } else { print("  skipped the case check: this disk tells case apart") }
+        if foldsSigma {
+            check("MadeUpς.jar".lowercased() != "MadeUpΣ.jar".lowercased(), "lowercased() calls the two sigma names different")
+            check(clash("MadeUpς.jar")?.contains("(MadeUpΣ.jar)") == true, "but the disk says they're one file, so it's taken")
+        } else { print("  skipped the sigma check: this disk keeps the two sigmas apart") }
+
+        // Moves that never replace, and an archive name that's never reused.
+        let from = dir.appendingPathComponent("incoming.jar"); put("incoming.jar")
+        check((try? FileOps.moveNew(from, to: dir.appendingPathComponent("MadeUpOther.jar"))) == nil, "a move onto a taken name fails")
+        if ignoresCase { check((try? FileOps.moveNew(from, to: dir.appendingPathComponent("madeupOTHER.jar"))) == nil, "so does one onto a name differing by case") }
+        equal(try? String(contentsOf: dir.appendingPathComponent("MadeUpOther.jar"), encoding: .utf8), "MadeUpOther.jar", "the file there is untouched")
+        check(FileOps.exists(from), "and the file being moved is still where it was")
+        check((try? FileOps.moveNew(from, to: dir.appendingPathComponent("MadeUpNew.jar"))) != nil, "a move onto a free name works")
+        equal(FileOps.freeName("MadeUpOther.jar", in: dir), "MadeUpOther (2).jar", "a used name gets a number")
+        put("MadeUpOther (2).jar")
+        equal(FileOps.freeName("MadeUpOther.jar", in: dir), "MadeUpOther (3).jar", "and the next one after that")
+        equal(FileOps.freeName("MadeUpFresh.jar", in: dir), "MadeUpFresh.jar", "a free name stays as it is")
     }
 
     await installGuardServerChecks()
@@ -93,6 +147,7 @@ import Foundation
     }
     defer {
         HTTP.downloadOverride = nil
+        PluginSources.checkOverride = nil
         Modules.shared.set(.sourceLookup, on: lookup)
         try? FileManager.default.removeItem(at: root)
         try? FileManager.default.removeItem(at: source)
@@ -194,11 +249,107 @@ import Foundation
         let withdrawn = await refusal("MadeUpCave", shown: shownCave)
         check(withdrawn?.contains("no longer offered") == true, "a withdrawn offer says so instead of doing nothing")
 
+        // The jar changed on disk after the list was shown, through the install itself: nothing downloaded (K919 review).
+        setOffer("MadeUpCave", offer("MadeUpCave", "0.9.3"))
+        let shownBeforeEdit = UpdateAllItem(plugin: plugin("MadeUpCave")!, candidate: offer("MadeUpCave", "0.9.3"))
+        makeJar(paths.plugins.appendingPathComponent("MadeUpCave-0.8.0.jar"), yaml: yaml("MadeUpCave", "0.8.0") + "description: rebuilt\n")
+        served.removeAll()
+        let edited = await refusal("MadeUpCave", shown: shownBeforeEdit)
+        check(edited?.contains("jar in the plugins folder changed") == true, "a jar rebuilt under the same name and version after the list was shown is skipped: \(edited ?? "nil")")
+        check(served.isEmpty, "and nothing was downloaded for it")
+        await c.refreshPlugins()
+
+        // Another plugin's download waiting for restart: a new download never lands on it, and never takes its name.
+        let waitingFile = paths.staged.appendingPathComponent("plugins/MadeUpShared.jar")
+        makeJar(waitingFile, yaml: yaml("MadeUpOther", "1.1"))
+        let waitingSHA = try? Hashing.digests(of: waitingFile).sha1
+        let waiting = PendingChange(kind: .pluginInstall(name: "MadeUpOther", stagedFile: "plugins/MadeUpShared.jar", finalName: "MadeUpShared.jar",
+                                                         replaces: "MadeUpOther.jar", upstreamID: "1.1"), summary: "Update MadeUpOther to 1.1")
+        c.enqueue(waiting)
+        setOffer("MadeUpCave", offer("MadeUpCave", "0.9.3", file: "MadeUpShared.jar"))
+        served.removeAll()
+        let named = await refusal("MadeUpCave")
+        check(named?.contains("waiting change for MadeUpOther") == true, "a stated name another waiting install uses is refused: \(named ?? "nil")")
+        check(served.isEmpty, "before downloading")
+        setOffer("MadeUpCave", offer("MadeUpCave", "0.9.3"))
+        publish("MadeUpCave", "0.9.3", as: "MadeUpShared.jar")
+        let suggested = await refusal("MadeUpCave")
+        check(suggested?.contains("waiting change for MadeUpOther") == true, "so is one the download's own name gives: \(suggested ?? "nil")")
+        equal(served, ["MadeUpCave-0.9.3.jar"], "that one had to be downloaded to learn its name")
+        equal(try? Hashing.digests(of: waitingFile).sha1, waitingSHA, "the waiting download is byte for byte the same")
+        equal(stagedNames(), ["MadeUpShared.jar"], "and the refused download is gone, with nothing else left")
+        equal(c.pending.map(\.id), [waiting.id], "the waiting change is still queued")
+        c.discard(waiting)
+        equal(stagedNames(), [], "until it's discarded")
+
+        // Adding a new plugin whose download is named like another plugin's jar.
+        PluginSources.checkOverride = { _ in
+            SourceCheck(candidate: UpdateCandidate(version: "1.0", upstreamID: "1.0", downloadURL: "https://example.invalid/MadeUpNew-1.0.jar",
+                                                   compatibility: Compatibility(.compatible, "")))
+        }
+        publish("MadeUpNew", "1.0", as: "MadeUpTrail-1.1.jar")
+        let trailSHA = sha("MadeUpTrail-1.1.jar")
+        let jarsBeforeAdd = jarNames()
+        var added: String?
+        do { try await c.addPlugin(source: .github(repo: "made-up/new", assetPattern: "", prereleases: false)) } catch { added = error.localizedDescription }
+        check(added?.contains("already used by MadeUpTrail") == true, "adding a plugin named like another's jar is refused: \(added ?? "nil")")
+        equal(jarNames(), jarsBeforeAdd, "the plugins folder is unchanged")
+        equal(sha("MadeUpTrail-1.1.jar"), trailSHA, "and the other jar is byte for byte the same")
+        equal(stagedNames(), [], "the download was deleted")
+        check(c.pending.isEmpty, "nothing is queued")
+        PluginSources.checkOverride = nil
+
+        // Apply asks the disk too, and archives only the jar the restart check read as this plugin's.
+        let applyStaged = paths.staged.appendingPathComponent("plugins/staged-apply.jar")
+        makeJar(applyStaged, yaml: yaml("MadeUpQuarry", "1.1"))
+        let byCase = PendingChange(kind: .pluginInstall(name: "MadeUpQuarry", stagedFile: "plugins/staged-apply.jar", finalName: "MADEUPOTHER.JAR",
+                                                        replaces: nil, upstreamID: "1.1"), summary: "Update MadeUpQuarry to 1.1")
+        let ignoresCase = FileManager.default.fileExists(atPath: paths.plugins.appendingPathComponent("madeupother.jar").path)
+        let jarsBeforeApply = jarNames()
+        if ignoresCase {
+            var why: String?
+            do { _ = try c.applyOne(byCase) } catch { why = error.localizedDescription }
+            check(why?.contains("(MadeUpOther.jar)") == true, "at apply, a name differing only by case from another plugin's jar is refused: \(why ?? "nil")")
+            equal(sha("MadeUpOther.jar"), otherSHA, "and that jar is untouched")
+        } else { print("  skipped the apply case check: this disk tells case apart") }
+        let unvetted = PendingChange(kind: .pluginInstall(name: "MadeUpQuarry", stagedFile: "plugins/staged-apply.jar", finalName: "MadeUpQuarry-1.1.jar",
+                                                          replaces: "MadeUpTrail-1.1.jar", upstreamID: "1.1"), summary: "Update MadeUpQuarry to 1.1")
+        var notVetted: String?
+        do { _ = try c.applyOne(unvetted) } catch { notVetted = error.localizedDescription }
+        check(notVetted?.contains("couldn't be confirmed as MadeUpQuarry's jar") == true, "apply won't archive a jar the restart check didn't read as this plugin's: \(notVetted ?? "nil")")
+        c.vettedReplaces[unvetted.id] = "not-these-bytes"
+        notVetted = nil
+        do { _ = try c.applyOne(unvetted) } catch { notVetted = error.localizedDescription }
+        check(notVetted != nil, "nor one whose bytes changed since it was read")
+        c.vettedReplaces = [:]
+        equal(jarNames(), jarsBeforeApply, "neither apply moved anything")
+        check(FileOps.exists(applyStaged), "and the staged jar is still staged")
+        try? FileManager.default.removeItem(at: applyStaged)
+
+        // Archiving never replaces an older archived copy of the same name.
+        let archived = paths.pluginArchive.appendingPathComponent("MadeUpQuarry-1.0.jar")
+        try FileOps.ensureDir(paths.pluginArchive)
+        FileManager.default.createFile(atPath: archived.path, contents: Data("older copy".utf8))
+        let quarryStaged = paths.staged.appendingPathComponent("plugins/staged-quarry.jar")
+        makeJar(quarryStaged, yaml: yaml("MadeUpQuarry", "1.2"))
+        c.enqueue(PendingChange(kind: .pluginInstall(name: "MadeUpQuarry", stagedFile: "plugins/staged-quarry.jar", finalName: "MadeUpQuarry-1.2.jar",
+                                                     replaces: "MadeUpQuarry-1.0.jar", upstreamID: "1.2"), summary: "Update MadeUpQuarry to 1.2"))
+        await c.applyPending()
+        check(jarNames().contains("MadeUpQuarry-1.2.jar") && !jarNames().contains("MadeUpQuarry-1.0.jar"), "a clean queued update still installs")
+        equal(try? String(contentsOf: archived, encoding: .utf8), "older copy", "the older archived copy is kept")
+        check(c.archivedPlugins.contains("MadeUpQuarry-1.0 (2).jar"), "and the replaced jar is archived beside it: \(c.archivedPlugins)")
+        check(c.pending.isEmpty, "nothing is left queued")
+
         // 2 and 3 at restart: queued installs are checked against the folder just before anything moves.
         let clashing = paths.staged.appendingPathComponent("plugins/MadeUpOther.jar")
-        makeJar(clashing, yaml: yaml("MadeUpQuarry", "1.1"))
+        makeJar(clashing, yaml: yaml("MadeUpQuarry", "1.3"))
         c.enqueue(PendingChange(kind: .pluginInstall(name: "MadeUpQuarry", stagedFile: "plugins/MadeUpOther.jar", finalName: "MadeUpOther.jar",
-                                                     replaces: "MadeUpQuarry-1.0.jar", upstreamID: "1.1"), summary: "Update MadeUpQuarry to 1.1"))
+                                                     replaces: "MadeUpQuarry-1.2.jar", upstreamID: "1.3"), summary: "Update MadeUpQuarry to 1.3"))
+        // A plugin that left the folder, whose recorded jar name now holds another plugin.
+        let goneStaged = paths.staged.appendingPathComponent("plugins/staged-gone.jar")
+        makeJar(goneStaged, yaml: yaml("MadeUpGone", "2.0"))
+        c.enqueue(PendingChange(kind: .pluginInstall(name: "MadeUpGone", stagedFile: "plugins/staged-gone.jar", finalName: "MadeUpGone-2.0.jar",
+                                                     replaces: "MadeUpTrail-1.1.jar", upstreamID: "2.0"), summary: "Update MadeUpGone to 2.0"))
         let twinStaged = paths.staged.appendingPathComponent("plugins/MadeUpTwin-2.0.jar")
         makeJar(twinStaged, yaml: yaml("MadeUpTwin", "2.0"))
         c.enqueue(PendingChange(kind: .pluginInstall(name: "MadeUpTwin", stagedFile: "plugins/MadeUpTwin-2.0.jar", finalName: "MadeUpTwin-2.0.jar",
@@ -211,10 +362,13 @@ import Foundation
         await c.applyPending()
         equal(jarNames(), queuedBefore, "a queued clash, a queued duplicate and a swapped download all leave the folder alone")
         equal(sha("MadeUpOther.jar"), otherSHA, "the other plugin's jar still isn't overwritten")
+        equal(sha("MadeUpTrail-1.1.jar"), trailSHA, "a gone plugin's update didn't archive the jar now under its old name")
+        check(c.console.contains { $0.text.contains("Skipped: Update MadeUpGone to 2.0") && $0.text.contains("isn't in the plugins folder any more") },
+              "and the log says why it was skipped")
         check(c.pending.isEmpty, "the refused changes are dropped, not retried")
         equal(stagedNames(), [], "and their downloads deleted")
         check(c.record(for: plugin("MadeUpTwin")!).note?.contains("both say they are") == true, "the plugin's details say why")
-        check(c.console.contains { $0.text.contains("Skipped: Update MadeUpQuarry to 1.1") && $0.text.contains("already used by MadeUpOther") },
+        check(c.console.contains { $0.text.contains("Skipped: Update MadeUpQuarry to 1.3") && $0.text.contains("already used by MadeUpOther") },
               "the log says which change was skipped and why")
     } catch {
         failures.append("install guard checks threw: \(error)")
