@@ -130,6 +130,33 @@ public enum FileOps {
         try FileManager.default.moveItem(at: from, to: to)
     }
 
+    /// Moves without ever replacing (K919): if anything is already at `to`, including a name that differs only by
+    /// case on a disk that ignores case, nothing moves and it throws. On one volume the disk decides, in one step.
+    public static func moveNew(_ from: URL, to: URL) throws {
+        try ensureDir(to.deletingLastPathComponent())
+        if renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) == 0 { return }
+        let err = errno
+        if err == EEXIST { throw AppError("\(to.lastPathComponent) is already there, so it wasn't replaced.") }
+        guard err == EXDEV || err == ENOTSUP else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(err)) }
+        // Another volume, or a disk without the one-step form: look first, and never remove what's there.
+        var s = stat()
+        if lstat(to.path, &s) == 0 || errno != ENOENT { throw AppError("\(to.lastPathComponent) is already there, so it wasn't replaced.") }
+        try FileManager.default.moveItem(at: from, to: to)
+    }
+
+    /// `fileName`, or the first of "name (2).jar", "name (3).jar" and so on that isn't in `folder` yet (K919).
+    public static func freeName(_ fileName: String, in folder: URL) -> String {
+        var s = stat()
+        guard lstat(folder.appendingPathComponent(fileName).path, &s) == 0 else { return fileName }
+        let ext = (fileName as NSString).pathExtension, base = (fileName as NSString).deletingPathExtension
+        var n = 2
+        while true {
+            let name = ext.isEmpty ? "\(base) (\(n))" : "\(base) (\(n)).\(ext)"
+            if lstat(folder.appendingPathComponent(name).path, &s) != 0 { return name }
+            n += 1
+        }
+    }
+
     public static func writeAtomic(_ text: String, to url: URL) throws {
         try ensureDir(url.deletingLastPathComponent())
         try text.write(to: url, atomically: true, encoding: .utf8)

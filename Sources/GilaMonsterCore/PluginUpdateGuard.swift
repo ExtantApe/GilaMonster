@@ -167,8 +167,43 @@ public enum PluginFolderGuard {
         return "\(name) wasn't updated: \(files) in the plugins folder both say they are \(name), so GilaMonster can't tell which one to replace. Remove the one you don't want, then try again."
     }
 
-    /// Why `target` can't be written into a folder holding `files`: a file of that name (or its switched-off copy)
-    /// is already there and isn't the jar being replaced. Names are compared ignoring case, as the Mac's disks do.
+    /// Why `target` can't be written into `folder`, asked of the disk itself so its own rules for case apply (K919
+    /// review): something answers to `target` or its switched-off name and isn't the very file being replaced. A name
+    /// the disk can't answer for is refused too. This is what every step that writes into the folder uses.
+    public static func diskClash(installing name: String, version: String, as target: String, replacing: String?,
+                                 folder: URL, plugins: [InstalledPlugin]) -> String? {
+        let shown = version.isEmpty ? name : "\(name) \(version)"
+        enum Look: Equatable { case free, file(dev: Int32, ino: UInt64), unknown }
+        func look(_ file: String) -> Look {
+            var s = stat()
+            if lstat(folder.appendingPathComponent(file).path, &s) == 0 { return .file(dev: s.st_dev, ino: s.st_ino) }
+            return errno == ENOENT ? .free : .unknown
+        }
+        let replaced = replacing.map(look)
+        for wanted in [target, target + ".disabled"] {
+            let found = look(wanted)
+            switch found {
+            case .free: continue
+            case .unknown:
+                return "\(shown) wasn't installed: GilaMonster couldn't check whether \(wanted) is free in the plugins folder, so nothing was changed."
+            case .file:
+                if found == replaced { continue }
+                // The name as it's actually written in the folder, and whose jar it is.
+                let taken = FileOps.children(folder).map(\.lastPathComponent).first { look($0) == found } ?? wanted
+                return message(shown: shown, name: name, target: target, taken: taken, plugins: plugins)
+            }
+        }
+        return nil
+    }
+
+    private static func message(shown: String, name: String, target: String, taken: String, plugins: [InstalledPlugin]) -> String {
+        let owner = plugins.first { $0.fileName == taken } ?? plugins.first { $0.fileName.lowercased() == taken.lowercased() }
+        let whose = owner.map { $0.key == name.lowercased() ? "another copy of \(name)" : $0.name } ?? "another file"
+        return "\(shown) wasn't installed: its file name, \(target), is already used by \(whose) in the plugins folder (\(taken)). Installing it would overwrite that file, so nothing was changed."
+    }
+
+    /// The same question asked of a list of names, before anything is downloaded, to decide what to offer. Names are
+    /// compared ignoring case, as the Mac's disks usually do; the install asks the disk itself with `diskClash`.
     public static func clashRefusal(installing name: String, version: String, as target: String, replacing: String?,
                                     files: [String], plugins: [InstalledPlugin]) -> String? {
         let wanted = target.lowercased(), replaced = replacing?.lowercased()
@@ -176,10 +211,7 @@ public enum PluginFolderGuard {
             let f = $0.lowercased()
             return (f == wanted || f == wanted + ".disabled") && f != replaced
         }) else { return nil }
-        let owner = plugins.first { $0.fileName.lowercased() == taken.lowercased() }
-        let shown = version.isEmpty ? name : "\(name) \(version)"
-        let whose = owner.map { $0.key == name.lowercased() ? "another copy of \(name)" : $0.name } ?? "another file"
-        return "\(shown) wasn't installed: its file name, \(target), is already used by \(whose) in the plugins folder (\(taken)). Installing it would overwrite that file, so nothing was changed."
+        return message(shown: version.isEmpty ? name : "\(name) \(version)", name: name, target: target, taken: taken, plugins: plugins)
     }
 }
 
@@ -217,10 +249,11 @@ public enum UpdateAll {
         return nil
     }
 
-    /// The jar on disk is still the one a line was shown for.
+    /// The jar on disk is still the one a line was shown for. Only the bytes can say so: when either side couldn't
+    /// be read, it's not the same jar, since a file name and version can stay put while the jar changes (K919 review).
     public static func sameJar(_ a: InstalledPlugin, _ b: InstalledPlugin) -> Bool {
-        if let x = a.digests?.sha1, let y = b.digests?.sha1 { return x == y }
-        return a.fileName == b.fileName && a.version == b.version
+        guard let x = a.digests?.sha1, let y = b.digests?.sha1 else { return false }
+        return x == y
     }
 
     /// Why a line shown earlier no longer stands, or nil if it still does: the offer or the jar changed since (K919).
@@ -234,6 +267,9 @@ public enum UpdateAll {
         }
         if offer != shown.candidate {
             return "\(name) was skipped: the download offered as \(shown.to) changed after it was shown. Open the list again to review it."
+        }
+        if shown.plugin.digests == nil || current.digests == nil {
+            return "\(name) was skipped: its jar in the plugins folder couldn't be read to confirm it's the one the list was shown for. Open the list again to review it."
         }
         if !sameJar(shown.plugin, current) {
             return "\(name) was skipped: the jar in the plugins folder changed after the list was shown (now \(current.fileName)\(current.version.isEmpty ? "" : ", \(current.version)")). Open the list again to review it."
