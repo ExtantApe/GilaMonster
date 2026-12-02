@@ -358,6 +358,15 @@ if CommandLine.arguments.contains("--backup-pause") {
     exit(failures.isEmpty ? 0 : 1)
 }
 
+// ... --install-guard  Only the K919 plugin install checks: offline, made-up jars, a stand-in for downloads. No TCP port.
+if CommandLine.arguments.contains("--install-guard") {
+    await pluginInstallGuardChecks()
+    cleanUpScratch()
+    print("\n\(passed) passed, \(failures.count) failed")
+    for failure in failures { print("  - \(failure)") }
+    exit(failures.isEmpty ? 0 : 1)
+}
+
 // ... --save-pause-lock  Only the K943 save-pause lock and stop guard checks: offline, then on a stand-in. No TCP port.
 if CommandLine.arguments.contains("--save-pause-lock") {
     await savePauseLockChecks()
@@ -626,6 +635,7 @@ do {
 }
 
 await pluginUpdateGuardChecks()
+await pluginInstallGuardChecks()
 
 section("Update decisions")
 do {

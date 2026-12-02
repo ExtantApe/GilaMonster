@@ -78,6 +78,10 @@ public enum HTTP {
         func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
     }
 
+    /// For the checks: serves a local file, and the name a server would give it, in place of the network. The file is
+    /// copied and its hash checked exactly as a download's would be. Nothing sets it outside the checks.
+    nonisolated(unsafe) public static var downloadOverride: ((URL) async throws -> (file: URL, suggestedName: String?))?
+
     /// Downloads to `destination`, refusing a file whose hash doesn't match.
     /// Returns the digests and the name the server gave the file, if any.
     @discardableResult
@@ -85,6 +89,15 @@ public enum HTTP {
         _ url: URL, to destination: URL, expect: ExpectedHashes = .init(),
         progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> (digests: Hashing.Digests, suggestedName: String?) {
+        if let downloadOverride {
+            let (file, name) = try await downloadOverride(url)
+            let digests = try Hashing.digests(of: file)
+            guard expect.verify(digests) else { throw AppError("The download from \(url.host ?? "the server") failed its checksum, so it was discarded.") }
+            try FileOps.ensureDir(destination.deletingLastPathComponent())
+            if FileOps.exists(destination) { try FileManager.default.removeItem(at: destination) }
+            try FileManager.default.copyItem(at: file, to: destination)
+            return (digests, name)
+        }
         let delegate = ProgressDelegate(progress ?? { _ in })
         let (temp, response) = try await session.download(for: request(url), delegate: delegate)
         defer { try? FileManager.default.removeItem(at: temp) }

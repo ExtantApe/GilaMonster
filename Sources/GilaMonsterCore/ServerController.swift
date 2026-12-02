@@ -1191,6 +1191,11 @@ public final class ServerController: Identifiable {
         case let .pluginInstall(name, file, finalName, replaces, upstreamID):
             let staged = paths.staged.appendingPathComponent(file)
             guard FileOps.exists(staged) else { throw AppError("The staged file for \(name) is missing.") }
+            // Checked again just before anything moves: never overwrite another file (K919).
+            if let why = PluginFolderGuard.clashRefusal(installing: name, version: "", as: finalName, replacing: replaces,
+                                                        files: FileOps.children(paths.plugins).map(\.lastPathComponent), plugins: plugins) {
+                throw AppError(why)
+            }
             if let replaces, FileOps.exists(paths.plugins.appendingPathComponent(replaces)) {
                 try FileOps.move(paths.plugins.appendingPathComponent(replaces), to: paths.pluginArchive.appendingPathComponent(replaces))
             }
@@ -1568,8 +1573,43 @@ public final class ServerController: Identifiable {
         if changed { saveRecords() }
     }
 
-    /// What Update All would install, each newer than its jar on disk and not kept at its version.
+    /// What Update All would install, each newer than its jar on disk, not kept at its version, and not refused.
     public var updateAllItems: [UpdateAllItem] { UpdateAll.items(plugins: plugins, records: records) }
+
+    /// Why this plugin's offer can't be installed as things stand, or nil (K919).
+    public func updateBlocker(for plugin: InstalledPlugin) -> String? {
+        guard let offer = records[plugin.key]?.available else { return nil }
+        return UpdateAll.blocker(plugin: plugin, offer: offer, plugins: plugins)
+    }
+
+    /// The offer to show as an update: nil when kept at its version, or when installing it would be refused (K919).
+    public func updateOffer(for plugin: InstalledPlugin) -> UpdateCandidate? {
+        let record = record(for: plugin)
+        guard record.policy != .pinned, let offer = record.available, updateBlocker(for: plugin) == nil else { return nil }
+        return offer
+    }
+
+    /// What Update All did with the lines the person confirmed.
+    public struct UpdateAllResult: Equatable, Sendable {
+        public var done: [String] = []
+        /// One plain sentence per line that was skipped or refused.
+        public var problems: [String] = []
+    }
+
+    /// Installs the confirmed lines, each only as it was shown (K919). A line whose offer or jar changed since is skipped
+    /// and says so; one the folder can't take is refused. The rest still go ahead.
+    public func installUpdates(_ items: [UpdateAllItem]) async -> UpdateAllResult {
+        var result = UpdateAllResult()
+        for item in items {
+            do {
+                try await installUpdate(for: item.plugin, shown: item)
+                result.done.append(item.plugin.name)
+            } catch {
+                result.problems.append(error.localizedDescription)
+            }
+        }
+        return result
+    }
 
     public func setRecord(_ record: PluginRecord, for plugin: InstalledPlugin) {
         var updated = record
@@ -1662,26 +1702,54 @@ public final class ServerController: Identifiable {
     /// Downloads and vets an update. Every source passes the same checks.
     /// Every path that updates a plugin comes through here (the Install button, Update All, automatic installs, the
     /// Lab and test copies), so the jar on disk is read again now: it may have changed since the check (K917).
-    public func installUpdate(for plugin: InstalledPlugin) async throws {
-        guard let record = records[plugin.key], let candidate = record.available else { return }
+    /// With `shown`, installs only the offer and jar a person was shown (Update All, the Install button); if either
+    /// changed since, nothing is downloaded and it says so (K919).
+    public func installUpdate(for plugin: InstalledPlugin, shown: UpdateAllItem? = nil) async throws {
+        let record = records[plugin.key]
+        if let shown, record?.policy != .pinned {
+            let current = await PluginScanner.scan(paths).first { $0.key == plugin.key }
+            if let current, let why = UpdateAll.staleReason(shown: shown, offer: record?.available, current: current) {
+                appendWrapper(why, level: .warn)
+                throw AppError(why)
+            }
+        }
+        guard let record, let candidate = record.available else { return }
         if record.policy == .pinned {
             records[plugin.key]?.available = nil
             saveRecords()
             throw AppError("\(plugin.name) is kept at this version, so it wasn't updated.")
         }
-        guard let current = await PluginScanner.scan(paths).first(where: { $0.key == plugin.key }) else {
+        let onDisk = await PluginScanner.scan(paths)
+        guard let current = onDisk.first(where: { $0.key == plugin.key }) else {
             throw AppError("\(plugin.name) isn't in the plugins folder any more, so it wasn't updated.")
         }
         if let why = PluginVersions.refusal(candidate.version, installed: current.version, name: plugin.name) {
             await refuseUpdate(plugin.key, why)
             throw AppError(why)
         }
+        // Two jars with one plugin name: which to replace can't be decided, so the answer is no (K919).
+        if let why = PluginFolderGuard.duplicateRefusal(name: plugin.name, in: onDisk) {
+            appendWrapper(why, level: .warn)
+            throw AppError(why)
+        }
         guard let link = candidate.downloadURL else {
             throw AppError("\(plugin.name) can't be downloaded automatically. Get it from its page.")
+        }
+        // A file name the source states is checked before downloading, and every name again once the jar is here.
+        if let target = candidate.fileName.map({ ($0 as NSString).lastPathComponent }), !target.isEmpty,
+           let why = folderClash(installing: plugin.name, version: candidate.version, as: target, replacing: current.fileName, onDisk: onDisk) {
+            appendWrapper(why, level: .warn)
+            throw AppError(why)
         }
         setActivity("Downloading \(plugin.name) \(candidate.version)…", progress: 0)
         defer { setActivity(nil) }
         let (name, descriptor, staged) = try await fetchPlugin(link: link, candidate: candidate, expectedName: plugin.name)
+        if let why = folderClash(installing: plugin.name, version: descriptor.version, as: name, replacing: current.fileName,
+                                 onDisk: await PluginScanner.scan(paths)) {
+            try? FileManager.default.removeItem(at: staged)
+            appendWrapper(why, level: .warn)
+            throw AppError(why)
+        }
         // The downloaded jar's own version decides, whatever the source called it. Some sources (Spiget's cache) lag.
         if let why = PluginVersions.refusal(descriptor.version, installed: current.version, name: plugin.name) {
             try? FileManager.default.removeItem(at: staged)
@@ -1701,6 +1769,21 @@ public final class ServerController: Identifiable {
         if state.canStart { await applyPending() }
     }
 
+    /// Why `target` can't go into the plugins folder (K919): a file of that name that isn't the one being replaced is
+    /// there, or another queued install for a different plugin uses the same name.
+    func folderClash(installing name: String, version: String, as target: String, replacing: String?, onDisk: [InstalledPlugin]) -> String? {
+        let files = FileOps.children(paths.plugins).map(\.lastPathComponent)
+        if let why = PluginFolderGuard.clashRefusal(installing: name, version: version, as: target, replacing: replacing, files: files, plugins: onDisk) {
+            return why
+        }
+        for change in pending {
+            guard case let .pluginInstall(other, _, finalName, _, _) = change.kind, other.lowercased() != name.lowercased(),
+                  finalName.lowercased() == target.lowercased() else { continue }
+            return "\(name)\(version.isEmpty ? "" : " \(version)") wasn't installed: its file name, \(target), is already used by the waiting change for \(other). Installing it would overwrite that one, so nothing was changed."
+        }
+        return nil
+    }
+
     private func refuseUpdate(_ key: String, _ why: String) async {
         records[key]?.available = nil
         records[key]?.note = why
@@ -1714,17 +1797,37 @@ public final class ServerController: Identifiable {
         let installs = pending.filter { if case .pluginInstall = $0.kind { true } else { false } }
         guard !installs.isEmpty else { return }
         let onDisk = await PluginScanner.scan(paths)
+        func refuse(_ change: PendingChange, _ name: String, _ why: String, clearOffer: Bool) {
+            discard(change)
+            if clearOffer { records[name.lowercased()]?.available = nil }
+            records[name.lowercased()]?.note = why
+            saveRecords()
+            appendWrapper("Skipped: \(change.summary). \(why)", level: .warn)
+        }
         for change in installs {
-            guard case let .pluginInstall(name, stagedFile, finalName, replaces, upstreamID) = change.kind,
-                  let current = onDisk.first(where: { $0.key == name.lowercased() }) else { continue }
+            guard case let .pluginInstall(name, stagedFile, finalName, replaces, upstreamID) = change.kind else { continue }
             let staged = paths.staged.appendingPathComponent(stagedFile)
-            let stagedVersion = await PluginYAML.read(jar: staged)?.version ?? ""
+            let stagedJar = await PluginYAML.read(jar: staged)
+            // The staged file must still be this plugin's jar; anything else is refused, never installed (K919).
+            if let other = stagedJar?.name, other.lowercased() != name.lowercased() {
+                refuse(change, name, "The downloaded file for \(name) now holds \(other), so it wasn't installed.", clearOffer: false)
+                continue
+            }
+            if let why = PluginFolderGuard.duplicateRefusal(name: name, in: onDisk) {
+                refuse(change, name, why, clearOffer: false)
+                continue
+            }
+            let current = onDisk.first { $0.key == name.lowercased() }
+            if let why = PluginFolderGuard.clashRefusal(installing: name, version: stagedJar?.version ?? "", as: finalName,
+                                                        replacing: current?.fileName ?? replaces, files: FileOps.children(paths.plugins).map(\.lastPathComponent),
+                                                        plugins: onDisk) {
+                refuse(change, name, why, clearOffer: false)
+                continue
+            }
+            guard let current else { continue }
+            let stagedVersion = stagedJar?.version ?? ""
             if let why = PluginVersions.refusal(stagedVersion, installed: current.version, name: current.name) {
-                discard(change)
-                records[name.lowercased()]?.available = nil
-                records[name.lowercased()]?.note = why
-                saveRecords()
-                appendWrapper("Skipped: \(change.summary). \(why)", level: .warn)
+                refuse(change, name, why, clearOffer: true)
             } else if replaces != current.fileName, let i = pending.firstIndex(where: { $0.id == change.id }) {
                 pending[i].kind = .pluginInstall(name: name, stagedFile: stagedFile, finalName: finalName, replaces: current.fileName, upstreamID: upstreamID)
                 savePending()
@@ -1743,10 +1846,14 @@ public final class ServerController: Identifiable {
         }
         setActivity("Downloading \(candidate.version)…", progress: 0)
         defer { setActivity(nil) }
-        let (name, descriptor, _) = try await fetchPlugin(link: link, candidate: candidate, expectedName: nil)
+        let (name, descriptor, staged) = try await fetchPlugin(link: link, candidate: candidate, expectedName: nil)
         if plugins.contains(where: { $0.key == descriptor.name.lowercased() }) {
-            try? FileManager.default.removeItem(at: paths.staged.appendingPathComponent("plugins/\(name)"))
+            try? FileManager.default.removeItem(at: staged)
             throw AppError("\(descriptor.name) is already installed. Set its source from the plugin's details instead.")
+        }
+        if let why = folderClash(installing: descriptor.name, version: descriptor.version, as: name, replacing: nil, onDisk: await PluginScanner.scan(paths)) {
+            try? FileManager.default.removeItem(at: staged)
+            throw AppError(why)
         }
         var record = PluginRecord()
         record.source = source

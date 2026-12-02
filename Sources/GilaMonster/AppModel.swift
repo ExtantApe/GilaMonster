@@ -123,7 +123,7 @@ final class AppModel {
     /// What's waiting on a page, shown as its badge.
     func badge(for page: PageID, server: ServerController) -> Int {
         switch page {
-        case .plugins: server.plugins.filter { server.record(for: $0).available != nil }.count
+        case .plugins: server.plugins.filter { server.updateOffer(for: $0) != nil }.count
         case .software: server.softwareUpdate == nil ? 0 : 1
         case .changes: server.pending.count
         case .advisor: AdvisorCenter.shared.count(server)
