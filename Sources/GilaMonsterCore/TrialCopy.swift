@@ -187,13 +187,14 @@ public struct TrialCopyPlan: Sendable {
     public var plan = BackupPause.Plan()
     /// Why the copy can't be clones, when it can't: then it's a full copy, if there's room.
     public var fullCopyWhy: String?
-    /// The measured disk use of everything copied (blocks, not file lengths, so a sparse file counts what it really
-    /// holds), with every link followed the way `cp -RL` follows it (K984).
+    /// The measured size of everything copied, with every link followed the way `cp -RL` follows it. Each file counts
+    /// the larger of its length and its blocks on disk, so neither a sparse or compressed file a full copy might expand,
+    /// nor a small file's whole block, is undercounted (K984).
     public var bytes: Int64 = 0
     /// Something the walk couldn't read, a link to nothing, or a link back into a folder that holds it. Any of these
     /// refuses the copy, because what `cp -RL` would make of it can't be known beforehand (K935 review). A plain file
-    /// or folder that's gone by the time the walk reaches it isn't one of these: the server moves files into place
-    /// while it saves, so it's skipped (K984).
+    /// or folder in the server folder that's gone by the time the walk reaches it isn't one of these: the server moves
+    /// files into place while it saves, so it's skipped. Inside a linked tree it still refuses (K984).
     public var unreadable: String?
 
     /// What `cp -RL` really copies from the planned items: every link is followed, at the top and deeper down.
@@ -253,7 +254,8 @@ public struct TrialCopyPlan: Sendable {
             var info = stat()
             guard lstat(path, &info) == 0 else {
                 // Gone since its folder was read (the server saves by writing a new file and renaming it): skipped.
-                if errno == ENOENT { out.vanished.append(rel); return true }
+                // Inside a linked tree nothing says why it went, so it refuses.
+                if errno == ENOENT, !viaLink { out.vanished.append(rel); return true }
                 out.unreadable = rel; return false
             }
             var linked = viaLink
@@ -275,8 +277,8 @@ public struct TrialCopyPlan: Sendable {
                 guard !ancestors.contains(key) else { out.unreadable = "\(rel), a link back into a folder that holds it"; return false }
                 guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else {
                     // A plain folder gone since its parent was read is skipped. A link whose folder went is a link to
-                    // nothing now, and still refuses.
-                    if isGone(path) { out.vanished.append(rel); return true }
+                    // nothing now, and anything gone inside a linked tree, still refuses.
+                    if !linked, isGone(path) { out.vanished.append(rel); return true }
                     out.unreadable = rel; return false
                 }
                 walkListed?(path)
@@ -284,7 +286,7 @@ public struct TrialCopyPlan: Sendable {
                 defer { ancestors.removeLast() }
                 for child in names.sorted() where !visit(path + "/" + child, rel + "/" + child, item: item, viaLink: linked) { return false }
             case S_IFREG:
-                out.bytes += Int64(info.st_blocks) * 512
+                out.bytes += max(Int64(info.st_size), Int64(info.st_blocks) * 512)
             default:
                 break
             }
