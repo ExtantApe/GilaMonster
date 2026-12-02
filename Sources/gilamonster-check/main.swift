@@ -4347,9 +4347,12 @@ func buildStandIn(jdk: JavaRuntime, into jar: URL) async throws {
                 if (!dir.isBlank()) { Files.createDirectories(Path.of(dir)); Files.writeString(Path.of(dir, "late-save-on.txt"), "written at save-on"); }
               }
               // echo-save-on plays a broadcast that only quotes the reply, in place of the reply itself (K923 review).
-              // rpc-autosave-on plays autosave turned on over the management connection instead of a reply (K943).
+              // rpc-autosave-on plays autosave turned on over the management connection instead of a reply (K943). The
+              // line waits for the check to create rpc-autosave-go, so it can't race the check that saving went unconfirmed.
               if (new File("rpc-autosave-on").exists()) new Thread(() -> {
-                try { Thread.sleep(300); } catch (InterruptedException e) { return; }
+                try {
+                  for (int i = 0; !new File("rpc-autosave-go").exists(); i++) { if (i >= 3000) return; Thread.sleep(20); }
+                } catch (InterruptedException e) { return; }
                 log("INFO", "Update autosave from false to true");
               }).start();
               else if (new File("echo-save-on").exists()) log("INFO", "[Server] Automatic saving is now enabled");

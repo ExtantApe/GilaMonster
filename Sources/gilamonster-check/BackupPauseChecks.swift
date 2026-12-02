@@ -247,10 +247,14 @@ import Foundation
         _ = try? await c.backupNow(trigger: "manual", scope: .worlds)
         check(c.pauseLock != nil, "save-on wasn't answered in time, so GilaMonster keeps the lock")
         check(sinceLines(start).contains { $0.contains("keeps other backup tools from copying while saving may be off") }, "and says why")
+        // Only now may the stand-in send its autosave line. It used to follow a fixed 300 ms delay, which a busy run
+        // could outlast before the check above, so the lock was already gone (K943 flake).
+        write("x", root.appendingPathComponent("rpc-autosave-go"))
         await checkUntil(10, "the autosave line lets go of the lock") { c.pauseLock == nil }
         check(sinceLines(start).contains { $0.contains("the server says saving is on, so gilamonster let other backup tools copy again") }, "and the log says so")
         check(!c.issues.contains { $0.id == "wrapper:saving-off" }, "and the saving-off issue is cleared")
         try? fm.removeItem(at: root.appendingPathComponent("rpc-autosave-on"))
+        try? fm.removeItem(at: root.appendingPathComponent("rpc-autosave-go"))
 
         section("Save-pause lock (K943): a server that never confirms saving on gets the lock back at the limit")
         ServerController.recheckLimit = 2

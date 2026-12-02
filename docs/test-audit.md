@@ -13,6 +13,14 @@ Three sets, and which needs the test-server lock (K817, 2026-11-27):
 A full run before a release is the default set and then the ports set.
 
 
+## 2026-12-01: two flaky checks fixed at the cause (K920)
+- Promises unchanged: the status ping and a plain connection are seen against real listeners (`--with-ports`), and a save-on that goes unanswered keeps the lock until the server's autosave line lets it go (`--backup-pause`). Nothing was loosened and nothing retries.
+- Real listeners (`--with-ports`, once failed in CI): the two listeners were NWListener, and Network.framework decides when and how those listen. In the failed CI run both checks failed fast, in a step that took as long as the passing one, while the same probe passed the plain-socket K822 checks moments later. They now use the plain-socket `StandInServer`, bound and listening before the check runs. If the ping isn't seen, the failure now says what a plain connect got. Not reproduced locally before the fix: 7 of 7 clean runs passed these two lines.
+- Save-on timing (`--backup-pause`, failed twice in the default suite on one machine): the stand-in sent its autosave line on a fixed 300 ms timer, and GilaMonster archives the clone before `backupNow` returns, so a busy run could outlast the timer and find the lock already gone. The line now waits for a file the check writes after its lock check. Not reproduced locally with the old binary: 6 of 6 passed.
+- Results after the fix: `--with-ports` 20 of 20 runs passed the real-listener checks (3012 passed each, with the 7 local failures below); `--backup-pause` 20 of 20 passed 395 and none failing; the default suite passes 5253 and none failing; `--save-pause-lock` passes 262.
+- Seen on this Mac, before and after, and not part of this task: in `--with-ports`, the connection that should get no answer is seen as connected (lines 549, 553 and 556 after this change, 562, 566 and 569 before), and the BlueMap-not-running check wants a 502. One earlier run under heavy load crashed at `SessionActionChecks.swift:149` (`asked.last!` was nil). CI passes all of these.
+- Gaps skipped: the NWListener cause is inferred from the CI log, not proven, since it never failed here.
+
 ## 2026-12-01: plugin installs fail closed (K919)
 - Run alone with `gilamonster-check --install-guard`.
 - Promises: Update All installs only the version it showed, and skips with a reason any plugin whose offer, download or installed jar changed since; an install never overwrites a file that belongs to another plugin or a disabled copy, checked before download, after download and at restart, with nothing written or deleted on refusal; two jars claiming one plugin name block its update and both are named; a queued jar that isn't the plugin it was queued for is refused; a version part too long for an Int is unordered, never newer and never a crash; an offer that would be refused isn't listed or counted, and its page says why.
