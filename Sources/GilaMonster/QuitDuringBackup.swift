@@ -36,6 +36,10 @@ struct QuitDuringBackupView: View {
     let choose: (QuitChoice) -> Void
     /// Told where each button is in the window, for the snapshot's check that nothing slides into Wait's place.
     var buttonFrames: ((QuitButton, CGRect) -> Void)? = nil
+    /// Where the keyboard focus and the VoiceOver cursor go once Wait is clicked: Keep Using, the safe button, so a
+    /// second key or VoiceOver press can't land on Cancel Backup and Quit (K860 review).
+    @FocusState private var focus: QuitButton?
+    @AccessibilityFocusState private var voiceOver: QuitButton?
 
     private func reported(_ button: QuitButton) -> some ViewModifier { FrameReport(button: button, report: buttonFrames) }
 
@@ -66,6 +70,7 @@ struct QuitDuringBackupView: View {
             WrapRow(trailing: true) {
                 Button("Keep Using GilaMonster") { choose(.keepUsing) }
                     .keyboardShortcut(.cancelAction).fixedSize().modifier(reported(.keepUsing))
+                    .focused($focus, equals: .keepUsing).accessibilityFocused($voiceOver, equals: .keepUsing)
                 Button("Cancel Backup and Quit", role: .destructive) { choose(.cancelAndQuit) }.fixedSize().modifier(reported(.cancelAndQuit))
                 if state.waiting {
                     Button("Wait, Then Quit") {}.fixedSize().hidden().disabled(true).accessibilityHidden(true).modifier(reported(.waitSpace))
@@ -74,6 +79,9 @@ struct QuitDuringBackupView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
+            .onChange(of: state.waiting) { _, waiting in
+                if waiting { focus = .keepUsing; voiceOver = .keepUsing }
+            }
         }
         .padding(20)
         .frame(width: Theme.sheet(480))
@@ -116,11 +124,13 @@ private final class QuitPanel: NSPanel {
     private var answers: [(QuitChoice) -> Void]
     /// What Cancel Backup and Quit stops. The real backups, except in the snapshot's made-up question.
     private let cancelBackups: () -> Void
-    /// When Wait was clicked, for the click guard on Cancel Backup and Quit.
-    private var waitChosen = Date.distantPast
+    /// When Wait was clicked, on the uptime clock (which never jumps with the Mac's clock), for the guard on Cancel
+    /// Backup and Quit. Minus infinity until then, so the guard holds nothing back before Wait.
+    private var waitChosen = -TimeInterval.infinity
     #if DEBUG
     /// Set for the snapshot's made-up question: where the panel goes, far off every real screen. With it set the panel
-    /// is invisible, takes no clicks, starts no timer and never becomes the current question.
+    /// is invisible, takes no clicks, starts no timer and never becomes the current question, and its answer leaves a
+    /// real question alone.
     private var previewOrigin: CGPoint?
     private(set) var previewFrames: [QuitButton: CGRect] = [:]
     var previewPanel: NSPanel? { panel }
@@ -190,26 +200,19 @@ private final class QuitPanel: NSPanel {
         if frame != panel.frame { panel.setFrame(frame, display: true) }
     }
 
-    /// Whether the event being handled came from the pointer. Key presses can't land on a button that moved.
-    static func pointerEvent() -> Bool {
-        let type = NSApp.currentEvent?.type
-        return type == .leftMouseDown || type == .leftMouseUp || type == .rightMouseDown || type == .rightMouseUp || type == .otherMouseDown || type == .otherMouseUp
-    }
-
-    /// Answers a button. Says whether the press counted: a pointer click on Cancel Backup and Quit in the moment after
-    /// Wait was clicked is ignored, the same guard the Allow prompt uses (K860 review), so a double click on Wait can
-    /// never cancel the backup. A key press goes straight through.
+    /// Answers a button. Says whether the press counted: a press of Cancel Backup and Quit in the moment after Wait
+    /// was clicked is ignored, so a double click, a second key press or a second VoiceOver press on Wait can never
+    /// cancel the backup. Every press is held to the Allow prompt's 0.8 second guard, whatever it came from.
     @discardableResult
-    func chose(_ choice: QuitChoice, pointer given: Bool? = nil) -> Bool {
-        let pointer = given ?? Self.pointerEvent()
+    func chose(_ choice: QuitChoice) -> Bool {
         switch choice {
         case .wait:
-            if !state.waiting { waitChosen = Date() }
+            if !state.waiting { waitChosen = ProcessInfo.processInfo.systemUptime }
             state.waiting = true
             DispatchQueue.main.async { [weak self] in self?.fit() }   // after this layout pass, not during it
         case .cancelAndQuit:
-            guard SessionAskPlacement.accepts(pointer: pointer, sinceChange: Date().timeIntervalSince(waitChosen)) else {
-                Announcer.say("Wait was just clicked, so that click was ignored. Press Cancel Backup and Quit again to cancel the backup.", urgent: true, force: true)
+            guard SessionAskPlacement.acceptsAnyPress(sinceChange: ProcessInfo.processInfo.systemUptime - waitChosen) else {
+                Announcer.say("Wait was just pressed, so that press was ignored. Press Cancel Backup and Quit again to cancel the backup.", urgent: true, force: true)
                 return false
             }
             cancelBackups()
@@ -236,7 +239,8 @@ private final class QuitPanel: NSPanel {
     private func finish(_ choice: QuitChoice) {
         timer?.invalidate()
         panel?.orderOut(nil)
-        Self.current = nil
+        // Only this question stops being the current one: a snapshot's made-up question never was (K860 review).
+        if Self.current === self { Self.current = nil }
         let all = answers
         answers = []
         all.forEach { $0(choice) }

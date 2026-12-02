@@ -252,7 +252,17 @@ import GilaMonsterCore
     // Backup and Quit straight after Wait is ignored. --snapshot drives the real panel and measures it.
     check(quit.contains("Button(\"Wait, Then Quit\") {}.fixedSize().hidden().disabled(true).accessibilityHidden(true)") && quit.contains(".frame(maxHeight: .infinity, alignment: .bottom)")
           && quit.contains("frame.origin = panel.frame.origin"), "after Wait, its place stays empty and the buttons don't move")
-    check(quit.contains("guard SessionAskPlacement.accepts(pointer: pointer, sinceChange: Date().timeIntervalSince(waitChosen)) else {") && quit.contains("if !state.waiting { waitChosen = Date() }"), "a click on Cancel Backup and Quit straight after Wait waits out the Allow prompt's guard")
+    check(quit.contains("guard SessionAskPlacement.acceptsAnyPress(sinceChange: ProcessInfo.processInfo.systemUptime - waitChosen) else {") && quit.contains("if !state.waiting { waitChosen = ProcessInfo.processInfo.systemUptime }")
+          && !quit.contains("pointerEvent()") && !quit.contains("accepts(pointer:"), "every press of Cancel Backup and Quit straight after Wait waits out the guard, on the uptime clock, whatever it came from")
+    check(!SessionAskPlacement.acceptsAnyPress(sinceChange: 0) && !SessionAskPlacement.acceptsAnyPress(sinceChange: 0.5) && !SessionAskPlacement.acceptsAnyPress(sinceChange: .nan)
+          && SessionAskPlacement.acceptsAnyPress(sinceChange: 1.0) && SessionAskPlacement.acceptsAnyPress(sinceChange: .infinity), "a press of Cancel within 0.8 seconds of Wait, or at an unknown time, is refused; later, or with no Wait, it counts")
+    check(quit.contains("if waiting { focus = .keepUsing; voiceOver = .keepUsing }") && quit.contains(".focused($focus, equals: .keepUsing).accessibilityFocused($voiceOver, equals: .keepUsing)"), "after Wait, the keyboard focus and VoiceOver move to Keep Using")
+    check(quit.contains("if Self.current === self { Self.current = nil }") && !quit.contains("        Self.current = nil\n"), "a made-up question's answer leaves the real current question alone")
+    let stale = folder("stale-reports")
+    for name in snapshotReports { write("checked the quit question\n", stale.appendingPathComponent(name)) }
+    clearReports(stale)
+    check(snapshotReports.allSatisfy { !FileManager.default.fileExists(atPath: stale.appendingPathComponent($0).path) } && snapshotReports.contains("quit-report.txt") && snapshotReports.contains("ask-window-report.txt"),
+          "a snapshot report left by an earlier run is removed before the next run draws")
     let placementText = (try? String(contentsOf: repo.appendingPathComponent("Sources/GilaMonsterCore/SessionAskPlacement.swift"), encoding: .utf8)) ?? ""
     check(!placementText.isEmpty && !placementText.contains("always fully in view") && placementText.contains("scroll")
           && !source("SessionPrompts.swift").contains("always fully in view"), "the comments say the list scrolls, not that every button is always in view")

@@ -69,4 +69,9 @@ public enum SessionAskPlacement {
     /// can't land on the wrong row that way, so only pointer clicks wait.
     public static let clickGuard: TimeInterval = 0.8
     public static func accepts(pointer: Bool, sinceChange: TimeInterval) -> Bool { !pointer || sinceChange > clickGuard }
+    /// The same guard for every press, whatever it came from, for a button that destroys something (K860 review: the
+    /// quit question's Cancel Backup and Quit). A key or VoiceOver press can land on a button that took another's turn
+    /// as easily as a click, and VoiceOver's presses carry no event to tell them apart. Fails closed: an unknown time
+    /// (not a number) counts as too soon.
+    public static func acceptsAnyPress(sinceChange: TimeInterval) -> Bool { sinceChange > clickGuard }
 }
