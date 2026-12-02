@@ -248,6 +248,14 @@ import GilaMonsterCore
     check(source("WorldsPage.swift").contains("Text(world.title).type(.dataHeading)") && source("ConfigsPage.swift").contains("Text(section.name).type(.dataHeading)") && source("ConnectionsCard.swift").contains(".type(.dataHeading)"), "world, config section and service names are shown as written")
     check(type.contains("static var dataHeading: TypeToken { label(.bold) }") && !PixelType.resolve(.label(.bold), C(on: true)).caps, "the data heading style is never in capitals, pixel type on or off")
     let quit = source("QuitDuringBackup.swift")
+    // K860 review: once Wait is clicked, its place is kept, the buttons stay at the bottom, and a pointer click on Cancel
+    // Backup and Quit straight after Wait is ignored. --snapshot drives the real panel and measures it.
+    check(quit.contains("Button(\"Wait, Then Quit\") {}.fixedSize().hidden().disabled(true).accessibilityHidden(true)") && quit.contains(".frame(maxHeight: .infinity, alignment: .bottom)")
+          && quit.contains("frame.origin = panel.frame.origin"), "after Wait, its place stays empty and the buttons don't move")
+    check(quit.contains("guard SessionAskPlacement.accepts(pointer: pointer, sinceChange: Date().timeIntervalSince(waitChosen)) else {") && quit.contains("if !state.waiting { waitChosen = Date() }"), "a click on Cancel Backup and Quit straight after Wait waits out the Allow prompt's guard")
+    let placementText = (try? String(contentsOf: repo.appendingPathComponent("Sources/GilaMonsterCore/SessionAskPlacement.swift"), encoding: .utf8)) ?? ""
+    check(!placementText.isEmpty && !placementText.contains("always fully in view") && placementText.contains("scroll")
+          && !source("SessionPrompts.swift").contains("always fully in view"), "the comments say the list scrolls, not that every button is always in view")
     check(quit.contains("Text(state.reason.backupHeading).type(.title(15, .title3))") && !quit.contains("Text(state.reason.backupHeading).type(.headline)"), "the quit-during-backup sentence is a sentence, set as written and not in capitals")
     check(theme.contains(".accessibilityValue(configuration.isExpanded ? \"Expanded\" : \"Collapsed\")") && source("LabViews.swift").contains("open ? \"Expanded\" : \"Collapsed\""), "disclosure rows say Expanded or Collapsed")
     check(!theme.contains(".frame(minHeight: 20 * Theme.grow)") && theme.contains(".frame(minHeight: 24 * Theme.grow)") && source("LabViews.swift").contains(".frame(width: 24 * Theme.grow, height: 24 * Theme.grow).contentShape(Rectangle())"), "disclosure rows and the Lab's arrow are at least 24 pt to press")
@@ -267,6 +275,16 @@ import GilaMonsterCore
     let cut = PixelType.split("helper wants to stop A Long Made-up Name", around: "A Long Made-up Name")
     check(cut?.before == "helper wants to stop" && cut?.after == "", "a long name is cut out whole, for a line to itself")
     check(PixelType.split("helper wants to stop it", around: "Made-up Server") == nil, "a sentence without the name isn't cut")
+    // K860 review: the name is the sentence's last words. Earlier copies of the same text are never the ones set apart.
+    let twice = PixelType.split("Hilltop helper wants to stop Hilltop", around: "Hilltop")
+    check(twice?.before == "Hilltop helper wants to stop" && twice?.after == "", "a name that is also in the caller's name is cut out at the end")
+    let inVerb = PixelType.split("helper wants to restart art", around: "art")
+    check(inVerb?.before == "helper wants to restart" && inVerb?.after == "", "a name that is also part of the verb is cut out at the end")
+    let inWord = PixelType.split("backstop wants to stop stop", around: "stop")
+    check(inWord?.before == "backstop wants to stop" && inWord?.after == "", "a name that is also inside a word and the verb is cut out at the end")
+    check(PixelType.split("helper wants to stop Bigtown", around: "town") == nil, "a name found only inside the last word isn't cut")
+    check(PixelType.split("helper wants to stop Made-up Server now", around: "Made-up Server") == nil, "a name that isn't at the end isn't cut")
+    check(PixelType.split("Made-up Server", around: "Made-up Server").map { $0.before == "" && $0.after == "" } == true, "a sentence that is only the name gives it a line to itself")
     check(prompts.contains("Text(server).type(.prompt).fixedSize(horizontal: false, vertical: true)") && !prompts.contains(".truncationMode(.middle)") && !prompts.contains(".lineLimit(1).truncationMode")
           && prompts.contains(".accessibilityLabel(sentence)") && prompts.contains("AskSentence(sentence: ask.sentence, server: ask.server)"), "the prompt wraps the name, never cuts it, and VoiceOver gets the plain sentence")
     check(prompts.contains("AskRow {") && prompts.contains("maxWidth: widest ?? AskPanelSize.shared.widest") && prompts.contains("SessionAskPlacement.contentWidth(ideal: fresh.view.fittingSize.width + Self.gutter, visible: visible)"), "the window is never wider than the screen, and the buttons move under the words when it is narrow")

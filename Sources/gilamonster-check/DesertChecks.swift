@@ -186,7 +186,9 @@ import GilaMonsterCore
     }
     check(prompts.contains("No answer in \\(left / 60):\\(String(format: \"%02d\", left % 60)) means no."), "the countdown reads as before")
     check(prompts.contains("SessionAskPlacement.accepts(pointer: pointer, sinceChange: Date().timeIntervalSince(max(changed, AskPanelSize.shared.moved)))"), "the click guard is still there")
-    check(prompts.contains("override func cancelOperation(_ sender: Any?) {\n            if let first = SessionAccessService.shared.waiting.first { SessionAccessService.shared.resolve(first.id, allow: false) }"), "Escape still denies")
+    // K860 review: on the window's own service, so a window with another service never denies on the shared one.
+    check(prompts.contains("override func cancelOperation(_ sender: Any?) {\n            if let service, let first = service.waiting.first { service.resolve(first.id, allow: false) }")
+          && prompts.contains("p.service = service") && !prompts.contains("SessionAccessService.shared.resolve(first.id, allow: false)"), "Escape still denies, on the window's own service")
     check(prompts.contains("AskPanelLook { SessionAskList(service: service, focusFirst: true, firstButtons:") && prompts.contains("static let shared = SessionAskWindow(service: .shared)") && prompts.contains("BeadBandView(height: 6)"), "the ask window wears the bead band and sand surface")
     check(prompts.contains("min(AskPanelLook.minWidth, widest ?? AskPanelSize.shared.widest)") && prompts.contains("static var minWidth: CGFloat { 580 * Theme.grow }") && !prompts.contains(".frame(width: 580)"), "the ask window is 580 pt at least and grows when the buttons need more")
     check(prompts.contains("fresh.view.fittingSize") && prompts.contains("let size = panel.frameRect(forContentRect: NSRect(origin: .zero, size: neededSize(visible: visible))).size"), "and it is sized from what its content asks for, every time it opens")

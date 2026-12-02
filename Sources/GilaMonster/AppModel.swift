@@ -410,6 +410,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// screen too short for every ask the list scrolls (K902), so it is held to that: the whole list can be scrolled to,
     /// and the first ask's buttons are in view without scrolling. The scroll area's VoiceOver label is checked in the
     /// source (SessionAskChecks), since SwiftUI builds its accessibility tree only for a connected assistive app.
+    /// Opens the real quit question with a made-up backup, off screen, clicks Wait, and says what went wrong (K860
+    /// review): Cancel Backup and Quit sliding into the place Wait left, either of the other buttons moving, Wait's
+    /// place not kept, a pointer click on Cancel Backup and Quit right after Wait counting, or one a moment later not
+    /// counting. Nothing is cancelled: the made-up question's cancel only counts.
+    @MainActor private static func driveQuitQuestion(look: (NSView) -> Void) async -> [String] {
+        let state = QuitDuringBackupState(reason: .user, progress: [
+            BackupProgress(server: "Made-up Server", written: 12_300_000_000, expected: 47_000_000_000, started: Date().addingTimeInterval(-600))])
+        var cancels = 0
+        let asker = QuitDuringBackup.preview(state, origin: CGPoint(x: -8000, y: -8000)) { cancels += 1 }
+        defer { asker.previewClose() }
+        guard let panel = asker.previewPanel, let host = panel.contentView else { return ["MISSING quit: no quit question"] }
+        look(host)
+        try? await Task.sleep(for: .seconds(1.5))
+        host.layoutSubtreeIfNeeded()
+        // Where a button is on the screen, so a window fitted to new content still compares with the one before.
+        func onScreen(_ button: QuitButton) -> CGRect? {
+            guard let inWindow = asker.previewFrames[button], !inWindow.isNull else { return nil }
+            let content = panel.contentRect(forFrameRect: panel.frame)
+            return CGRect(x: content.minX + inWindow.minX, y: content.maxY - inWindow.maxY, width: inWindow.width, height: inWindow.height)
+        }
+        func moved(_ a: CGRect, _ b: CGRect) -> Bool { abs(a.minX - b.minX) > 0.5 || abs(a.minY - b.minY) > 0.5 || abs(a.width - b.width) > 0.5 }
+        func words(_ r: CGRect) -> String { "x \(Int(r.minX.rounded() + 8000)), y \(Int(r.minY.rounded() + 8000)), \(Int(r.width.rounded())) wide" }
+        guard let wait = onScreen(.wait), let cancel = onScreen(.cancelAndQuit), let keep = onScreen(.keepUsing) else { return ["MISSING quit: the buttons weren't drawn"] }
+        var lines: [String] = []
+        asker.chose(.wait, pointer: true)
+        // The second click of a double click on Wait.
+        if asker.chose(.cancelAndQuit, pointer: true) || cancels > 0 { lines.append("UNGUARDED quit: a click on Cancel Backup and Quit straight after Wait counted") }
+        // Laid out at once, before the window is fitted to its new content; just after it is fitted; and a while later.
+        for (moment, delay) in [("before the fit", 0.0), ("at once", 0.15), ("later", 1.5)] {
+            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+            host.layoutSubtreeIfNeeded()
+            guard let now = onScreen(.cancelAndQuit) else { lines.append("MISSING quit \(moment): Cancel Backup and Quit wasn't drawn"); continue }
+            if now.intersects(wait) { lines.append("SLID quit \(moment): Cancel Backup and Quit is at \(words(now)), in the place Wait left at \(words(wait))") }
+            if moved(now, cancel) { lines.append("MOVED quit \(moment): Cancel Backup and Quit went from \(words(cancel)) to \(words(now))") }
+            if let k = onScreen(.keepUsing), moved(k, keep) { lines.append("MOVED quit \(moment): Keep Using GilaMonster went from \(words(keep)) to \(words(k))") }
+            if let space = onScreen(.waitSpace) {
+                if moved(space, wait) { lines.append("GAP quit \(moment): Wait's place went from \(words(wait)) to \(words(space))") }
+            } else { lines.append("GAP quit \(moment): Wait's place at \(words(wait)) wasn't kept") }
+        }
+        // Past the guard, a deliberate click counts.
+        if !asker.chose(.cancelAndQuit, pointer: true) || cancels != 1 { lines.append("STUCK quit: a click on Cancel Backup and Quit after the guard didn't count") }
+        return lines
+    }
+
     @MainActor private static func driveAskWindow(_ label: String, screen: CGRect, folder: String, look: (NSView) -> Void,
                                                   service given: SessionAccessService? = nil, firstInView: Bool = true) async -> [String] {
         let service = given ?? .preview(caller: "helper", action: .stop, server: "Made-up Survival World - Season Two Creative", wait: 107)
@@ -626,6 +670,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 (caller: "helper", action: .restart, server: "Made-up Server")], wait: 107)
             askLines += await Self.driveAskWindow("three-asks", screen: CGRect(x: -9000, y: -9000, width: 960, height: 540), folder: folder, look: look, service: three)
             try? (["checked 4 ask windows"] + askLines).joined(separator: "\n").appending("\n").write(to: URL(fileURLWithPath: folder).appendingPathComponent("ask-window-report.txt"), atomically: true, encoding: .utf8)
+            // The quit question during a backup: nothing destructive slides under a second click on Wait (K860 review).
+            let quitLines = await Self.driveQuitQuestion(look: look)
+            try? (["checked the quit question"] + quitLines).joined(separator: "\n").appending("\n").write(to: URL(fileURLWithPath: folder).appendingPathComponent("quit-report.txt"), atomically: true, encoding: .utf8)
             var serverDialogs: [(String, AnyView)] = []
             if let server = model.servers.first(where: { !$0.isLab }) {
                 let build = PackVersion(file: "new.zip", version: "2.0", sha1: "abc", added: Date(), size: 1000, format: 75, description: "", fileCount: 3, imageCount: 1)

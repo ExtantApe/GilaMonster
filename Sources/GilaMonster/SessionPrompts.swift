@@ -159,6 +159,8 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
 
     /// A panel that can take keyboard focus, which a non-activating utility panel won't do by itself.
     private final class AskPanel: NSPanel {
+        /// The window's own service, so Escape answers the asks this window shows (K860 review).
+        weak var service: SessionAccessService?
         override var canBecomeKey: Bool { true }
         #if DEBUG
         var unconstrained = false
@@ -168,7 +170,7 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
         #endif
         /// Escape denies the first waiting ask, which is the one Deny has focus on. It never allows anything.
         override func cancelOperation(_ sender: Any?) {
-            if let first = SessionAccessService.shared.waiting.first { SessionAccessService.shared.resolve(first.id, allow: false) }
+            if let service, let first = service.waiting.first { service.resolve(first.id, allow: false) }
             else { orderOut(nil) }
         }
     }
@@ -201,6 +203,7 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
             let p = AskPanel(contentRect: NSRect(x: 0, y: 0, width: 520, height: 180),
                              styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel], backing: .buffered, defer: false)
             p.title = "A session is asking"
+            p.service = service
             p.level = .statusBar
             p.isReleasedWhenClosed = false
             p.hidesOnDeactivate = false
@@ -396,8 +399,9 @@ struct AskSentence: View {
 
 /// One ask's row: its words, then its buttons. Side by side when the buttons and a readable column of words both
 /// fit; otherwise the buttons go under the words, so the window can be as narrow as the screen and Deny and Allow
-/// are still fully in view (`SessionAskPlacement.sideBySide`). Side by side, the words' first line sits on the
-/// buttons' text line, as before.
+/// still fit across it (`SessionAskPlacement.sideBySide`). Up and down, a list taller than the screen scrolls (K902):
+/// the first ask's buttons are in view when the window opens, and the rest are scrolled to. Side by side, the words'
+/// first line sits on the buttons' text line, as before.
 struct AskRow: Layout {
     var gap: CGFloat = 12
 

@@ -46,7 +46,9 @@ public enum SessionAskPlacement {
     }
 
     /// How wide the window's content is: what it asks for, but never wider than the usable screen. Narrower than it
-    /// asks for, the words wrap and the buttons move under them, so Deny and Allow are always fully in view.
+    /// asks for, the words wrap and the buttons move under them, so Deny and Allow always fit across the window. This
+    /// settles the width only. When the asks are taller than the screen the list scrolls (K902): the first ask's Deny
+    /// and Allow are in view when the window opens, and the lower asks' buttons are reached by scrolling.
     public static func contentWidth(ideal: CGFloat, visible: CGFloat) -> CGFloat { max(0, min(ideal, visible)) }
 
     /// Whether a row's words and its buttons sit side by side at this width: only when the buttons, a gap and a

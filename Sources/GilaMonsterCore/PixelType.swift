@@ -212,10 +212,16 @@ public enum PixelType {
 
     /// The sentence cut around the server's name, so the name gets lines of its own. It is a security prompt: the
     /// name is always shown whole on screen, wrapped at its spaces when it is long, and never cut short. Nil when the
-    /// name isn't in the sentence. The words before and after lose the space next to the name.
+    /// name isn't in the sentence. The words before lose the space next to the name.
+    ///
+    /// The sentence is "<caller> wants to <verb> <server>", so the name is matched only as the sentence's last words,
+    /// after a space (K860 review). The same text earlier on, in the caller's name, the verb or inside a word, is
+    /// never the one set apart. A sentence that doesn't end with the whole name gives nil and is shown as written.
     public static func split(_ sentence: String, around name: String) -> (before: String, after: String)? {
-        guard !name.isEmpty, let range = sentence.range(of: name) else { return nil }
-        return (sentence[..<range.lowerBound].trimmingCharacters(in: .whitespaces), sentence[range.upperBound...].trimmingCharacters(in: .whitespaces))
+        guard !name.isEmpty, let range = sentence.range(of: name, options: [.backwards, .anchored]) else { return nil }
+        let before = sentence[..<range.lowerBound]
+        guard before.isEmpty || before.last == " " else { return nil }
+        return (before.trimmingCharacters(in: .whitespaces), "")
     }
 }
 
