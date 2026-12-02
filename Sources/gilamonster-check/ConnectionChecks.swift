@@ -319,18 +319,25 @@ final class FakeConnectionProbe: ConnectionProbe, @unchecked Sendable {
     let real = SystemConnectionProbe()
     if !portsAllowed {
         needsPorts("Connections: the game's status ping and a plain connection, against real listeners")
-    } else if let game = try? fakeListener(reply: Data(answer)), let web = try? fakeListener(reply: Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".utf8)) {
-        let gp = Int(game.port!.rawValue), wp = Int(web.port!.rawValue)
+    } else if let game = StandInServer(.answers(Data(answer))), let web = StandInServer(.answers(Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".utf8))) {
+        // Plain sockets, bound and listening before this line runs (K920). These two once used NWListener, whose
+        // listening Network.framework decides and can change after it says ready, and both failed fast in one CI run
+        // while the same probe passed against these stand-ins a moment later.
+        let gp = game.port, wp = web.port
         // Generous waits for the answers that should arrive: a busy run once took longer than 3 seconds (2026-11-14).
         // They return as soon as the answer comes, so a passing run isn't slower.
         let v19 = await real.minecraftStatus(host: "127.0.0.1", port: gp, timeout: 15)
-        check(v19, "a server that answers the ping is seen")
+        if v19 { check(true, "a server that answers the ping is seen") } else {
+            // Says what the address answered, so a failure can be told apart from a slow run.
+            let said = await real.connect(host: "127.0.0.1", port: gp, timeout: 2)
+            check(false, "a server that answers the ping is seen (a plain connection there now says \(said))")
+        }
         let v20 = await real.minecraftStatus(host: "127.0.0.1", port: wp, timeout: 3)
         check(!v20, "something that accepts but isn't Minecraft isn't mistaken for it")
-        let v21 = await real.tcp(host: "127.0.0.1", port: wp, timeout: 15)
-        check(v21, "a plain connection is seen")
-        game.cancel(); web.cancel()
-        try? await Task.sleep(nanoseconds: 200_000_000)
+        let v21 = await real.connect(host: "127.0.0.1", port: wp, timeout: 15)
+        equal(v21, .connected, "a plain connection is seen")
+        // close() frees the port at once, so there's nothing to wait for before asking again.
+        game.stop(); web.stop()
         let v22 = await real.tcp(host: "127.0.0.1", port: gp, timeout: 2)
         check(!v22, "a closed port isn't")
     } else {
@@ -361,26 +368,6 @@ final class FakeConnectionProbe: ConnectionProbe, @unchecked Sendable {
     try? ConnectionSecrets.save("made-up-again", account: account, in: kc)
     runSecurity(["lock-keychain", path])
     check(ConnectionSecrets.presence(account: account, in: kc) != .missing, "a locked keychain isn't mistaken for a missing secret")
-}
-
-/// A listener on 127.0.0.1 that answers every connection with fixed bytes once it has read something.
-func fakeListener(reply: Data) throws -> NWListener {
-    guard portsAllowed else { throw AppError("a listener was asked for in a run that mustn't open ports") }
-    let params = NWParameters.tcp
-    params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-    let listener = try NWListener(using: params)
-    let queue = DispatchQueue(label: "gilamonster.fake-listener")
-    listener.newConnectionHandler = { c in
-        c.start(queue: queue)
-        c.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in
-            c.send(content: reply, completion: .contentProcessed { _ in c.cancel() })
-        }
-    }
-    let ready = DispatchSemaphore(value: 0)
-    listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
-    listener.start(queue: queue)
-    guard ready.wait(timeout: .now() + 3) == .success, listener.port != nil else { listener.cancel(); throw AppError("no listener") }
-    return listener
 }
 
 // MARK: - Whether the local address answers (K822)
