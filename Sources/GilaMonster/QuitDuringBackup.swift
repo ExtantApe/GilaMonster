@@ -8,6 +8,9 @@ import SwiftUI
 
 enum QuitChoice: Equatable { case wait, cancelAndQuit, keepUsing }
 
+/// The question's three buttons, and the empty space Wait leaves once it's clicked.
+enum QuitButton: Hashable { case keepUsing, cancelAndQuit, wait, waitSpace }
+
 extension QuitReason {
     /// The question's heading.
     var backupHeading: String {
@@ -31,6 +34,10 @@ extension QuitReason {
 struct QuitDuringBackupView: View {
     let state: QuitDuringBackupState
     let choose: (QuitChoice) -> Void
+    /// Told where each button is in the window, for the snapshot's check that nothing slides into Wait's place.
+    var buttonFrames: ((QuitButton, CGRect) -> Void)? = nil
+
+    private func reported(_ button: QuitButton) -> some ViewModifier { FrameReport(button: button, report: buttonFrames) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -53,20 +60,51 @@ struct QuitDuringBackupView: View {
             }
             // Each button is as wide as its label, and the row wraps when the three don't fit (K820 review: two of
             // them were cut short at the default text size).
+            // Once Wait is clicked its place stays, empty and the same size (K860 review). The row hugs the trailing
+            // edge, so without it Cancel Backup and Quit slid into Wait's spot, and a second click on the same place
+            // cancelled the backup and quit. The empty place can't be pressed, focused or read out.
             WrapRow(trailing: true) {
                 Button("Keep Using GilaMonster") { choose(.keepUsing) }
-                    .keyboardShortcut(.cancelAction).fixedSize()
-                Button("Cancel Backup and Quit", role: .destructive) { choose(.cancelAndQuit) }.fixedSize()
-                if !state.waiting {
-                    Button("Wait, Then Quit") { choose(.wait) }.keyboardShortcut(.defaultAction).fixedSize()
+                    .keyboardShortcut(.cancelAction).fixedSize().modifier(reported(.keepUsing))
+                Button("Cancel Backup and Quit", role: .destructive) { choose(.cancelAndQuit) }.fixedSize().modifier(reported(.cancelAndQuit))
+                if state.waiting {
+                    Button("Wait, Then Quit") {}.fixedSize().hidden().disabled(true).accessibilityHidden(true).modifier(reported(.waitSpace))
+                } else {
+                    Button("Wait, Then Quit") { choose(.wait) }.keyboardShortcut(.defaultAction).fixedSize().modifier(reported(.wait))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(20)
         .frame(width: Theme.sheet(480))
+        // The buttons keep their place when the words above get shorter: the content sits at the bottom of the
+        // window until the window is fitted to it, which keeps its bottom edge (K860 review).
+        .frame(maxHeight: .infinity, alignment: .bottom)
         .background(Theme.background)
     }
+}
+
+/// Reports a button's frame in the window, when someone asked for it.
+private struct FrameReport: ViewModifier {
+    let button: QuitButton
+    let report: ((QuitButton, CGRect) -> Void)?
+    func body(content: Content) -> some View {
+        if let report {
+            content.onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { report(button, $0) }
+        } else {
+            content
+        }
+    }
+}
+
+/// The question's panel. In the snapshot it can sit far off every real screen.
+private final class QuitPanel: NSPanel {
+    #if DEBUG
+    var unconstrained = false
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        unconstrained ? frameRect : super.constrainFrameRect(frameRect, to: screen)
+    }
+    #endif
 }
 
 /// Shows the question in a panel of its own, keeps the progress current, and answers once.
@@ -76,9 +114,21 @@ struct QuitDuringBackupView: View {
     private var panel: NSPanel?
     private var timer: Timer?
     private var answers: [(QuitChoice) -> Void]
+    /// What Cancel Backup and Quit stops. The real backups, except in the snapshot's made-up question.
+    private let cancelBackups: () -> Void
+    /// When Wait was clicked, for the click guard on Cancel Backup and Quit.
+    private var waitChosen = Date.distantPast
+    #if DEBUG
+    /// Set for the snapshot's made-up question: where the panel goes, far off every real screen. With it set the panel
+    /// is invisible, takes no clicks, starts no timer and never becomes the current question.
+    private var previewOrigin: CGPoint?
+    private(set) var previewFrames: [QuitButton: CGRect] = [:]
+    var previewPanel: NSPanel? { panel }
+    #endif
 
-    private init(reason: QuitReason, done: @escaping (QuitChoice) -> Void) {
-        state = QuitDuringBackupState(reason: reason, progress: Backups.running())
+    private init(state: QuitDuringBackupState, cancelBackups: @escaping () -> Void, done: @escaping (QuitChoice) -> Void) {
+        self.state = state
+        self.cancelBackups = cancelBackups
         answers = [done]
     }
 
@@ -91,22 +141,35 @@ struct QuitDuringBackupView: View {
             current.panel?.makeKeyAndOrderFront(nil)
             return
         }
-        let asker = QuitDuringBackup(reason: reason, done: done)
+        let asker = QuitDuringBackup(state: QuitDuringBackupState(reason: reason, progress: Backups.running()),
+                                     cancelBackups: { _ = Backups.cancelInFlight() }, done: done)
         current = asker
         asker.show()
     }
 
     private func show() {
-        let host = NSHostingView(rootView: QuitDuringBackupView(state: state) { [weak self] in self?.chose($0) }.tint(Theme.accent))
-        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled], backing: .buffered, defer: false)
+        var frames: ((QuitButton, CGRect) -> Void)? = nil
+        #if DEBUG
+        if previewOrigin != nil { frames = { [weak self] button, frame in self?.previewFrames[button] = frame } }
+        #endif
+        let host = NSHostingView(rootView: QuitDuringBackupView(state: state, choose: { [weak self] in self?.chose($0) }, buttonFrames: frames).tint(Theme.accent))
+        let panel = QuitPanel(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled], backing: .buffered, defer: false)
         panel.title = "Quit GilaMonster"
         panel.contentView = host
         panel.isReleasedWhenClosed = false
         panel.level = .modalPanel
+        self.panel = panel
+        #if DEBUG
+        if let previewOrigin {
+            panel.level = .normal; panel.alphaValue = 0; panel.ignoresMouseEvents = true; panel.unconstrained = true
+            panel.setFrameOrigin(previewOrigin)
+            panel.orderBack(nil)
+            return
+        }
+        #endif
         panel.center()
         NSApp.activate()
         panel.makeKeyAndOrderFront(nil)
-        self.panel = panel
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -116,17 +179,59 @@ struct QuitDuringBackupView: View {
         state.now = Date()
         state.progress = Backups.running()
         // Done: the quit that was asked for goes ahead, whether or not Wait was clicked.
-        if state.progress.isEmpty { finish(.wait) }
-        else if let panel, let host = panel.contentView { panel.setContentSize(host.fittingSize) }
+        if state.progress.isEmpty { finish(.wait) } else { fit() }
     }
 
-    private func chose(_ choice: QuitChoice) {
+    /// Fits the panel to its content, keeping its bottom edge, so the buttons stay where they are (K860 review).
+    private func fit() {
+        guard let panel, let host = panel.contentView else { return }
+        var frame = panel.frameRect(forContentRect: NSRect(origin: .zero, size: host.fittingSize))
+        frame.origin = panel.frame.origin
+        if frame != panel.frame { panel.setFrame(frame, display: true) }
+    }
+
+    /// Whether the event being handled came from the pointer. Key presses can't land on a button that moved.
+    static func pointerEvent() -> Bool {
+        let type = NSApp.currentEvent?.type
+        return type == .leftMouseDown || type == .leftMouseUp || type == .rightMouseDown || type == .rightMouseUp || type == .otherMouseDown || type == .otherMouseUp
+    }
+
+    /// Answers a button. Says whether the press counted: a pointer click on Cancel Backup and Quit in the moment after
+    /// Wait was clicked is ignored, the same guard the Allow prompt uses (K860 review), so a double click on Wait can
+    /// never cancel the backup. A key press goes straight through.
+    @discardableResult
+    func chose(_ choice: QuitChoice, pointer given: Bool? = nil) -> Bool {
+        let pointer = given ?? Self.pointerEvent()
         switch choice {
-        case .wait: state.waiting = true
-        case .cancelAndQuit: Backups.cancelInFlight(); finish(.cancelAndQuit)
+        case .wait:
+            if !state.waiting { waitChosen = Date() }
+            state.waiting = true
+            DispatchQueue.main.async { [weak self] in self?.fit() }   // after this layout pass, not during it
+        case .cancelAndQuit:
+            guard SessionAskPlacement.accepts(pointer: pointer, sinceChange: Date().timeIntervalSince(waitChosen)) else {
+                Announcer.say("Wait was just clicked, so that click was ignored. Press Cancel Backup and Quit again to cancel the backup.", urgent: true, force: true)
+                return false
+            }
+            cancelBackups()
+            finish(.cancelAndQuit)
         case .keepUsing: finish(.keepUsing)
         }
+        return true
     }
+
+    #if DEBUG
+    /// The snapshot's made-up question (K860 review): the real panel and its real answers, far off every real screen,
+    /// with a made-up backup and nothing to cancel. `cancelled` is called where Cancel Backup and Quit would stop the
+    /// backups.
+    static func preview(_ state: QuitDuringBackupState, origin: CGPoint, cancelled: @escaping () -> Void) -> QuitDuringBackup {
+        let asker = QuitDuringBackup(state: state, cancelBackups: cancelled, done: { _ in })
+        asker.previewOrigin = origin
+        asker.show()
+        return asker
+    }
+
+    func previewClose() { panel?.orderOut(nil) }
+    #endif
 
     private func finish(_ choice: QuitChoice) {
         timer?.invalidate()

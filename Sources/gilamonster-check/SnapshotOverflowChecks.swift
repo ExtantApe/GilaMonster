@@ -111,6 +111,11 @@ import Foundation
     check(ask.first == "checked 4 ask windows", "\(label): the ask window was driven four times (\(ask.first ?? "no report"))")
     let faults = ask.dropFirst().filter { !$0.hasPrefix("NOTE ") }
     check(faults.isEmpty, "\(label): after the last extra minute the ask window fits or scrolls, keeps its place, guards clicks and keeps the first ask's buttons in view. \(faults.joined(separator: "; "))")
+    // The real quit question during a backup, with Wait clicked (K860 review): Cancel Backup and Quit never slides into
+    // the place Wait left, and a pointer click on it straight after Wait doesn't count, while one a moment later does.
+    let quit = ((try? String(contentsOf: report.deletingLastPathComponent().appendingPathComponent("quit-report.txt"), encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+    check(quit.first == "checked the quit question", "\(label): the quit question was driven (\(quit.first ?? "no report"))")
+    check(quit.count == 1, "\(label): after Wait, nothing destructive is where Wait was and a quick second click is ignored. \(quit.dropFirst().joined(separator: "; "))")
 }
 
 @MainActor private func runScript(_ script: URL, _ arguments: [String], root: URL, environment: [String: String]) -> Int32 {
