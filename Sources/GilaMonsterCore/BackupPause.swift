@@ -189,10 +189,16 @@ public enum BackupPause {
     /// The copy tool. Changed only by the checks, to play a cp that misbehaves.
     nonisolated(unsafe) static var copyTool = "/bin/cp"
 
+    /// The flags for one copy: `-c` clones (the default), and `-L` copies what a link points to. A test copy follows
+    /// links, so a linked world becomes a real copy and the test server never writes to the real one (K935). A test
+    /// copy that can't be made of clones asks for a plain full copy by leaving `-c` out, chosen and logged beforehand.
+    static func copyFlags(clone: Bool, followLinks: Bool) -> String { "-" + (clone ? "c" : "") + "R" + (followLinks ? "L" : "") }
+
     public static func cloneItem(_ source: URL, to destination: URL, lowPriority: Bool = true, stopIf: (@Sendable () -> String?)? = nil,
-                                 onStart: (@Sendable (Process) -> Void)? = nil) async -> ItemResult {
+                                 onStart: (@Sendable (Process) -> Void)? = nil, clone: Bool = true, followLinks: Bool = false) async -> ItemResult {
         if let why = stopIf?() { return .stopped(why) }
-        guard let result = try? await Tool.run(copyTool, ["-cR", source.path, destination.path], lowPriority: lowPriority, stopIf: stopIf, onStart: onStart) else {
+        let flags = copyFlags(clone: clone, followLinks: followLinks)
+        guard let result = try? await Tool.run(copyTool, [flags, source.path, destination.path], lowPriority: lowPriority, stopIf: stopIf, onStart: onStart) else {
             return .failed("cp couldn't be started")
         }
         if let why = result.stoppedBecause { return .stopped(why) }
@@ -205,11 +211,12 @@ public enum BackupPause {
         guard let paths = vanished(stderr: result.err, source: source.path), !paths.isEmpty else {
             return .failed(result.err.isEmpty ? "cp stopped with code \(result.code)" : String(result.err.prefix(300)))
         }
-        return await recover(paths, source: source, destination: destination, lowPriority: lowPriority, stopIf: stopIf)
+        return await recover(paths, source: source, destination: destination, lowPriority: lowPriority, stopIf: stopIf, flags: flags)
     }
 
     /// The second look at files that vanished mid-copy: still gone is fine, back again is copied again.
-    static func recover(_ paths: [String], source: URL, destination: URL, lowPriority: Bool = true, stopIf: (@Sendable () -> String?)? = nil) async -> ItemResult {
+    static func recover(_ paths: [String], source: URL, destination: URL, lowPriority: Bool = true, stopIf: (@Sendable () -> String?)? = nil,
+                        flags: String = "-cR") async -> ItemResult {
         var gone: [String] = []
         for path in Set(paths).sorted() {
             var info = stat()
@@ -221,7 +228,7 @@ public enum BackupPause {
                 return .failed("\(path) changed while being copied, and couldn't be copied again")
             }
             if let why = stopIf?() { return .stopped(why) }
-            let again = try? await Tool.run(copyTool, ["-cR", path, target], lowPriority: lowPriority, stopIf: stopIf)
+            let again = try? await Tool.run(copyTool, [flags, path, target], lowPriority: lowPriority, stopIf: stopIf)
             if let why = again?.stoppedBecause { return .stopped(why) }
             if again?.ok == true { continue }
             // Gone again in the moment between looking and copying: the server removed it after all.

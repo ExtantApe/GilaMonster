@@ -359,16 +359,17 @@ public enum Trial {
         return candidate
     }
 
-    /// APFS clones take almost no space and no time; other drives get a normal copy.
+    /// A copy of a stopped server's folder, for the Lab and the checks: APFS clones where the disk can make them (cp
+    /// makes a plain copy where it can't). A copy that fails is removed and reported, and never tried again another
+    /// way (K935). A running server's test copy is `copyServerForTrial`, which pauses saving only for the worlds.
     static func clone(_ source: URL, to target: URL) async throws {
         try FileOps.ensureDir(target.deletingLastPathComponent())
         // -L: a linked world has to become a real copy, or the copy would open and change the real one.
-        var result = try await Tool.run("/bin/cp", ["-cRL", source.path, target.path])
-        if !result.ok {
+        let result = try await Tool.run("/bin/cp", ["-cRL", source.path, target.path])
+        guard result.ok else {
             try? FileManager.default.removeItem(at: target)
-            result = try await Tool.run("/bin/cp", ["-RL", source.path, target.path])
+            throw AppError("Couldn't copy the server: \(result.err.prefix(200))")
         }
-        guard result.ok else { throw AppError("Couldn't copy the server: \(result.err.prefix(200))") }
         dropSavePauseFiles(target)
     }
 

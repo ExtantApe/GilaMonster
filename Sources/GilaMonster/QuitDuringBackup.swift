@@ -13,12 +13,16 @@ enum QuitButton: Hashable { case keepUsing, cancelAndQuit, wait, waitSpace }
 
 extension QuitReason {
     /// The question's heading.
-    var backupHeading: String {
+    var backupHeading: String { heading(for: "a backup is") }
+
+    /// The heading for what's running: a backup, or a test copy being made (K935).
+    func heading(for running: String) -> String {
+        let capital = running.prefix(1).uppercased() + running.dropFirst()
         switch self {
-        case .user: "A backup is still running"
-        case .shutdown: "Your Mac is shutting down, but a backup is still running"
-        case .restart: "Your Mac is restarting, but a backup is still running"
-        case .logout: "You're logging out, but a backup is still running"
+        case .user: return "\(capital) still running"
+        case .shutdown: return "Your Mac is shutting down, but \(running) still running"
+        case .restart: return "Your Mac is restarting, but \(running) still running"
+        case .logout: return "You're logging out, but \(running) still running"
         }
     }
 }
@@ -26,6 +30,8 @@ extension QuitReason {
 @MainActor @Observable final class QuitDuringBackupState {
     var reason: QuitReason
     var progress: [BackupProgress] = []
+    /// A test copy is being made of a server (K935).
+    var testCopy = false
     var waiting = false
     var now = Date()
     init(reason: QuitReason, progress: [BackupProgress] = []) { self.reason = reason; self.progress = progress }
@@ -43,10 +49,15 @@ struct QuitDuringBackupView: View {
 
     private func reported(_ button: QuitButton) -> some ViewModifier { FrameReport(button: button, report: buttonFrames) }
 
+    /// The sentence at the top: a test copy says so when no backup is running (K935).
+    private var heading: String {
+        state.progress.isEmpty && state.testCopy ? state.reason.heading(for: "a test copy is being made and is") : state.reason.backupHeading
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             // A whole sentence, so it is set as written and wraps (K820 review): never in capitals.
-            Text(state.reason.backupHeading).type(.title(15, .title3)).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
+            Text(heading).type(.title(15, .title3)).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
             ForEach(Array(state.progress.enumerated()), id: \.offset) { _, p in
                 VStack(alignment: .leading, spacing: 6) {
@@ -55,9 +66,16 @@ struct QuitDuringBackupView: View {
                 }
                 .accessibilityElement(children: .combine)
             }
+            if state.testCopy {
+                Text("A test copy of a server is being made. Cancelling it deletes the unfinished copy and turns the server's saving back on.")
+                    .foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            }
             if state.waiting {
                 Text("GilaMonster quits as soon as it's done. Running servers are stopped with a save first.")
                     .foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
+            } else if state.progress.isEmpty, state.testCopy {
+                Text("Quitting now would stop it part way. Wait to finish it, then quit. Or cancel it. Either way, running servers are stopped with a save.")
+                    .foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("Quitting now would stop it part way. Wait to finish it, then quit. Or cancel it: only this backup's unfinished file is deleted, and your earlier backups stay. Either way, running servers are stopped with a save.")
                     .foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
@@ -71,7 +89,7 @@ struct QuitDuringBackupView: View {
                 Button("Keep Using GilaMonster") { choose(.keepUsing) }
                     .keyboardShortcut(.cancelAction).fixedSize().modifier(reported(.keepUsing))
                     .focused($focus, equals: .keepUsing).accessibilityFocused($voiceOver, equals: .keepUsing)
-                Button("Cancel Backup and Quit", role: .destructive) { choose(.cancelAndQuit) }.fixedSize().modifier(reported(.cancelAndQuit))
+                Button(state.progress.isEmpty && state.testCopy ? "Cancel Copy and Quit" : "Cancel Backup and Quit", role: .destructive) { choose(.cancelAndQuit) }.fixedSize().modifier(reported(.cancelAndQuit))
                 if state.waiting {
                     Button("Wait, Then Quit") {}.fixedSize().hidden().disabled(true).accessibilityHidden(true).modifier(reported(.waitSpace))
                 } else {
@@ -145,13 +163,15 @@ private final class QuitPanel: NSPanel {
     /// Asks, unless no backup is running, which answers `.cancelAndQuit` at once (there's nothing to cancel).
     /// `.wait` is answered only once every backup has finished. A second quit while it's open joins the first.
     static func ask(_ reason: QuitReason, done: @escaping (QuitChoice) -> Void) {
-        guard Backups.writing else { done(.cancelAndQuit); return }
+        guard Backups.writing || TrialCopies.copying else { done(.cancelAndQuit); return }
         if let current {
             current.answers.append(done)
             current.panel?.makeKeyAndOrderFront(nil)
             return
         }
-        let asker = QuitDuringBackup(state: QuitDuringBackupState(reason: reason, progress: Backups.running()),
+        let state = QuitDuringBackupState(reason: reason, progress: Backups.running())
+        state.testCopy = TrialCopies.copying
+        let asker = QuitDuringBackup(state: state,
                                      cancelBackups: { _ = Backups.cancelInFlight() }, done: done)
         current = asker
         asker.show()
@@ -188,8 +208,9 @@ private final class QuitPanel: NSPanel {
     private func tick() {
         state.now = Date()
         state.progress = Backups.running()
+        state.testCopy = TrialCopies.copying
         // Done: the quit that was asked for goes ahead, whether or not Wait was clicked.
-        if state.progress.isEmpty { finish(.wait) } else { fit() }
+        if state.progress.isEmpty, !state.testCopy { finish(.wait) } else { fit() }
     }
 
     /// Fits the panel to its content, keeping its bottom edge, so the buttons stay where they are (K860 review).

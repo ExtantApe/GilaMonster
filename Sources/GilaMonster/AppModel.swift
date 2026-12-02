@@ -191,6 +191,12 @@ final class AppModel {
     /// What GilaMonster starts by itself when it opens: servers set to start, tidying, sweeps, session access, the look
     /// for a new GilaMonster and the Lab's leftovers. A snapshot run never calls this (K829).
     private func startAtLaunch() {
+        // A note left by a GilaMonster that went away while a server's saving was paused (K935): before any server
+        // starts by itself, so the note is read against the servers as they were. Not while another GilaMonster runs,
+        // since the pause could be its own.
+        if !Self.anotherCopyIsRunning {
+            for server in servers { Task { await server.resumeSavingIfMarked() } }
+        }
         // Only servers with "Start when GilaMonster opens" on, which is off by default (owner, 2026-11-16).
         for server in LaunchStart.servers(servers, advisorTrial: AdvisorTrial.isOn, snapshot: AppMode.isSnapshot) {
             Task { await server.start() }
@@ -205,6 +211,11 @@ final class AppModel {
         // Backup clones left by a backup that was cut short (K799): removed now, before any backup can start. Skipped
         // in a snapshot, and when a backup or another copy of GilaMonster is running, since the clone could be theirs.
         for swept in BackupClones.sweep(besideServers: servers.map(\.paths.root), serversFolder: AppPaths.servers, backupRunning: Backups.writing || Self.anotherCopyIsRunning) {
+            if let line = swept.result.line(swept.folder) { Self.cloneLog.notice("\(line, privacy: .public)") }
+        }
+        // A test copy left by a GilaMonster that went away while it had one (K935): only marked copies, and none with a
+        // Java still running in it.
+        for swept in TrialCopies.sweep(besideServers: servers.map(\.paths.root), serversFolder: AppPaths.servers, busy: TrialCopies.copying || Self.anotherCopyIsRunning) {
             if let line = swept.result.line(swept.folder) { Self.cloneLog.notice("\(line, privacy: .public)") }
         }
         // A backup drill's copy left by a GilaMonster that went away during the drill (K813): its Java is stopped if
@@ -770,7 +781,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let reason = Self.reason(of: event)
         Self.pendingQuitReason = reason
         // A backup running at a shutdown, restart or log out: ask first (D215). macOS waits while the request is held.
-        if reason.unattended, Backups.writing, !Self.quitApproved {
+        if reason.unattended, Backups.writing || TrialCopies.copying, !Self.quitApproved {
             Self.quitLog.notice("\(reason.words, privacy: .public) during a backup: asking first")
             let held = NSAppleEventManager.shared().suspendCurrentAppleEvent()
             QuitDuringBackup.ask(reason) { [weak self] choice in
@@ -827,7 +838,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // A backup is running: ask first, with its progress (D215). Wait and Cancel both mean "quit", servers included.
-        if Backups.writing, !Self.quitApproved {
+        // A test copy being made of a server counts too (K935): stopping it part way leaves saving to be turned back on.
+        if Backups.writing || TrialCopies.copying, !Self.quitApproved {
             let asked = Self.quitReason()
             QuitDuringBackup.ask(asked) { choice in
                 guard choice != .keepUsing else { sender.reply(toApplicationShouldTerminate: false); return }

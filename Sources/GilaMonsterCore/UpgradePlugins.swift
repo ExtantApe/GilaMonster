@@ -177,27 +177,29 @@ extension ServerController {
         return paths.upgradeRules
     }
 
-    /// Copies the server with saving paused, downloads the target Paper, and has the tool boot the copy and plan.
+    /// Copies the server (saving is paused only while its worlds are copied, K935), downloads the target Paper, and has the tool boot the copy and plan.
     /// The copy and the downloaded jar are deleted afterwards. The real server isn't changed.
     public func checkPluginsForUpgrade(_ build: SoftwareBuild, allowSharedDatabase: Bool = false) async -> PluginUpgradePlan {
         let target = "\(build.flavor.title) \(build.label)"
         guard build.flavor == .paper else { return PluginUpgradePlan(target: target, stop: "The upgrade check works for Paper only.") }
         guard trialPhase == nil || trialPhase == .finished else { return PluginUpgradePlan(target: target, stop: "A test copy is already in use. Finish it first.") }
-        let work = paths.root.deletingLastPathComponent()
-            .appendingPathComponent(AppPaths.ownFolderName, isDirectory: true).appendingPathComponent("test-copies", isDirectory: true)
-            .appendingPathComponent("upgrade-check-\(paths.root.lastPathComponent)-\(Int(Date().timeIntervalSince1970))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: work) }
+        let work = TrialCopies.folder(besideServer: paths.root)
+            .appendingPathComponent(TrialCopies.newName(TrialCopies.upgradePrefix, forServer: paths.root), isDirectory: true)
+        var begun = false
+        defer { if begun { TrialCopies.finish(work) } }
         do {
             let java = try upgradeToolJava()
             setActivity("Getting \(target) for the check…")
             defer { setActivity(nil) }
-            try FileOps.ensureDir(work)
+            // The mark is what lets the next launch remove a check that was cut short. Without it, no copy (K935).
+            begun = TrialCopies.begin(work)
+            guard begun else { throw AppError("GilaMonster couldn't make the check's folder and its mark in \(work.deletingLastPathComponent().path), so nothing was copied.") }
             let paper = work.appendingPathComponent(build.fileName)
             guard !build.hashes.isEmpty else { throw AppError("That Paper build has no published checksum, so it wasn't used.") }
             try await HTTP.download(HTTP.url(build.downloadURL), to: paper, expect: build.hashes)
             setActivity("Copying the server for the check…")
             let copy = work.appendingPathComponent("copy", isDirectory: true)
-            try await copyWithSavingPaused(to: copy)
+            try await copyServerForTrial(to: copy)
             setActivity("Checking plugins on \(target). This takes a few minutes…")
             var args = ["check", "--server", paths.root.path, "--copy", copy.path, "--paper", paper.path, "--json",
                         "--memory", "\(min(profile.launch.maxMemoryMB, 4096))M", "--java", java]
@@ -212,24 +214,6 @@ extension ServerController {
         } catch {
             return PluginUpgradePlan(target: target, stop: error.localizedDescription)
         }
-    }
-
-    /// A copy taken the way test copies are: a running server stops saving for the moment it takes.
-    /// Shares the pause with any backup that overlaps it, and saving goes back on after the last (K923 review).
-    func copyWithSavingPaused(to copy: URL) async throws {
-        let hold: SavingHold
-        do { (hold, _) = try await beginSavingPause(for: "copying the server") } catch is CancellationError {
-            throw AppError("The copy was called off while it waited for another backup tool. Nothing was copied.")
-        } catch let skip as LockWaitSkipped {
-            throw AppError("\(skip.message) Try again later, once the other tool has finished.")
-        }
-        do {
-            try await Trial.clone(paths.root, to: copy)
-        } catch {
-            await endSavingPause(hold, after: "copying the server")
-            throw error
-        }
-        await endSavingPause(hold, after: "copying the server")
     }
 
     /// Switches off what the plan lists, through the tool. GilaMonster's own verified restore point of the whole server
