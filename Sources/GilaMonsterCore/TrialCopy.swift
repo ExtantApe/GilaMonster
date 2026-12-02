@@ -11,7 +11,7 @@ import Foundation
 ///   no sign of a world in it (`skipList`). Everything else is copied. Nothing is left out for its size or by a guess;
 /// - the copy is clones when it can be. When it can't (another disk, a link, not APFS), a full byte-for-byte copy is
 ///   made only if the disk has room for all of it plus the floor, and the log says so and why;
-/// - the free space has to be at least the floor: 5 GB, or 5% of the disk if that's more (owner, 2026-12-02).
+/// - the free space has to be at least the floor: the smaller of 5 GB and 5% of the disk (owner, 2026-12-02).
 ///
 /// Each test copy's folder has a mark beside it (`<name>.gilamonster-trial`), so a copy cut short by a crash or a
 /// force quit is removed at the next launch. Without the mark, no copy is made.
@@ -187,10 +187,13 @@ public struct TrialCopyPlan: Sendable {
     public var plan = BackupPause.Plan()
     /// Why the copy can't be clones, when it can't: then it's a full copy, if there's room.
     public var fullCopyWhy: String?
-    /// The measured size of everything copied, with every link followed the way `cp -RL` follows it.
+    /// The measured disk use of everything copied (blocks, not file lengths, so a sparse file counts what it really
+    /// holds), with every link followed the way `cp -RL` follows it (K984).
     public var bytes: Int64 = 0
     /// Something the walk couldn't read, a link to nothing, or a link back into a folder that holds it. Any of these
-    /// refuses the copy, because what `cp -RL` would make of it can't be known beforehand (K935 review).
+    /// refuses the copy, because what `cp -RL` would make of it can't be known beforehand (K935 review). A plain file
+    /// or folder that's gone by the time the walk reaches it isn't one of these: the server moves files into place
+    /// while it saves, so it's skipped (K984).
     public var unreadable: String?
 
     /// What `cp -RL` really copies from the planned items: every link is followed, at the top and deeper down.
@@ -203,6 +206,40 @@ public struct TrialCopyPlan: Sendable {
         /// Planned items with a link inside that reaches something only a world has, and that thing.
         var linkedWorld: [String: String] = [:]
         var unreadable: String?
+        /// Plain files and folders that were gone when the walk reached them, for the checks.
+        var vanished: [String] = []
+    }
+
+    /// For the checks only: called with each folder's path once its names are read, so a check can remove one.
+    nonisolated(unsafe) static var walkListed: ((String) -> Void)?
+
+    /// True when the path is gone: no entry at all, not even a link. A dangling link is still there.
+    static func isGone(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) != 0 && errno == ENOENT
+    }
+
+    /// The part of a world a link reaches, when it reaches one: the target itself has a world's name, or the target
+    /// or a folder above it holds something only a world has. A link to `world/playerdata` or to `world/level.dat`
+    /// under another name is a linked world, though nothing under the link's own name says so (K984).
+    static func worldAbove(linkTarget path: String) -> String? {
+        guard let real = realpath(path, nil) else { return nil }
+        defer { free(real) }
+        var url = URL(fileURLWithPath: String(cString: real))
+        let isMarker = { (name: String) in
+            BackupPause.markerNames.contains(name) || BackupPause.markerExtensions.contains((name as NSString).pathExtension.lowercased())
+        }
+        if isMarker(url.lastPathComponent) { return url.lastPathComponent }
+        var info = stat()
+        if lstat(url.path, &info) == 0, info.st_mode & S_IFMT != S_IFDIR { url.deleteLastPathComponent() }
+        while url.path != "/" {
+            if isMarker(url.lastPathComponent) { return url.lastPathComponent }
+            for name in BackupPause.markerNames where lstat(url.appendingPathComponent(name).path, &info) == 0 {
+                return url.lastPathComponent + "/" + name
+            }
+            url.deleteLastPathComponent()
+        }
+        return nil
     }
 
     /// Walks every planned item the way `cp -RL` copies it. Stops at the first thing it can't read. Not limited by an
@@ -214,12 +251,17 @@ public struct TrialCopyPlan: Sendable {
         var ancestors: [String] = []
         func visit(_ path: String, _ rel: String, item: String, viaLink: Bool) -> Bool {
             var info = stat()
-            guard lstat(path, &info) == 0 else { out.unreadable = rel; return false }
+            guard lstat(path, &info) == 0 else {
+                // Gone since its folder was read (the server saves by writing a new file and renaming it): skipped.
+                if errno == ENOENT { out.vanished.append(rel); return true }
+                out.unreadable = rel; return false
+            }
             var linked = viaLink
             if info.st_mode & S_IFMT == S_IFLNK {
                 guard stat(path, &info) == 0 else { out.unreadable = "\(rel), a link to something that isn't there or can't be read"; return false }
                 if rel != item, out.nestedLink == nil { out.nestedLink = rel }
                 linked = true
+                if out.linkedWorld[item] == nil, let world = worldAbove(linkTarget: path) { out.linkedWorld[item] = "\(rel), linked to \(world)" }
             }
             let name = (rel as NSString).lastPathComponent
             if linked, out.linkedWorld[item] == nil,
@@ -231,12 +273,18 @@ public struct TrialCopyPlan: Sendable {
             case S_IFDIR:
                 let key = "\(info.st_dev):\(info.st_ino)"
                 guard !ancestors.contains(key) else { out.unreadable = "\(rel), a link back into a folder that holds it"; return false }
-                guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else { out.unreadable = rel; return false }
+                guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else {
+                    // A plain folder gone since its parent was read is skipped. A link whose folder went is a link to
+                    // nothing now, and still refuses.
+                    if isGone(path) { out.vanished.append(rel); return true }
+                    out.unreadable = rel; return false
+                }
+                walkListed?(path)
                 ancestors.append(key)
                 defer { ancestors.removeLast() }
                 for child in names.sorted() where !visit(path + "/" + child, rel + "/" + child, item: item, viaLink: linked) { return false }
             case S_IFREG:
-                out.bytes += Int64(info.st_size)
+                out.bytes += Int64(info.st_blocks) * 512
             default:
                 break
             }
