@@ -32,11 +32,12 @@ func trialLog(_ log: URL) -> [String] {
     let root = base.appendingPathComponent("made-up-server", isDirectory: true)
     func file(_ path: String, _ text: String = "made up", in r: URL? = nil) { write(text, (r ?? root).appendingPathComponent(path)) }
     file("world/level.dat"); file("world/region/r.0.0.mca")
-    file("logs/latest.log", String(repeating: "x", count: 400_000))
-    file("crash-reports/crash-1.txt")
+    let bulk = String(repeating: "x", count: 100_000)                               // each left-out folder is big
+    file("logs/latest.log", bulk)
+    file("crash-reports/crash-1.txt", bulk)
     file("plugins/MadeUp.jar")
-    file("plugins/dynmap/configuration.txt"); file("plugins/dynmap/web/index.html"); file("plugins/dynmap/web/tiles/world/t.png")
-    file("bluemap/web/maps/world/tiles/0.png"); file("bluemap/web/settings.json"); file("bluemap/config.conf")
+    file("plugins/dynmap/configuration.txt"); file("plugins/dynmap/web/index.html"); file("plugins/dynmap/web/tiles/world/t.png", bulk)
+    file("bluemap/web/maps/world/tiles/0.png", bulk); file("bluemap/web/settings.json"); file("bluemap/config.conf")
     file("cache/mojang.jar")                                                         // not on the list: copied
     file("big-old-folder/a.bin", String(repeating: "y", count: 9000))                // big, not on the list: copied
     file("server.properties", "level-name=world\n")
@@ -44,7 +45,7 @@ func trialLog(_ log: URL) -> [String] {
     try? FileOps.ensureDir(clones)
     let made = TrialCopyPlan.make(root, clones: clones)
     equal(Set(made.skipped.map(\.path)), ["logs", "crash-reports", "plugins/dynmap/web/tiles", "bluemap/web/maps"], "the four listed folders are left out")
-    check((made.skipped.first { $0.path == "logs" }?.bytes ?? 0) >= 400_000, "each with its size, for the log")
+    check(made.skipped.count == 4 && made.skipped.allSatisfy { $0.bytes >= 100_000 }, "each with its size, for the log: \(made.skipped.map(\.bytes))")
     check(made.skipped.allSatisfy { !$0.reason.isEmpty }, "and its reason")
     for kept in ["world", "cache", "big-old-folder", "server.properties", "plugins/MadeUp.jar", "plugins/dynmap/configuration.txt", "plugins/dynmap/web/index.html", "bluemap/web/settings.json", "bluemap/config.conf"] {
         check(made.items.contains(kept), "\(kept) is copied")
@@ -59,7 +60,7 @@ func trialLog(_ log: URL) -> [String] {
     }
     check(made.fullCopyWhy == nil, "on one APFS disk the copy is clones: \(made.fullCopyWhy ?? "")")
     check(made.bytes >= 9000, "the size counts what's copied: \(made.bytes)")
-    check(made.bytes < 400_000, "and leaves out what isn't: \(made.bytes)")
+    check(made.bytes < 100_000, "and leaves out what isn't, any one of the four: \(made.bytes)")
 
     section("Test copy (K935): a listed folder that might hold a world, or isn't a plain folder, is copied after all")
     let odd = base.appendingPathComponent("odd-server", isDirectory: true)
@@ -171,6 +172,21 @@ func trialLog(_ log: URL) -> [String] {
     TrialCopyPlan.walkListed = nil
     check(goneLink.unreadable?.contains("world/data/linked") == true, "a link whose target vanished still refuses: \(goneLink.unreadable ?? "none")")
     unlink(busy.appendingPathComponent("world/data/linked").path)
+    // Inside a linked tree, something gone after its folder was listed refuses too: a file and a folder.
+    write("made up", gonePlace.appendingPathComponent("tree/file.txt"))
+    write("made up", gonePlace.appendingPathComponent("tree/sub/b.txt"))
+    try? fm.createSymbolicLink(at: busy.appendingPathComponent("world/data/linked-tree"), withDestinationURL: gonePlace.appendingPathComponent("tree"))
+    let linkedTree = busy.appendingPathComponent("world/data/linked-tree").path
+    for (gone, what) in [("file.txt", "a file"), ("sub", "a folder")] {
+        TrialCopyPlan.walkListed = { path in if path == linkedTree { try? fm.removeItem(at: gonePlace.appendingPathComponent("tree/" + gone)) } }
+        let insideLink = TrialCopyPlan.followedWalk(busy, items: ["world"])
+        TrialCopyPlan.walkListed = nil
+        check(insideLink.unreadable?.contains("world/data/linked-tree/\(gone)") == true && !insideLink.vanished.contains { $0.hasPrefix("world/data/linked-tree") },
+              "\(what) gone inside a linked folder after it was listed refuses, and isn't skipped: \(insideLink.unreadable ?? "none")")
+        write("made up", gonePlace.appendingPathComponent("tree/file.txt"))
+        write("made up", gonePlace.appendingPathComponent("tree/sub/b.txt"))
+    }
+    unlink(linkedTree)
 
     section("Test copy (K984): a link to one world file, or to a part of a world with no marker names, is a linked world")
     let partLinks = base.appendingPathComponent("part-link-server", isDirectory: true)
@@ -204,7 +220,11 @@ func trialLog(_ log: URL) -> [String] {
     if let h = try? FileHandle(forWritingTo: holey) { try? h.truncate(atOffset: 2_000_000_000); try? h.close() }
     let sparseWalk = TrialCopyPlan.followedWalk(sparse, items: ["world", "big-sparse.bin"])
     check((try? fm.attributesOfItem(atPath: holey.path)[.size] as? Int64) == 2_000_000_000, "a made-up 2 GB sparse file")
-    check(sparseWalk.bytes < 10_000_000, "counts the blocks it uses, not its 2 GB length: \(sparseWalk.bytes)")
+    check(sparseWalk.bytes >= 2_000_000_000, "counts its full 2 GB length, though it uses few blocks, since a full copy may expand it: \(sparseWalk.bytes)")
+    let smallFile = sparse.appendingPathComponent("world/level.dat")
+    var smallInfo = stat()
+    check(stat(smallFile.path, &smallInfo) == 0 && TrialCopyPlan.followedWalk(sparse, items: ["world"]).bytes >= Int64(smallInfo.st_blocks) * 512 && smallInfo.st_blocks > 0,
+          "a small file counts its whole block, the larger of the two")
     let solid = TrialCopyPlan.followedWalk(root, items: ["big-old-folder"])
     check(solid.bytes >= 9000, "a written file counts at least its length: \(solid.bytes)")
     try? fm.removeItem(at: holey)
