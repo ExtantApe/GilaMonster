@@ -150,6 +150,8 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
     var previewScreen: CGRect?
     /// Where the top of the content is in the window. Below zero means the top, with the name, is out of view.
     private(set) var previewContentTop: CGFloat = 0
+    /// Where the first ask's Deny and Allow are in the window, null until drawn (K902).
+    fileprivate(set) var previewFirstButtons: CGRect = .null
     var previewPanel: NSPanel? { panel }
     #endif
     private var panel: NSPanel?
@@ -204,13 +206,19 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
             p.hidesOnDeactivate = false
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             p.setAccessibilityLabel("A session is asking")
-            // The content keeps its own height and sits at the top of the window, so it says when that height changes,
-            // and on a screen too short for all of it the name and the top of the prompt are what stays in view.
-            let host = NSHostingController(rootView: AnyView(content
-                .fixedSize(horizontal: false, vertical: true)
-                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { [weak self] frame in self?.contentChanged(frame) }
-                .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
-                .background(Theme.surface)))
+            // The content keeps its own height and says when that height changes. It sits in a scroll area that starts
+            // at the top, so on a screen too short for every ask (K902) the first ask, with its name, Deny and Allow, is
+            // what is in view, and the rest can be scrolled to. Scrolling itself moves nothing the window sizes by.
+            let host = NSHostingController(rootView: AnyView(AskScroll(service: service) {
+                content
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGSize.self, of: { $0.size }) { [weak self] _ in self?.contentChanged() }
+                    #if DEBUG
+                    .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }) { [weak self] top in self?.previewContentTop = top }
+                    #endif
+            }
+            .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+            .background(Theme.surface)))
             host.sizingOptions = []   // sized below, when it opens and whenever its content changes size
             p.contentViewController = host
             panel = p
@@ -223,10 +231,10 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
         // the buttons go under them, so the height is asked for again at the width it will really have.
         let (pointer, screens) = place()
         let visible = (screens.first { $0.frame.contains(pointer) } ?? screens.first)?.visible.width ?? 1280
-        AskPanelSize.shared.widest = visible
-        let size = neededSize(visible: visible)
-        if let content = SessionAskPlacement.frame(size: size, pointer: pointer, screens: screens) {
-            let frame = panel.frameRect(forContentRect: content)
+        AskPanelSize.shared.widest = visible - Self.gutter
+        // Placed by its whole frame, title bar included, so a window as tall as the screen ends at the screen's bottom.
+        let size = panel.frameRect(forContentRect: NSRect(origin: .zero, size: neededSize(visible: visible))).size
+        if let frame = SessionAskPlacement.frame(size: size, pointer: pointer, screens: screens) {
             // A window that appears or moves puts buttons where they weren't, so clicks wait out the guard.
             if !panel.isVisible || frame != panel.frame { AskPanelSize.shared.moved = Date() }
             panel.setFrame(frame, display: true)
@@ -241,13 +249,28 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
         NSAccessibility.post(element: panel as Any, notification: .windowCreated)
     }
 
-    private var content: some View { AskPanelLook { SessionAskList(service: service, focusFirst: true) }.tint(Theme.accent) }
+    private var content: some View {
+        AskPanelLook { SessionAskList(service: service, focusFirst: true, firstButtons: { [weak self] frame in self?.firstButtonsMoved(frame) }) }.tint(Theme.accent)
+    }
 
-    /// What the content asks for on a screen this wide, from a fresh copy that no window has sized.
+    private func firstButtonsMoved(_ frame: CGRect) {
+        #if DEBUG
+        previewFirstButtons = frame
+        #endif
+    }
+
+    /// Room for a scroll bar that takes space (Show scroll bars: Always, or a mouse), so it never covers the right edge
+    /// where Deny and Allow are. Zero for the scroll bars that only float over the content while scrolling.
+    private static var gutter: CGFloat {
+        NSScroller.preferredScrollerStyle == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+    }
+
+    /// What the content asks for on a screen this wide, from a fresh copy that no window has sized, with room for a
+    /// scroll bar that takes space.
     private func neededSize(visible: CGFloat) -> CGSize {
         let fresh = NSHostingController(rootView: content)
-        let width = SessionAskPlacement.contentWidth(ideal: fresh.view.fittingSize.width, visible: visible)
-        return CGSize(width: width, height: fresh.sizeThatFits(in: CGSize(width: width, height: 10_000)).height)
+        let width = SessionAskPlacement.contentWidth(ideal: fresh.view.fittingSize.width + Self.gutter, visible: visible)
+        return CGSize(width: width, height: fresh.sizeThatFits(in: CGSize(width: width - Self.gutter, height: 10_000)).height)
     }
 
     #if DEBUG
@@ -256,10 +279,7 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
     #endif
 
     /// The content changed size: buttons may have moved, so clicks wait out the guard, and the window is sized again.
-    private func contentChanged(_ frame: CGRect) {
-        #if DEBUG
-        previewContentTop = frame.minY
-        #endif
+    private func contentChanged() {
         AskPanelSize.shared.moved = Date()
         DispatchQueue.main.async { [weak self] in self?.resize() }   // after this layout pass, not during it
     }
@@ -270,7 +290,7 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
         guard let panel, panel.isVisible else { return }
         let screens = place().screens
         guard let area = SessionAskPlacement.area(of: panel.frame, screens: screens) else { return }
-        AskPanelSize.shared.widest = area.width
+        AskPanelSize.shared.widest = area.width - Self.gutter
         let wanted = panel.frameRect(forContentRect: NSRect(origin: .zero, size: neededSize(visible: area.width))).size
         guard let frame = SessionAskPlacement.resized(panel.frame, to: wanted, screens: screens),
               abs(frame.height - panel.frame.height) > 0.5 || abs(frame.width - panel.frame.width) > 0.5 else { return }
@@ -297,6 +317,23 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
     func hide() {
         panel?.orderOut(nil)
         if let attention { NSApp.cancelUserAttentionRequest(attention); self.attention = nil }
+    }
+}
+
+/// The ask window's scroll area (K902). It holds every waiting ask and starts at the top. When the owner brings the
+/// window forward, or the first ask changes, it goes back to the top, so the ask Deny has focus on and Return answers
+/// is the one in view. VoiceOver hears it as one labelled area, with the asks in order inside it.
+struct AskScroll<Content: View>: View {
+    let service: SessionAccessService
+    @ViewBuilder var content: Content
+    private static var top: String { "ask-list-top" }
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) { content.id(Self.top) }
+                .accessibilityLabel("Requests waiting for you")
+                .onChange(of: service.waiting.first?.id) { proxy.scrollTo(Self.top, anchor: .top) }
+                .onReceive(NotificationCenter.default.publisher(for: .askPanelFocus)) { _ in proxy.scrollTo(Self.top, anchor: .top) }
+        }
     }
 }
 
@@ -417,6 +454,8 @@ struct SessionAskList: View {
     let service: SessionAccessService
     /// True in the ask window: the first Deny takes focus when the window opens, and Return means Deny.
     var focusFirst = false
+    /// Told where the first ask's Deny and Allow are in the window, for the snapshot's check that they are in view.
+    var firstButtons: ((CGRect) -> Void)? = nil
     /// When the rows last changed. A pointer click in the moment after is ignored, so a row that lapses and lets the
     /// next one move up under the pointer can't take a click meant for it (K721 review). Key presses go straight
     /// through: they can't land on the wrong row that way.
@@ -481,6 +520,7 @@ struct SessionAskList: View {
                                     .accessibilityLabel("Allow for today: \(ask.sentence). Covers \(family.words) on every server until midnight.")
                             }
                         }
+                        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in if index == 0 { firstButtons?(frame) } }
                         let left = SessionAccessService.maxExtensions - ask.extensions
                         Button("Need More Time (\(left) left)") {
                             if service.extend(ask.id) {

@@ -405,11 +405,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Opens the real ask window on a made-up screen, uses all three "Need More Time" presses, and says what went wrong:
-    /// content taller than the window, a top edge or middle that moved, a window that widened, grew past the screen or
-    /// became key, or a click guard that wasn't reset. The "short" screen can't hold it all, so it is only held to
-    /// staying on that screen, and how much is cut off is noted.
-    @MainActor private static func driveAskWindow(_ label: String, screen: CGRect, folder: String, look: (NSView) -> Void) async -> [String] {
-        let service = SessionAccessService.preview(caller: "helper", action: .stop, server: "Made-up Survival World - Season Two Creative", wait: 107)
+    /// content cut off with nothing to scroll to it, a top edge or middle that moved, a window that widened, grew past
+    /// the screen or became key, a click guard that wasn't reset, or the first ask's Deny and Allow out of view. On a
+    /// screen too short for every ask the list scrolls (K902), so it is held to that: the whole list can be scrolled to,
+    /// and the first ask's buttons are in view without scrolling. The scroll area's VoiceOver label is checked in the
+    /// source (SessionAskChecks), since SwiftUI builds its accessibility tree only for a connected assistive app.
+    @MainActor private static func driveAskWindow(_ label: String, screen: CGRect, folder: String, look: (NSView) -> Void,
+                                                  service given: SessionAccessService? = nil, firstInView: Bool = true) async -> [String] {
+        let service = given ?? .preview(caller: "helper", action: .stop, server: "Made-up Survival World - Season Two Creative", wait: 107)
         let asking = SessionAskWindow(service: service)
         asking.previewScreen = screen
         asking.show()
@@ -424,10 +427,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? await Task.sleep(for: .seconds(1))
         }
         let after = panel.frame
-        let needed = asking.previewNeededHeight(width: content.bounds.width)
-        let short = label == "short"
-        if needed > content.bounds.height + 0.5 {
-            lines.append("\(short ? "NOTE" : "CLIPPED") \(label): the content needs \(Int(needed.rounded())) pt and the window gives it \(Int(content.bounds.height.rounded()))")
+        // A list taller than the window must be inside a scroll area that holds all of it. Without one, the rest is cut off.
+        let scroll = Self.scrollView(in: content)
+        let reach = scroll.map { max($0.documentView?.frame.height ?? 0, $0.contentView.bounds.height) } ?? content.bounds.height
+        let needed = asking.previewNeededHeight(width: scroll?.contentView.bounds.width ?? content.bounds.width)
+        if needed > reach + 0.5 {
+            lines.append("CLIPPED \(label): the content needs \(Int(needed.rounded())) pt and the window \(scroll == nil ? "gives it" : "scrolls through") \(Int(reach.rounded())), with no way to reach the rest")
+        } else if needed > content.bounds.height + 0.5 {
+            lines.append("NOTE \(label): the list scrolls, \(Int(needed.rounded())) pt in a window \(Int(content.bounds.height.rounded())) tall")
+        }
+        // The first ask's Deny and Allow, where they are in the window before anything is scrolled.
+        let first = asking.previewFirstButtons
+        if firstInView, first.isNull || first.minY < -0.5 || first.maxY > content.bounds.height + 0.5 || first.minX < -0.5 || first.maxX > content.bounds.width + 0.5 {
+            lines.append("BUTTONS \(label): the first ask's Deny and Allow aren't fully in view (\(first.isNull ? "not drawn" : "\(Int(first.minY))...\(Int(first.maxY)) in \(Int(content.bounds.height)) pt"))")
         }
         // On every screen, the short one too, the top of the prompt with the server's name stays in view.
         if asking.previewContentTop < -0.5 { lines.append("TOPCUT \(label): the top \(Int((-asking.previewContentTop).rounded())) pt of the prompt is above the window") }
@@ -446,6 +458,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         asking.hide()
         return lines
+    }
+
+    /// The first scroll view in a window's views, if it has one.
+    @MainActor private static func scrollView(in view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView { return scroll }
+        for sub in view.subviews { if let found = scrollView(in: sub) { return found } }
+        return nil
     }
 
     /// Which side edges of a sheet's picture have content on them, below its top band (the Allow window's bead band
@@ -597,8 +616,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for (label, width) in [("wide", 1280.0), ("narrow", 440.0)] {
                 askLines += await Self.driveAskWindow(label, screen: CGRect(x: -9000, y: -9000, width: width, height: 1200), folder: folder, look: look)
             }
-            askLines += await Self.driveAskWindow("short", screen: CGRect(x: -9000, y: -9000, width: 440, height: 260), folder: folder, look: look)
-            try? (["checked 3 ask windows"] + askLines).joined(separator: "\n").appending("\n").write(to: URL(fileURLWithPath: folder).appendingPathComponent("ask-window-report.txt"), atomically: true, encoding: .utf8)
+            // Too short for even one ask at the largest text, so only the scrolling is held to here.
+            askLines += await Self.driveAskWindow("short", screen: CGRect(x: -9000, y: -9000, width: 440, height: 260), folder: folder, look: look, firstInView: false)
+            // Three asks on a 540 pt tall screen (K902): taller than the screen at the largest text, so the list scrolls
+            // and the first ask's Deny and Allow stay in view.
+            let three = SessionAccessService.preview(asks: [
+                (caller: "helper", action: .stop, server: "Made-up Survival World - Season Two Creative"),
+                (caller: "builder", action: .publish, server: "A Made-up Server With A Name Long Enough To Wrap"),
+                (caller: "helper", action: .restart, server: "Made-up Server")], wait: 107)
+            askLines += await Self.driveAskWindow("three-asks", screen: CGRect(x: -9000, y: -9000, width: 960, height: 540), folder: folder, look: look, service: three)
+            try? (["checked 4 ask windows"] + askLines).joined(separator: "\n").appending("\n").write(to: URL(fileURLWithPath: folder).appendingPathComponent("ask-window-report.txt"), atomically: true, encoding: .utf8)
             var serverDialogs: [(String, AnyView)] = []
             if let server = model.servers.first(where: { !$0.isLab }) {
                 let build = PackVersion(file: "new.zip", version: "2.0", sha1: "abc", added: Date(), size: 1000, format: 75, description: "", fileCount: 3, imageCount: 1)

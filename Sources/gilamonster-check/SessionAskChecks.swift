@@ -40,8 +40,24 @@ import Foundation
     let resize = prompts.range(of: "    private func resize() {").flatMap { from in prompts.range(of: "\n    }\n", range: from.upperBound..<prompts.endIndex).map { String(prompts[from.lowerBound..<$0.upperBound]) } } ?? ""
     check(resize.contains("SessionAskPlacement.resized(panel.frame") && resize.contains("panel.setFrame(frame, display: true)") && resize.contains("AskPanelSize.shared.moved = Date()"), "the window is sized again, and the click guard reset, when its content changes")
     check(!resize.isEmpty && !["makeKey", "activate", "orderFront", "askPanelFocus", "makeFirstResponder", "mouseLocation", "defaultButtonCell"].contains(where: resize.contains), "sizing it again takes no focus, brings nothing forward and doesn't look for the pointer")
-    check(prompts.contains(".onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { [weak self] frame in self?.contentChanged(frame) }"), "the content says when its size changes")
+    check(prompts.contains(".onGeometryChange(for: CGSize.self, of: { $0.size }) { [weak self] _ in self?.contentChanged() }"), "the content says when its size changes, and scrolling it isn't a change")
     check(prompts.contains(".frame(minHeight: 0, maxHeight: .infinity, alignment: .top)"), "on a screen too short for it all, the top of the prompt and the name stay in view")
+
+    // K902: on a screen too short for every waiting ask, the list scrolls. The snapshot drives the real window (three
+    // asks at 22 pt on a 540 pt screen); these hold the parts a picture can't show.
+    section("Session asks: the list scrolls when it is taller than the screen (K902)")
+    let scroller = prompts.range(of: "struct AskScroll<Content: View>: View {").flatMap { from in prompts.range(of: "\n}\n", range: from.upperBound..<prompts.endIndex).map { String(prompts[from.lowerBound..<$0.upperBound]) } } ?? ""
+    check(prompts.contains("rootView: AnyView(AskScroll(service: service) {"), "the ask window's content is inside the scroll area")
+    check(scroller.contains("ScrollView(.vertical) { content.id(Self.top) }"), "it scrolls up and down only, so nothing is pushed off the side")
+    check(scroller.contains(".accessibilityLabel(\"Requests waiting for you\")"), "VoiceOver hears the scroll area by name, with the asks inside it in order")
+    check(scroller.contains(".onChange(of: service.waiting.first?.id) { proxy.scrollTo(Self.top, anchor: .top) }")
+          && scroller.contains("for: .askPanelFocus)) { _ in proxy.scrollTo(Self.top, anchor: .top) }"),
+          "it goes back to the top when the first ask changes or the owner brings the window forward, so the focused Deny is in view")
+    check(!scroller.contains("Button") && !scroller.contains("keyboardShortcut") && !scroller.contains("focused"), "the scroll area adds no buttons, keys or focus of its own")
+    check(prompts.contains("NSScroller.preferredScrollerStyle == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0")
+          && prompts.components(separatedBy: "AskPanelSize.shared.widest = ").count - 1 == 2 && prompts.components(separatedBy: " - Self.gutter").count - 1 == 3,
+          "a scroll bar that takes space gets its own room, so it never covers Deny and Allow at the right edge")
+    check(prompts.contains("let size = panel.frameRect(forContentRect: NSRect(origin: .zero, size: neededSize(visible: visible))).size"), "the window is placed by its whole frame, title bar included, so it ends inside the screen")
     check(prompts.contains(".onChange(of: service.waiting.map { $0.extensions >= SessionAccessService.maxExtensions }) { AskPanelSize.shared.moved = Date() }"), "a row running out of time resets the guard without moving focus")
 
     section("Session asks: the reminder sound")
