@@ -45,7 +45,17 @@ extension ServerController {
         /// This copy started the pause, rather than joining one GilaMonster already had.
         let first: Bool
         fileprivate(set) var ended: Bool
+        /// The save-on the pause limit's watch started, so a caller that must not return before it (a test copy,
+        /// K935) can wait for it with `finishSavingPause`.
+        fileprivate(set) var ending: Task<ResumeReply, Never>?
         init(group: SavingGroup?, first: Bool) { self.group = group; self.first = first; ended = group == nil }
+    }
+
+    /// Ends the pause like `endSavingPause`, but if the pause limit's watch already began ending it, waits for that
+    /// save-on to be answered instead of returning at once (K935).
+    func finishSavingPause(_ hold: SavingHold, after what: String) async -> ResumeReply {
+        if let ending = hold.ending { return await ending.value }
+        return await endSavingPause(hold, after: what)
     }
 
     /// The longest the flush may take to be confirmed.
@@ -77,6 +87,17 @@ extension ServerController {
             let hold = SavingHold(group: group, first: false)
             let saved = await group.ready?.value ?? false
             return (hold, saved && self.process === process && state == .running)
+        }
+        // The note that GilaMonster has saving paused goes down before save-off, so a GilaMonster that goes away mid-pause
+        // knows at its next launch (K935). Without it, saving isn't paused: nothing is sent.
+        guard writeSavingPausedMark(pid: process.pid) else {
+            if case .own = turn, pauseLockOwner == nil, pauseLock != nil {
+                let token = SavingRecheck()
+                pauseLockOwner = token
+                letGoOfPauseLock(ownedBy: token, why: nil)
+            }
+            appendWrapper("GilaMonster couldn't write its note that saving is paused, in the server's .gilamonster folder, so it didn't pause saving.", level: .warn)
+            throw AppError("GilaMonster couldn't write its note that saving is paused, in the server's .gilamonster folder, so it didn't pause saving. Nothing was copied.")
         }
         let group = SavingGroup(process: process)
         group.holds = 1
@@ -130,6 +151,8 @@ extension ServerController {
         guard group.process === process, state == .running else {
             if savingGroup === group { savingGroup = nil }
             letGoOfPauseLock(ownedBy: group, why: nil)
+            // Saving is on again at the server's next start.
+            if savingGroup == nil { clearSavingPausedMark() }
             // A share from before a restart says nothing about the new process's issues.
             if process == nil { dropIssue(Self.savingOffIssue); dropIssue(Self.savingLeftOffIssue) }
             return .notRunning
@@ -138,6 +161,8 @@ extension ServerController {
         if group.leftOffByOwner {
             if savingGroup === group { savingGroup = nil }
             letGoOfPauseLock(ownedBy: group, why: nil)
+            // Someone else's choice, not GilaMonster's pause: the issue below says so, and the note goes.
+            if savingGroup == nil { clearSavingPausedMark() }
             let now = Date()
             let detail = "Saving was already off when GilaMonster paused it (typed save-off, a plugin, or another backup tool), so it was left off after \(what). While it's off, nothing played since is saved if the server crashes."
             appendWrapper(detail + " Type save-on in the Console to turn it back on.", level: .warn)
@@ -162,6 +187,7 @@ extension ServerController {
             guard let process, process === group.process, state == .running else {
                 if current === group { savingGroup = nil }
                 letGoOfPauseLock(ownedBy: group, why: nil)
+                if savingGroup == nil { clearSavingPausedMark() }
                 if self.process == nil { dropIssue(Self.savingOffIssue) }
                 return .notRunning
             }
@@ -169,6 +195,8 @@ extension ServerController {
             if current === group { savingGroup = nil }
             process.send("save-on")
             if let line = await confirmed.value {
+                // Confirmed on: the note goes, unless a new pause began meanwhile and wrote its own.
+                if savingGroup == nil { clearSavingPausedMark() }
                 dropIssue(Self.savingOffIssue)
                 dropIssue(Self.savingLeftOffIssue)
                 letGoOfPauseLock(ownedBy: group, why: nil)
@@ -194,6 +222,8 @@ extension ServerController {
     func noteSavingReply(_ message: String) {
         let reply = Self.wholeReply(message)
         guard Self.onReplies.contains(reply) || reply == Self.autosaveOnReply else { return }
+        // Saving is on, and no pause of GilaMonster's is under way: the note that it's paused is out of date.
+        if savingGroup == nil { clearSavingPausedMark() }
         dropIssue(Self.savingLeftOffIssue)
         dropIssue(Self.savingOffIssue)
         if let token = pauseLockOwner as? SavingRecheck {
@@ -218,6 +248,23 @@ extension ServerController {
         let plan: BackupPause.Plan
         /// Quit's stop count when the backup began: a change stops the copy.
         let stops: Int
+        /// Clones (`cp -c`), or a plain full copy that a test copy chose and logged beforehand (K935).
+        var clone = true
+        /// Copy what links point to, for a test copy (K935).
+        var followLinks = false
+        /// What the copy is, for the log lines about the pause.
+        var what = "a backup"
+
+        /// Copies one item, nested or not, into the clone folder, making the folders above it first.
+        func copy(_ item: String, from root: URL, lowPriority: Bool = true, stopIf: (@Sendable () -> String?)?,
+                  onStart: (@Sendable (Process) -> Void)? = nil) async -> BackupPause.ItemResult {
+            let target = folder.appendingPathComponent(item)
+            if item.contains("/") {
+                do { try FileOps.ensureDir(target.deletingLastPathComponent()) } catch { return .failed("the folder for \(item) couldn't be made") }
+            }
+            return await BackupPause.cloneItem(root.appendingPathComponent(item), to: target, lowPriority: lowPriority, stopIf: stopIf,
+                                               onStart: onStart, clone: clone, followLinks: followLinks)
+        }
     }
 
     enum CloneStop: Error {
@@ -286,21 +333,22 @@ extension ServerController {
             if wait > 0 { try? await Task.sleep(for: .milliseconds(Int(wait * 1000))) }
             guard !Task.isCancelled, let self else { return }
             running.abandon(grace: grace)
-            await self.endSavingPause(hold, after: "a backup that reached the pause limit")
+            let ending = Task { @MainActor in await self.endSavingPause(hold, after: "\(clone.what) that reached the pause limit") }
+            hold.ending = ending
+            _ = await ending.value
         }
         defer { limitWatch.cancel() }
         let stopIf: @Sendable () -> String? = { quit() ?? (running.abandoned ? "the pause limit" : nil) }
         func pastLimit() async -> Bool {
             guard running.abandoned || Date() >= deadline else { return false }
             if !running.abandoned { running.abandon(grace: grace) }
-            await endSavingPause(hold, after: "a backup that reached the pause limit")
+            await endSavingPause(hold, after: "\(clone.what) that reached the pause limit")
             return true
         }
         var gone: [String] = []
         for item in clone.plan.held {
             if await pastLimit() { throw CloneStop.limit }
-            let result = await BackupPause.cloneItem(paths.root.appendingPathComponent(item), to: clone.folder.appendingPathComponent(item),
-                                                     lowPriority: false, stopIf: stopIf, onStart: { running.started($0) })
+            let result = await clone.copy(item, from: paths.root, lowPriority: false, stopIf: stopIf, onStart: { running.started($0) })
             if await pastLimit() { throw CloneStop.limit }
             guard state == .running, process === server else { throw CloneStop.serverStopped }
             switch result {
@@ -318,7 +366,7 @@ extension ServerController {
         let quit = BackupClones.stopCheck(since: clone.stops)
         var gone: [String] = []
         for item in clone.plan.after {
-            switch await BackupPause.cloneItem(paths.root.appendingPathComponent(item), to: clone.folder.appendingPathComponent(item), stopIf: quit) {
+            switch await clone.copy(item, from: paths.root, stopIf: quit) {
             case .copied(let lost): gone += lost
             case .stopped: throw CloneStop.quitting
             case .failed(let why): throw CloneStop.failed(item: item, why: why)
@@ -360,5 +408,67 @@ extension ServerController {
         guard folder.deletingLastPathComponent().lastPathComponent == BackupClones.folderName else { return }
         try? FileManager.default.removeItem(at: folder)
         BackupClones.unmark(folder)
+    }
+
+    // MARK: The note that saving is paused (K935)
+
+    /// GilaMonster's note, in the server's .gilamonster folder, that it has this server's saving paused. Written before
+    /// save-off and removed once save-on is confirmed, so it's still there if GilaMonster went away mid-pause.
+    static let savingPausedMarkName = "saving-paused-by-gilamonster.json"
+    var savingPausedMark: URL { paths.meta.appendingPathComponent(Self.savingPausedMarkName) }
+
+    struct SavingPausedNote: Codable, Equatable { var pid: Int32; var since: Date }
+
+    /// Writes the note. False when it can't be written, and then saving must not be paused.
+    func writeSavingPausedMark(pid: Int32) -> Bool {
+        guard let data = try? JSONStore.encoder.encode(SavingPausedNote(pid: pid, since: Date())) else { return false }
+        do { try FileOps.ensureDir(paths.meta); try data.write(to: savingPausedMark, options: .atomic) } catch { return false }
+        return true
+    }
+
+    func clearSavingPausedMark() {
+        if DrillCopies.kind(savingPausedMark) == S_IFREG { try? FileManager.default.removeItem(at: savingPausedMark) }
+    }
+
+    /// The note's server number, or nil when there's no note. A note that can't be read counts as GilaMonster's, for
+    /// any server running now: it fails closed.
+    enum SavingPausedFinding: Equatable { case none, pid(Int32), unreadable }
+    func readSavingPausedMark() -> SavingPausedFinding {
+        guard let kind = DrillCopies.kind(savingPausedMark) else { return .none }
+        guard kind == S_IFREG, let data = try? Data(contentsOf: savingPausedMark), data.count < 4096,
+              let note = try? JSONStore.decoder.decode(SavingPausedNote.self, from: data) else { return .unreadable }
+        return .pid(note.pid)
+    }
+
+    /// At launch: a note left by a GilaMonster that went away while saving was paused (K935). A server GilaMonster is
+    /// running gets save-on with the usual confirmation. A server still running from before can't be typed into, so
+    /// it gets the saving-off issue with what to do. A stopped server needs nothing: saving is on at its next start.
+    public func resumeSavingIfMarked() async {
+        let found = readSavingPausedMark()
+        guard found != .none else { return }
+        await detectExternalServer()
+        // A server GilaMonster started since then has saving on from its start.
+        if let process, case .pid(let pid) = found, pid != process.pid { clearSavingPausedMark(); return }
+        if let process, state == .running, savingGroup == nil {
+            appendWrapper("GilaMonster went away while this server's saving was paused. Turning saving back on.", level: .warn)
+            let group = SavingGroup(process: process)
+            group.holds = 1
+            savingGroup = group
+            await endSavingPause(SavingHold(group: group, first: true), after: "a pause GilaMonster left behind")
+            return
+        }
+        if case .external(let running) = state {
+            if case .pid(let pid) = found, pid != running { clearSavingPausedMark(); return }
+            let now = Date()
+            let detail = "GilaMonster went away while this server's saving was paused, and the server is still running from then. GilaMonster can't type into a server it didn't start this time, so saving may still be off."
+            appendWrapper(detail, level: .warn)
+            reportIssue(IssueRecord(
+                id: Self.savingOffIssue, ruleID: "wrapper-saving-off", title: "Saving may still be off", severity: .error, category: "Backups",
+                explanation: detail,
+                steps: ["Stop the server from GilaMonster, then start it again. Stopping saves the worlds, and it saves as usual from the next start."],
+                action: nil, sample: detail, firstSeen: now, lastSeen: now))
+            return
+        }
+        if process == nil, !state.isLive { clearSavingPausedMark() }
     }
 }

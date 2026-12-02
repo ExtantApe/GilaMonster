@@ -300,14 +300,25 @@ import Foundation
         c.send("save-on")
         await checkUntil(10, "the owner turned saving back on") { sinceLines(start).contains { $0.contains("automatic saving is now enabled") } }
         check(!c.issues.contains { $0.id == "wrapper:saving-left-off" }, "the server saying saving is on clears the Saving is off issue at once")
+        // Test copies are made by copyServerForTrial since K935, in a marked folder; plenty of room is made up.
+        let savedProbe = TrialCopyPlan.spaceProbe
+        TrialCopyPlan.spaceProbe = { _ in (free: 900_000_000_000, total: 1_000_000_000_000) }
+        defer { TrialCopyPlan.spaceProbe = savedProbe }
+        var trialNumber = 0
+        func trialFolder() -> URL {
+            trialNumber += 1
+            let copy = folder("pause-lab").appendingPathComponent(DrillCopies.usualFolderName).appendingPathComponent("trial-pause-\(trialNumber)", isDirectory: true)
+            check(TrialCopies.begin(copy), "the test copy's folder was made, with its mark")
+            return copy
+        }
         func labCopy(_ name: String) async {
-            let copy = folder("pause-lab").appendingPathComponent(name, isDirectory: true)
+            let copy = trialFolder()
             let from = c.console.count
-            do { try await c.copyWithSavingPaused(to: copy) } catch { check(false, "the Lab copy failed: \(error)") }
+            do { try await c.copyServerForTrial(to: copy) } catch { check(false, "the Lab copy failed: \(error)") }
             let lines = sinceLines(from)
             check(lines.contains { $0.contains("automatic saving is now disabled") }, "\(name): the Lab copy paused saving")
             check(lines.contains { $0.contains("automatic saving is now enabled") }, "\(name): and turned it back on")
-            try? fm.removeItem(at: copy)
+            TrialCopies.finish(copy)
         }
         await labCopy("before a restart")
         c.stop(by: .app("for a check"))
@@ -317,18 +328,19 @@ import Foundation
         await labCopy("after a restart")
 
         section("Backup pause (K923): a backup that starts during a Lab copy leaves saving on after both")
-        let many = root.appendingPathComponent("bluemap/many", isDirectory: true)
+        // In a world, so the test copy copies them with saving paused (K935: only worlds are).
+        let many = root.appendingPathComponent("world/many", isDirectory: true)
         for d in 0..<60 {
             try FileOps.ensureDir(many.appendingPathComponent("d\(d)"))
             for f in 0..<500 { fm.createFile(atPath: many.appendingPathComponent("d\(d)/t\(f).png").path, contents: nil) }
         }
         start = c.console.count
-        let labFolder = folder("pause-lab").appendingPathComponent("during", isDirectory: true)
+        let labFolder = trialFolder()
         final class Done: @unchecked Sendable { var at: Date? }
         let labDone = Done()
         let lab = Task { @MainActor in
             defer { labDone.at = Date() }
-            try await c.copyWithSavingPaused(to: labFolder)
+            try await c.copyServerForTrial(to: labFolder)
         }
         await checkUntil(15, "the Lab copy paused saving and saved") { sinceLines(start).contains { $0.contains("saved the game") } }
         let backupBegan = Date()
@@ -340,7 +352,7 @@ import Foundation
         await checkUntil(10, "the stand-in answered save-on") { sinceLines(start).contains { $0.contains("saving is") } }
         check(sinceLines(start).contains { $0.contains("saving is already turned on") }, "saving was on after both ended")
         try? fm.removeItem(at: many)
-        try? fm.removeItem(at: labFolder)
+        TrialCopies.finish(labFolder)
 
         section("Backup pause (K923): a copy that joins a pause waits for the flush, with its real result")
         write("x", root.appendingPathComponent("slow-flush"))

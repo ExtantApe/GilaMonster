@@ -5,7 +5,7 @@ import ImageIO
 //                                      stand-in jar (compiled here if a JDK is available). No Minecraft, no TCP
 //                                      port and no heap over 512 MB, so it needs no test-server lock. It audits
 //                                      itself for that at the end (LockExemptionChecks.swift).
-//   ... --backup-pause                 Only the K923 backup pause checks, offline and on the stand-in jar. No TCP port.
+//   ... --backup-pause                 Only the K923 backup pause checks (and K943, K935), offline and on the stand-in jar. No TCP port.
 //   ... --with-ports                   Only the checks that listen on a real TCP port on 127.0.0.1: serving packs,
 //                                      the players' page, the map gateway, the status ping and the port check.
 //                                      Take the test-server lock first, as for every flag below that boots Paper.
@@ -298,6 +298,7 @@ if CommandLine.arguments.contains("--connections") {
     backupCloneChecks()
     await backupPausePlanChecks()
     await savePauseLockChecks()
+    await trialCopyChecks()
     drillCopyChecks()
     quitReasonChecks()
     await sessionAccessChecks()
@@ -345,11 +346,13 @@ if CommandLine.arguments.contains("--connections") {
 if CommandLine.arguments.contains("--backup-pause") {
     await backupPausePlanChecks()
     await savePauseLockChecks()
+    await trialCopyChecks()
     if let jdk = await JavaManager.discover().first(where: { FileManager.default.isExecutableFile(atPath: URL(fileURLWithPath: $0.path).deletingLastPathComponent().appendingPathComponent("javac").path) }) {
         let jar = folder("pause-jar").appendingPathComponent("standin.jar")
         do { try await buildStandIn(jdk: jdk, into: jar) } catch { failures.append("stand-in: \(error)") }
         await backupPauseLifecycle(jar: jar, jdk: jdk)
         await savePauseLockLifecycle(jar: jar, jdk: jdk)
+        await trialCopyLifecycle(jar: jar, jdk: jdk)
     } else { print("  skipped the stand-in part: no JDK found") }
     ProcessWatch.shared.killLeftovers()
     cleanUpScratch()
@@ -4294,6 +4297,8 @@ func localAddresses() -> [String] {
         await backupPauseLifecycle(jar: root.appendingPathComponent("standin.jar"), jdk: jdk)
         // The save-pause lock shared with another backup tool, and the stop guard (K943).
         await savePauseLockLifecycle(jar: root.appendingPathComponent("standin.jar"), jdk: jdk)
+        // Test copies made the way backups are (K935).
+        await trialCopyLifecycle(jar: root.appendingPathComponent("standin.jar"), jdk: jdk)
     } catch { failures.append("lifecycle: \(error)") }
 }
 
@@ -5140,6 +5145,7 @@ func makePack(_ name: String, _ files: [String: String], inside: String? = nil) 
     backupCloneChecks()
     await backupPausePlanChecks()
     await savePauseLockChecks()
+    await trialCopyChecks()
     drillCopyChecks()
     quitReasonChecks()
     await sessionAccessChecks()

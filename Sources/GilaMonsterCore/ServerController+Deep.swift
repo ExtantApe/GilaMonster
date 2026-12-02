@@ -89,12 +89,15 @@ extension ServerController {
         trialPhase = .copying
         var report = TrialReport()
         do {
-            let copy = paths.root.deletingLastPathComponent()
-                .appendingPathComponent(AppPaths.ownFolderName, isDirectory: true).appendingPathComponent("test-copies", isDirectory: true)
-                .appendingPathComponent("\(paths.root.lastPathComponent)-\(Int(Date().timeIntervalSince1970))", isDirectory: true)
+            let copy = TrialCopies.folder(besideServer: paths.root)
+                .appendingPathComponent(TrialCopies.newName(TrialCopies.trialPrefix, forServer: paths.root), isDirectory: true)
+            // The mark is what lets the next launch remove a copy that was cut short. Without it, no copy (K935).
+            guard TrialCopies.begin(copy) else {
+                throw AppError("GilaMonster couldn't make the test copy's folder and its mark in \(copy.deletingLastPathComponent().path), so nothing was copied.")
+            }
             trialFolder = copy
-            // A running server pauses saving for the moment it takes to copy.
-            try await copyWithSavingPaused(to: copy)
+            // A running server pauses saving only while its worlds are copied (K935).
+            try await copyServerForTrial(to: copy)
 
             let child = try await prepareCopy(copy, report: &report)
             trialController = child
@@ -442,7 +445,7 @@ extension ServerController {
             await stopChild(child)
             child.stopTicker()
         }
-        if let folder = trialFolder { try? FileManager.default.removeItem(at: folder) }
+        if let folder = trialFolder { TrialCopies.finish(folder) }
         trialController = nil
         trialFolder = nil
         trialPhase = nil

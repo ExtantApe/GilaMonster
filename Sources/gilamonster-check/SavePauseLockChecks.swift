@@ -454,15 +454,22 @@ func openLockFiles(pid: Int32) async -> [String]? {
 
         section("Save-pause lock (K943): a Lab copy waits its turn too, and leaves the files out")
         h = hold("copy PlayBackup PID")
-        let labTo = folder("save-pause-live/lab").appendingPathComponent("copy", isDirectory: true)
+        // Test copies go in a marked folder since K935; plenty of room is made up.
+        let savedProbe = TrialCopyPlan.spaceProbe
+        TrialCopyPlan.spaceProbe = { _ in (free: 900_000_000_000, total: 1_000_000_000_000) }
+        let labTo = folder("save-pause-live/lab").appendingPathComponent(DrillCopies.usualFolderName).appendingPathComponent("trial-lock-1", isDirectory: true)
+        check(TrialCopies.begin(labTo), "the test copy's folder was made, with its mark")
         var labMessage = ""
-        do { try await c.copyWithSavingPaused(to: labTo); labMessage = "made" } catch { labMessage = error.localizedDescription }
+        do { try await c.copyServerForTrial(to: labTo); labMessage = "made" } catch { labMessage = error.localizedDescription }
         check(labMessage.contains("was still copying after 3 s") && labMessage.contains("Try again later"), "a Lab copy is skipped at the limit, with what to do: \(labMessage)")
+        check(!fm.fileExists(atPath: labTo.path) && !fm.fileExists(atPath: TrialCopies.markURL(labTo).path), "and the skipped copy's folder and mark are gone")
         h?.stop()
-        do { try await c.copyWithSavingPaused(to: labTo) } catch { check(false, "the Lab copy failed: \(error)") }
+        check(TrialCopies.begin(labTo), "the folder was made again for the second try")
+        do { try await c.copyServerForTrial(to: labTo) } catch { check(false, "the Lab copy failed: \(error)") }
         check(fm.fileExists(atPath: labTo.appendingPathComponent("world/level.dat").path), "the Lab copy was made")
         check(!((try? fm.contentsOfDirectory(atPath: labTo.path)) ?? []).contains(where: SavePauseLock.isOwnFile), "with none of the save-pause files in it")
-        try? fm.removeItem(at: labTo)
+        TrialCopies.finish(labTo)
+        TrialCopyPlan.spaceProbe = savedProbe
 
         // K943 review: a link, FIFO or folder at the lock's name. Copies are skipped, and stops go ahead with a warning.
         let lockPath = root.appendingPathComponent(SavePauseLock.lockName).path
