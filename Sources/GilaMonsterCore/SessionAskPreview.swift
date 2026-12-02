@@ -12,6 +12,15 @@ extension SessionAccessService {
         return service
     }
 
+    /// The same, holding several made-up asks in this order (K902), so the Allow window can be drawn with a list taller
+    /// than its screen.
+    public static func preview(asks: [(caller: String, action: SessionAction, server: String)], wait: TimeInterval) -> SessionAccessService {
+        let service = SessionAccessService()
+        let now = Date()
+        service.waiting = asks.map { SessionApproval(id: UUID(), caller: $0.caller, action: $0.action, server: $0.server, recipe: nil, asked: now, deadline: now.addingTimeInterval(wait)) }
+        return service
+    }
+
     /// What "Need More Time" does to the first row of a preview, which has nobody waiting for `extend` to answer.
     public func previewExtend() {
         guard !waiting.isEmpty, waiting[0].extensions < Self.maxExtensions else { return }
