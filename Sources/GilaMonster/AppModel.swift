@@ -412,8 +412,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// source (SessionAskChecks), since SwiftUI builds its accessibility tree only for a connected assistive app.
     /// Opens the real quit question with a made-up backup, off screen, clicks Wait, and says what went wrong (K860
     /// review): Cancel Backup and Quit sliding into the place Wait left, either of the other buttons moving, Wait's
-    /// place not kept, a pointer click on Cancel Backup and Quit right after Wait counting, or one a moment later not
-    /// counting. Nothing is cancelled: the made-up question's cancel only counts.
+    /// place not kept, a press of Cancel Backup and Quit right after Wait counting, or one a moment later not counting.
+    /// The presses are made outside any mouse event, the way a key press or a VoiceOver press arrives. Nothing is cancelled: the made-up question's cancel only counts.
     @MainActor private static func driveQuitQuestion(look: (NSView) -> Void) async -> [String] {
         let state = QuitDuringBackupState(reason: .user, progress: [
             BackupProgress(server: "Made-up Server", written: 12_300_000_000, expected: 47_000_000_000, started: Date().addingTimeInterval(-600))])
@@ -434,9 +434,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         func words(_ r: CGRect) -> String { "x \(Int(r.minX.rounded() + 8000)), y \(Int(r.minY.rounded() + 8000)), \(Int(r.width.rounded())) wide" }
         guard let wait = onScreen(.wait), let cancel = onScreen(.cancelAndQuit), let keep = onScreen(.keepUsing) else { return ["MISSING quit: the buttons weren't drawn"] }
         var lines: [String] = []
-        asker.chose(.wait, pointer: true)
-        // The second click of a double click on Wait.
-        if asker.chose(.cancelAndQuit, pointer: true) || cancels > 0 { lines.append("UNGUARDED quit: a click on Cancel Backup and Quit straight after Wait counted") }
+        asker.chose(.wait)
+        // A second press straight after Wait, as a key press or VoiceOver press arrives: no mouse event to go by.
+        let fromPointer = [NSEvent.EventType.leftMouseDown, .leftMouseUp].contains(NSApp.currentEvent?.type)
+        if fromPointer { lines.append("NOT A KEY quit: the press after Wait was made during a mouse event") }
+        if asker.chose(.cancelAndQuit) || cancels > 0 { lines.append("UNGUARDED quit: a key or VoiceOver press on Cancel Backup and Quit straight after Wait counted") }
         // Laid out at once, before the window is fitted to its new content; just after it is fitted; and a while later.
         for (moment, delay) in [("before the fit", 0.0), ("at once", 0.15), ("later", 1.5)] {
             if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
@@ -450,7 +452,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else { lines.append("GAP quit \(moment): Wait's place at \(words(wait)) wasn't kept") }
         }
         // Past the guard, a deliberate click counts.
-        if !asker.chose(.cancelAndQuit, pointer: true) || cancels != 1 { lines.append("STUCK quit: a click on Cancel Backup and Quit after the guard didn't count") }
+        if !asker.chose(.cancelAndQuit) || cancels != 1 { lines.append("STUCK quit: a press of Cancel Backup and Quit after the guard didn't count") }
         return lines
     }
 
