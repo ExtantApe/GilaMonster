@@ -127,6 +127,7 @@ import Foundation
     }
 
     await installGuardServerChecks()
+    await pluginMoveRollbackChecks()
 }
 
 /// A made-up stopped server: the guards hold against the real folder, and refusals write and delete nothing.
@@ -317,7 +318,7 @@ import Foundation
         var notVetted: String?
         do { _ = try c.applyOne(unvetted) } catch { notVetted = error.localizedDescription }
         check(notVetted?.contains("couldn't be confirmed as MadeUpQuarry's jar") == true, "apply won't archive a jar the restart check didn't read as this plugin's: \(notVetted ?? "nil")")
-        c.vettedReplaces[unvetted.id] = "not-these-bytes"
+        c.vettedReplaces[unvetted.id] = VettedJar(fileName: "MadeUpTrail-1.1.jar", sha1: "not-these-bytes")
         notVetted = nil
         do { _ = try c.applyOne(unvetted) } catch { notVetted = error.localizedDescription }
         check(notVetted != nil, "nor one whose bytes changed since it was read")

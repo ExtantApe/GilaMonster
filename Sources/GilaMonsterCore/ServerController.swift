@@ -188,9 +188,12 @@ public final class ServerController: Identifiable {
     private var startedStopWhileStarting = false
     private var sleepAssertion: NSObjectProtocol?
     private var pendingRestorePoint: BackupRecord?
-    /// For each queued plugin install the restart check passed, the sha1 of the jar it read as that plugin's. Apply
-    /// archives `replaces` only when it still holds those bytes (K919 review).
-    var vettedReplaces: [UUID: String] = [:]
+    /// For each queued plugin install the restart check passed, the jar it read as that plugin's: its name and sha1.
+    /// Apply archives `replaces` only when it's that name, and the file it moved holds those bytes (K919, K1003).
+    var vettedReplaces: [UUID: VettedJar] = [:]
+    /// For the checks only: called before each move in or out of the plugins folder, so a check can make one fail, or
+    /// change a file just before it moves, in its own temp folder. Nothing sets it outside them (K1003).
+    var pluginMoveFault: ((_ from: URL, _ to: URL) throws -> Void)?
 
     public static let consoleLimit = 5000
     /// Only turned off by tests that run a stand-in jar rather than Minecraft.
@@ -1205,16 +1208,34 @@ public final class ServerController: Identifiable {
                                                      folder: paths.plugins, plugins: plugins) {
                 throw AppError(why)
             }
+            var archivedOld: (archived: URL, original: URL)?
             if let replaces, FileOps.exists(paths.plugins.appendingPathComponent(replaces)) {
-                // Only the jar the restart check read as this plugin's is archived: the same bytes, or nothing moves.
+                // Only the jar the restart check read as this plugin's is archived: the same name and bytes, or nothing moves.
                 let old = paths.plugins.appendingPathComponent(replaces)
-                guard let vetted = vettedReplaces[change.id], let now = try? Hashing.digests(of: old).sha1, now == vetted else {
+                guard let vetted = vettedReplaces[change.id], vetted.fileName == replaces,
+                      let now = try? Hashing.digests(of: old).sha1, now == vetted.sha1 else {
                     throw AppError("\(name) wasn't installed: \(replaces) in the plugins folder couldn't be confirmed as \(name)'s jar, so nothing was changed.")
                 }
-                try archivePlugin(replaces)
+                let archived = try archivePlugin(replaces)
+                // Read again from the file that moved: the name could have been given other bytes between the read
+                // above and the move, and only the jar that was vetted may be replaced (K1003).
+                guard (try? Hashing.digests(of: archived).sha1) == vetted.sha1 else {
+                    let failure = "\(name) wasn't installed: \(replaces) changed while it was being archived."
+                    try putBackPlugin(archived, to: old, after: failure)
+                    throw AppError("\(name) wasn't installed: \(replaces) changed while it was being archived, so it was put back and nothing was changed.")
+                }
+                archivedOld = (archived, old)
             }
             let installed = paths.plugins.appendingPathComponent(finalName)
-            try FileOps.moveNew(staged, to: installed)
+            do {
+                try movePluginFile(staged, to: installed)
+            } catch {
+                // The old jar is already archived: it goes back, so the plugin is never left without one (K1003).
+                guard let archivedOld else { throw error }
+                let failure = Self.sentence("\(name) wasn't installed: \(error.localizedDescription)")
+                try putBackPlugin(archivedOld.archived, to: archivedOld.original, after: failure)
+                throw AppError("\(failure) Its old jar was put back as \(archivedOld.original.lastPathComponent), so nothing was changed.")
+            }
             var record = records[name.lowercased()] ?? PluginRecord()
             record.installedUpstreamID = upstreamID ?? record.installedUpstreamID
             record.available = nil
@@ -1237,7 +1258,8 @@ public final class ServerController: Identifiable {
             let source = paths.plugins.appendingPathComponent(fileName)
             guard FileOps.exists(source) else { return nil }
             let target = enable ? source.deletingPathExtension() : source.appendingPathExtension("disabled")
-            try FileOps.move(source, to: target)
+            // Never over another file: a jar and its switched-off copy can both be there (K1003).
+            try movePluginFile(source, to: target)
             return nil
         }
     }
@@ -1850,7 +1872,7 @@ public final class ServerController: Identifiable {
                 refuse(change, name, "\(name)'s jar in the plugins folder couldn't be read, so its waiting update wasn't installed.", clearOffer: false)
                 continue
             }
-            vettedReplaces[change.id] = sha
+            vettedReplaces[change.id] = VettedJar(fileName: current.fileName, sha1: sha)
             let stagedVersion = stagedJar?.version ?? ""
             if let why = PluginVersions.refusal(stagedVersion, installed: current.version, name: current.name) {
                 refuse(change, name, why, clearOffer: true)
@@ -1927,10 +1949,35 @@ public final class ServerController: Identifiable {
 
     /// Moves a jar from the plugins folder into the archive under a name not used there yet, so an older archived
     /// copy of the same name is kept (K919 review).
-    func archivePlugin(_ fileName: String) throws {
+    /// Returns where the jar went.
+    @discardableResult
+    func archivePlugin(_ fileName: String) throws -> URL {
         try FileManager.default.createDirectory(at: paths.pluginArchive, withIntermediateDirectories: true)
         let name = FileOps.freeName(fileName, in: paths.pluginArchive)
-        try FileOps.moveNew(paths.plugins.appendingPathComponent(fileName), to: paths.pluginArchive.appendingPathComponent(name))
+        let archived = paths.pluginArchive.appendingPathComponent(name)
+        try movePluginFile(paths.plugins.appendingPathComponent(fileName), to: archived)
+        return archived
+    }
+
+    /// Ends a message with a full stop when it hasn't one, so a second sentence can follow it.
+    static func sentence(_ text: String) -> String {
+        text.hasSuffix(".") || text.hasSuffix("?") || text.hasSuffix("!") ? text : text + "."
+    }
+
+    /// Every move in or out of the plugins folder: never over another file (K919, K1003).
+    func movePluginFile(_ from: URL, to: URL) throws {
+        try pluginMoveFault?(from, to)
+        try FileOps.moveNew(from, to: to)
+    }
+
+    /// Puts a jar that was just archived back where it was, never over anything. When it can't, the error says the
+    /// first failure, why the jar couldn't go back, and where it's kept, so nothing is lost silently (K1003).
+    private func putBackPlugin(_ archived: URL, to original: URL, after failure: String) throws {
+        do {
+            try movePluginFile(archived, to: original)
+        } catch {
+            throw AppError("\(failure) Its old jar couldn't be put back as \(original.lastPathComponent) either (\(error.localizedDescription)), so it's kept in the plugin archive as \(archived.lastPathComponent). Restore it from the archive before starting the server.")
+        }
     }
 
     public var archivedPlugins: [String] {
@@ -1941,12 +1988,29 @@ public final class ServerController: Identifiable {
         guard state.canStart else { throw AppError("Stop the server first.") }
         try beginBusy("Restoring a plugin")
         defer { endBusy() }
-        let archived = paths.pluginArchive.appendingPathComponent(fileName)
-        guard let descriptor = await PluginYAML.read(jar: archived) else { throw AppError("That jar can't be read.") }
-        if let current = plugins.first(where: { $0.key == descriptor.name.lowercased() }) {
-            try archivePlugin(current.fileName)
+        guard let archived = FileOps.child(fileName, of: paths.pluginArchive), let target = FileOps.child(fileName, of: paths.plugins) else {
+            throw AppError("That isn't a jar name.")
         }
-        try FileOps.moveNew(archived, to: paths.plugins.appendingPathComponent(fileName))
+        guard let descriptor = await PluginYAML.read(jar: archived) else { throw AppError("That jar can't be read.") }
+        var replaced: (archived: URL, original: URL)?
+        if let current = plugins.first(where: { $0.key == descriptor.name.lowercased() }),
+           let original = FileOps.child(current.fileName, of: paths.plugins) {
+            replaced = (try archivePlugin(current.fileName), original)
+        }
+        do {
+            try movePluginFile(archived, to: target)
+        } catch {
+            // The jar in use was archived to make room: it goes back, so the plugin isn't left without one (K1003).
+            guard let replaced else { throw error }
+            let failure = Self.sentence("\(fileName) wasn't restored: \(error.localizedDescription)")
+            do {
+                try putBackPlugin(replaced.archived, to: replaced.original, after: failure)
+            } catch {
+                await refreshPlugins()
+                throw error
+            }
+            throw AppError("\(failure) \(descriptor.name)'s jar was put back as \(replaced.original.lastPathComponent), so nothing was changed.")
+        }
         records[descriptor.name.lowercased()]?.available = nil
         await refreshPlugins()
     }

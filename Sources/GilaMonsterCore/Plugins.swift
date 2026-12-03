@@ -424,7 +424,7 @@ public struct PluginRecord: Codable, Equatable, Sendable {
 
 public enum PluginSources {
     /// For the checks: answers a source check from made-up data instead of the network. Nothing sets it outside them.
-    nonisolated(unsafe) public static var checkOverride: ((PluginSource) async throws -> SourceCheck)?
+    nonisolated(unsafe) static var checkOverride: ((PluginSource) async throws -> SourceCheck)?
 
     public static func check(_ source: PluginSource, mc: GameVersion?, flavor: Flavor) async throws -> SourceCheck {
         if let checkOverride { return try await checkOverride(source) }

@@ -1,5 +1,11 @@
 import Foundation
 
+/// The jar the restart check read as a queued update's plugin: the name it had and its bytes (K919, K1003).
+struct VettedJar: Equatable, Sendable {
+    let fileName: String
+    let sha1: String
+}
+
 /// A change waiting for the server to stop. Files wait in `.gilamonster/staged`, never in the live folder.
 public struct PendingChange: Codable, Identifiable, Equatable, Sendable {
     public enum Kind: Codable, Equatable, Sendable {

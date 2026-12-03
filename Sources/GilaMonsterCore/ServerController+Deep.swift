@@ -159,6 +159,34 @@ extension ServerController {
         }
     }
 
+    /// Turns off, in a test copy, the plugins that reach outside or share the real server's database. One that can't
+    /// be turned off stops the copy before it starts, and the error says which, so it never runs live from a copy (K1003).
+    func switchOffOutwardPlugins(in copyPaths: ServerPaths, report: inout TrialReport) async throws {
+        func switchOff(_ plugin: InstalledPlugin) throws {
+            do {
+                guard let jar = FileOps.child(plugin.fileName, of: copyPaths.plugins) else { throw AppError("its file name can't be used") }
+                let off = jar.appendingPathExtension("disabled")
+                try pluginMoveFault?(jar, off)
+                try FileOps.move(jar, to: off)
+            } catch {
+                throw AppError("\(plugin.name) couldn't be switched off in the test copy, so the test copy was stopped before it started. \(Self.sentence(error.localizedDescription))")
+            }
+        }
+        for plugin in await PluginScanner.scan(copyPaths) where plugin.enabled && Trial.disabledInCopies.contains(plugin.key) {
+            try switchOff(plugin)
+            report.notes.append("\(plugin.name) is off in the copy, so it can't reach anything outside.")
+        }
+        // A plugin on an outside database would share it with the real server, and could change or migrate it from
+        // the copy (K158 audit). It's turned off in the copy instead.
+        let shared = Set(Trial.databasePlugins(copyPaths).map { $0.lowercased() })
+        if !shared.isEmpty {
+            for plugin in await PluginScanner.scan(copyPaths) where plugin.enabled && (shared.contains(plugin.key) || shared.contains(plugin.name.lowercased())) {
+                try switchOff(plugin)
+                report.notes.append("\(plugin.name) uses an outside database that the real server also uses, so it's off in the copy.")
+            }
+        }
+    }
+
     /// Gives a copy its own identity, port and data, so it can't be mistaken for the real thing.
     private func prepareCopy(_ copy: URL, report: inout TrialReport) async throws -> ServerController {
         let copyPaths = ServerPaths(root: copy)
@@ -174,21 +202,7 @@ extension ServerController {
         doc.set("management-server-enabled", "false")
         doc.set("motd", "Test copy of \(displayName)")
         try FileOps.writeAtomic(doc.text, to: copyPaths.properties)
-        for plugin in await PluginScanner.scan(copyPaths) where plugin.enabled && Trial.disabledInCopies.contains(plugin.key) {
-            let jar = copyPaths.plugins.appendingPathComponent(plugin.fileName)
-            try? FileOps.move(jar, to: jar.appendingPathExtension("disabled"))
-            report.notes.append("\(plugin.name) is off in the copy, so it can't reach anything outside.")
-        }
-        // A plugin on an outside database would share it with the real server, and could change or migrate it from
-        // the copy (K158 audit). It's turned off in the copy instead.
-        let shared = Set(Trial.databasePlugins(copyPaths).map { $0.lowercased() })
-        if !shared.isEmpty {
-            for plugin in await PluginScanner.scan(copyPaths) where plugin.enabled && (shared.contains(plugin.key) || shared.contains(plugin.name.lowercased())) {
-                let jar = copyPaths.plugins.appendingPathComponent(plugin.fileName)
-                try? FileOps.move(jar, to: jar.appendingPathExtension("disabled"))
-                report.notes.append("\(plugin.name) uses an outside database that the real server also uses, so it's off in the copy.")
-            }
-        }
+        try await switchOffOutwardPlugins(in: copyPaths, report: &report)
 
         var p = profile
         p.id = UUID()
