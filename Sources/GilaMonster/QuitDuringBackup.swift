@@ -34,6 +34,9 @@ extension QuitReason {
     /// A test copy is being made of a server (K935).
     var testCopy = false
     var waiting = false
+    /// Why the last press was ignored, shown above the buttons until the next press (K903 review): the announcement
+    /// alone reaches only VoiceOver, so a keyboard user who sees the screen saw nothing happen.
+    var refusal: String?
     var now = Date()
     init(reason: QuitReason, progress: [BackupProgress] = []) { self.reason = reason; self.progress = progress }
 }
@@ -85,7 +88,7 @@ struct QuitDuringBackupView: View {
                     .foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             }
             if state.waiting {
-                Text("GilaMonster quits as soon as it's done. Running servers are stopped with a save first.")
+                Text(QuitButtons.waiting(backups: !state.progress.isEmpty, testCopy: state.testCopy, reason: state.reason))
                     .foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
             } else if state.progress.isEmpty, state.testCopy {
                 Text("Quitting now would stop it part way. Wait to finish it, then quit. Or cancel it. Either way, running servers are stopped with a save.")
@@ -104,6 +107,11 @@ struct QuitDuringBackupView: View {
             // The words, kinds and keys come from QuitButtons in GilaMonsterCore, where the check holds them (K903
             // review): Cancel and Quit is destructive and has no key, so it is never the default; Return presses Wait,
             // and Escape presses Keep Using.
+            // A refused press says why on screen as well as out loud. It sits above the buttons, not under them:
+            // the panel keeps its bottom edge when it grows, so a line here never moves a button under the pointer.
+            if let refusal = state.refusal {
+                Label(refusal, systemImage: "exclamationmark.circle").foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
+            }
             WrapRow(trailing: true) {
                 quitButton(QuitButtons.keepUsing, .keepUsing).modifier(reported(.keepUsing)).modifier(measured(.keepUsing))
                     .focused($focus, equals: .keepUsing).accessibilityFocused($voiceOver, equals: .keepUsing)
@@ -287,21 +295,23 @@ private final class QuitPanel: NSPanel {
     /// Answers a button. Says whether the press counted: a press of Cancel Backup and Quit or Keep Using in the moment
     /// after Wait was clicked is ignored, so a double click, a second key press or a second VoiceOver press on Wait can
     /// never cancel the backup or drop the quit. Every press is held to the Allow prompt's 0.8 second guard, whatever it
-    /// came from, and an ignored one is said out loud.
+    /// came from, and an ignored one is said out loud and shown above the buttons.
     @discardableResult
     func chose(_ choice: QuitChoice) -> Bool {
+        state.refusal = nil
         switch choice {
         case .wait:
             if !state.waiting {
                 waitChosen = ProcessInfo.processInfo.systemUptime
                 // Said, as Cancel's refusal is, so a VoiceOver user hears what Wait did (K903 review).
-                Announcer.say(QuitButtons.waitChosen(backups: !state.progress.isEmpty, testCopy: state.testCopy), force: true)
+                // Urgent, so the focus moving to Keep Using straight after doesn't cut it off.
+                Announcer.say(QuitButtons.waitChosen(backups: !state.progress.isEmpty, testCopy: state.testCopy, reason: state.reason), urgent: true, force: true)
             }
             state.waiting = true
             DispatchQueue.main.async { [weak self] in self?.fit() }   // after this layout pass, not during it
         case .cancelAndQuit:
             guard SessionAskPlacement.acceptsAnyPress(sinceChange: ProcessInfo.processInfo.systemUptime - waitChosen) else {
-                Announcer.say(QuitButtons.cancelIgnored(testCopyOnly: state.progress.isEmpty && state.testCopy), urgent: true, force: true)
+                refuse(QuitButtons.cancelIgnored(backups: !state.progress.isEmpty, testCopy: state.testCopy))
                 return false
             }
             cancelBackups()
@@ -310,12 +320,20 @@ private final class QuitPanel: NSPanel {
             // Focus moves to Keep Using after Wait, so a quick second press of Wait would land here and silently drop
             // the quit. It waits out the same guard, and says so (K903 review).
             guard SessionAskPlacement.acceptsAnyPress(sinceChange: ProcessInfo.processInfo.systemUptime - waitChosen) else {
-                Announcer.say(QuitButtons.keepUsingIgnored(backups: !state.progress.isEmpty, testCopy: state.testCopy), urgent: true, force: true)
+                refuse(QuitButtons.keepUsingIgnored(backups: !state.progress.isEmpty, testCopy: state.testCopy, reason: state.reason))
                 return false
             }
             finish(.keepUsing)
         }
         return true
+    }
+
+    /// An ignored press, said out loud and shown above the buttons until the next press. The panel grows upward to
+    /// fit it, keeping its bottom edge, so the buttons stay where they were.
+    private func refuse(_ why: String) {
+        Announcer.say(why, urgent: true, force: true)
+        state.refusal = why
+        DispatchQueue.main.async { [weak self] in self?.fit() }
     }
 
     #if DEBUG

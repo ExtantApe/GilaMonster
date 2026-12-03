@@ -42,19 +42,44 @@ public enum QuitButtons {
         }
     }
 
+    /// What Cancel and Quit stops, as its object: "the backup and the test copy" when both run (K903 review).
+    static func cancelled(backups: Bool, testCopy: Bool) -> String {
+        switch (backups, testCopy) {
+        case (true, true): "the backup and the test copy"
+        case (false, true): "the test copy"
+        default: "the backup"
+        }
+    }
+
+    /// What the Mac does once GilaMonster has quit, when the Mac asked it to quit.
+    static func then(_ reason: QuitReason) -> String {
+        switch reason {
+        case .user: ""
+        case .shutdown: ", and then the Mac shuts down"
+        case .restart: ", and then the Mac restarts"
+        case .logout: ", and then you're logged out"
+        }
+    }
+
+    /// The line shown once Wait is chosen, and the heart of what is said then.
+    public static func waiting(backups: Bool, testCopy: Bool, reason: QuitReason = .user) -> String {
+        "GilaMonster quits as soon as \(running(backups: backups, testCopy: testCopy)) done\(then(reason)). Running servers are stopped with a save first."
+    }
+
     /// Said once Wait is chosen, so a VoiceOver user hears what it did, as Cancel's refusal is heard.
-    public static func waitChosen(backups: Bool, testCopy: Bool) -> String {
-        "Wait, Then Quit chosen. GilaMonster quits as soon as \(running(backups: backups, testCopy: testCopy)) done. Running servers are stopped with a save first."
+    public static func waitChosen(backups: Bool, testCopy: Bool, reason: QuitReason = .user) -> String {
+        "Wait, Then Quit chosen. " + waiting(backups: backups, testCopy: testCopy, reason: reason)
     }
 
-    /// Said when a press of Cancel and Quit comes too soon after Wait, naming the button by its real label.
-    public static func cancelIgnored(testCopyOnly: Bool) -> String {
-        let label = cancel(testCopyOnly: testCopyOnly).label
-        return "Wait was just pressed, so that press was ignored. Press \(label) again to cancel the \(testCopyOnly ? "test copy" : "backup")."
+    /// Said, and shown in the panel, when a press of Cancel and Quit comes too soon after Wait, naming the button by
+    /// its real label and everything it would stop.
+    public static func cancelIgnored(backups: Bool, testCopy: Bool) -> String {
+        let label = cancel(testCopyOnly: !backups && testCopy).label
+        return "Wait was just pressed, so that press was ignored. Press \(label) again to cancel \(cancelled(backups: backups, testCopy: testCopy))."
     }
 
-    /// Said when a press of Keep Using comes too soon after Wait: the quit still goes ahead.
-    public static func keepUsingIgnored(backups: Bool, testCopy: Bool) -> String {
-        "Wait was just pressed, so that press was ignored, and GilaMonster still quits as soon as \(running(backups: backups, testCopy: testCopy)) done. Press \(keepUsing.label) again to stay open."
+    /// Said, and shown in the panel, when a press of Keep Using comes too soon after Wait: the quit still goes ahead.
+    public static func keepUsingIgnored(backups: Bool, testCopy: Bool, reason: QuitReason = .user) -> String {
+        "Wait was just pressed, so that press was ignored, and GilaMonster still quits as soon as \(running(backups: backups, testCopy: testCopy)) done\(then(reason)). Press \(keepUsing.label) again to stay open."
     }
 }
