@@ -28,7 +28,11 @@ public final class ServerProcess: @unchecked Sendable {
     static func environment(_ base: [String: String], copy: Bool) -> [String: String] {
         var env = base
         env["TERM"] = "dumb"
-        if copy { for name in copyDroppedEnvironment { env[name] = nil } }
+        if copy {
+            for name in copyDroppedEnvironment { env[name] = nil }
+            // The dynamic loader's settings could load a library into Java (K1009 third review).
+            for name in env.keys where name.hasPrefix("DYLD_") { env[name] = nil }
+        }
         return env
     }
 

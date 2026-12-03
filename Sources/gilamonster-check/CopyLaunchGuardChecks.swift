@@ -96,8 +96,52 @@ import Foundation
         equal(r.removed, [], "java \(args): kept")
         equal(r.kept, ArgumentString.split(args), "java \(args): kept as written")
     }
-    equal(CopyLaunchGuard.optionValue(["w", "world", "level-name"], in: { var l = LaunchConfig(); l.serverArgs = "--world a -w b --level-name=c"; return l }()), "c",
+    equal(CopyLaunchGuard.optionValue(["w", "world", "level-name"], in: { var l = LaunchConfig(); l.serverArgs = "--world a -w b --level-name=c"; return l }(), root: inside), "c",
           "the start command's last world option wins, in any of its forms")
+
+    section("Options are read the way the cleaner reads them, and -Xlog file names are checked (K1009 third review)")
+    // A value that looks like another option goes with its option, so it can't hide the world folder.
+    let hidden = server("--server-name -W --log-append x")
+    check(hidden.removed.contains("--server-name -W"), "an option whose value looks like another option is left out: \(hidden.removed)")
+    equal(CopyLaunchGuard.optionValue(["W", "universe", "world-dir", "world-container"],
+                                      in: { var l = LaunchConfig(); l.serverArgs = "--server-name -W --log-append x"; return l }(), root: inside), nil,
+          "and the world folder isn't read out of it")
+    equal(CopyLaunchGuard.optionValue(["b", "bukkit-settings"],
+                                      in: { var l = LaunchConfig(); l.serverArgs = "--server-name -b /made-up/bukkit.yml"; return l }(), root: inside), nil,
+          "nor the bukkit.yml path")
+    // Single quotes keep the double quotes in the argument, as the review wrote them.
+    for arg in ["-Xlog:gc:file=\"/made-up/real/world/level.dat\"", "-Xlog:gc:\"../made-up-real/x\"", "-Xlog:gc:file=\"logs/gc.log\""] {
+        equal(jvm("'\(arg)'").removed, [arg], "java \(arg): a quoted log file name is left out")
+    }
+    let logLink = inside.appendingPathComponent("log-link")
+    try? fm.createSymbolicLink(at: logLink, withDestinationURL: temp.appendingPathComponent("made-up-elsewhere", isDirectory: true))
+    equal(jvm("-Xlog:gc:file=log-link/new.log").removed, ["-Xlog:gc:file=log-link/new.log"], "a log file through a link that leaves the copy is left out")
+    equal(jvm("-Xlog:gc:log-link/new.log").removed, ["-Xlog:gc:log-link/new.log"], "with or without file=")
+    equal(jvm("-Xlog:gc:stdout").removed, [], "a log to the console is kept")
+    equal(jvm("-Xlog:gc*:file=logs/gc.log:time").removed, [], "a log file inside the copy is kept")
+
+    section("Paths are followed one part at a time (K1009 third review)")
+    equal(ServerController.staysInside("log-link/new-folder/new.txt", base: inside, root: inside), false,
+          "a path that doesn't exist yet, under a link that leaves the copy, is outside")
+    try? fm.createSymbolicLink(at: inside.appendingPathComponent("dangling"), withDestinationURL: temp.appendingPathComponent("made-up-missing/x"))
+    equal(ServerController.staysInside("dangling", base: inside, root: inside), false, "a link to nothing is refused")
+    equal(ServerController.staysInside("dangling/new.txt", base: inside, root: inside), false, "and so is a path under it")
+    try? fm.createSymbolicLink(at: inside.appendingPathComponent("dangling-in"), withDestinationURL: inside.appendingPathComponent("made-up-missing-inside"))
+    equal(ServerController.staysInside("dangling-in", base: inside, root: inside), false, "a link to nothing is refused even when it names a place inside")
+    equal(ServerController.staysInside("dangling-in/new.txt", base: inside, root: inside), false, "and so is a path under that one")
+    equal(ServerController.staysInside("new-folder/new.txt", base: inside, root: inside), true, "a new path inside the copy is inside")
+    let privateInside = URL(fileURLWithPath: PathWalk.real(inside.path) ?? inside.path, isDirectory: true)
+    equal(ServerController.resolvesInside(privateInside.appendingPathComponent("x"), root: inside), true,
+          "the copy's own path written through /private is inside")
+    equal(ServerController.resolvesInside(inside.appendingPathComponent("x"), root: privateInside), true, "and the other way round")
+    equal(jvm("-Duser.timezone=log-link/x").removed, ["-Duser.timezone=log-link/x"], "a known -D whose value is a path through a link that leaves the copy is left out")
+    equal(jvm("-Duser.timezone=America/Phoenix").removed, [], "and one that stays inside is kept")
+
+    section("A copy's jar must be a jar inside the copy (K1009 third review)")
+    equal(ServerController.copyJarProblem("paper.jar", root: inside), nil, "a jar in the copy is fine")
+    for name in ["-version", "../made-up-other.jar", "/made-up/paper.jar", "plugins/x.jar", "log-link"] {
+        check(ServerController.copyJarProblem(name, root: inside)?.contains("isn't a jar inside the copy") == true, "jar \(name) refuses")
+    }
 
     section("server.properties is read the way Java reads it (K1009 re-review)")
     func prop(_ key: String, _ text: String) -> String?? { try? JavaProperties.value(key, in: text) }
@@ -111,6 +155,10 @@ import Foundation
     check((try? JavaProperties.value("level-name", in: "level-name=\\u00zz\n")) == nil, "a broken \\u escape can't be read")
     equal(try? JavaProperties.pinned("a=1\nserver-ip=192.0.2.1\nb=2\nserver-ip\\\n =192.0.2.2\n", key: "server-ip", value: "127.0.0.1"),
           "a=1\nb=2\nserver-ip=127.0.0.1\n", "pinning removes every line for the key, continuations too, and adds one")
+    let afterBackslash = try? JavaProperties.pinned("a=1\\\n", key: "server-ip", value: "127.0.0.1")
+    equal(afterBackslash.flatMap { try? JavaProperties.value("server-ip", in: $0) }, "127.0.0.1",
+          "a pin after a last line ending in a backslash is still read as its own line")
+    equal(afterBackslash.flatMap { try? JavaProperties.value("a", in: $0) }, "1", "and the line before it keeps its value")
 
     section("bukkit.yml settings are read, or refused when GilaMonster can't be sure (K1009 re-review)")
     func bukkit(_ text: String) -> String {
@@ -132,9 +180,43 @@ import Foundation
         ("settings:\n  update-folder: \"x\\y\"\n", "an escape in quotes"),
         ("---\nsettings:\n  update-folder: x\n", "a document marker"),
         ("settings:\n  ? update-folder\n  : x\n", "a complex key"),
+        // The third review: forms SnakeYAML reads differently from a line reader.
+        ("settings:\n  \"update\\x2dfolder\": \"../../real/plugins\"\n", "an escaped key"),
+        ("settings:\n  \"world\\x2dcontainer\": \"../../real\"\n", "an escaped world-container key"),
+        ("\"setting\\x73\":\n  update-folder: ../../real/plugins\n", "an escaped section name"),
+        ("settings:\n  world-container: worlds\n    /../../real\n", "a plain value carried on to the next line"),
+        ("settings:\n  update-folder: up\n    /../../real\n", "an update folder carried on to the next line"),
+        ("settings:\n  update-folder: \"up\n    date\"\n", "a quoted value carried on to the next line"),
+        ("settings:\n\tupdate-folder: x\n", "a tab indent"),
+        ("settings:\n  update-folder: x\n settings-two: y\n", "a line at another indent"),
     ] {
         check(bukkit(text).hasPrefix("refused: "), "\(what) refuses: \(bukkit(text))")
     }
+    func worldContainer(_ text: String) -> String {
+        do { return try BukkitSettings.value(of: "world-container", in: text) ?? "unset" } catch let e as BukkitSettings.Ambiguous { return "refused: \(e.why)" } catch { return "error" }
+    }
+    check(worldContainer("settings:\n  \"world\\x2dcontainer\": \"../../real\"\n").hasPrefix("refused: "), "an escaped world-container key refuses when world-container is asked for")
+    check(worldContainer("settings:\n  world-container: worlds\n    /../../real\n").hasPrefix("refused: "), "a carried-on world-container refuses")
+    equal(bukkit("settings:\n  update-folder: waiting\t# a note\n"), "waiting", "a tab before a comment is a comment")
+    equal(bukkit("settings: # the main settings\n  update-folder: waiting\n"), "waiting", "a comment after settings: is fine")
+    equal(bukkit("\u{FEFF}settings:\n  update-folder: waiting\n"), "waiting", "a leading byte-order mark is skipped")
+
+    section("A copy's bukkit.yml is rewritten with its folders pinned (K1009 third review)")
+    func pin(_ text: String, _ wc: String?) -> String? { (try? BukkitSettings.parse(text)).map { BukkitSettings.pinned($0, worldContainer: wc) } }
+    let pinnedOnce = pin("settings:\n  allow-end: true\n  update-folder: ../../made-up-elsewhere\n  world-container: old\nother:\n  x: 1\n", "worlds")
+    equal(pinnedOnce.flatMap { try? BukkitSettings.value(of: "update-folder", in: $0) }, "update", "update-folder is pinned to update")
+    equal(pinnedOnce.flatMap { try? BukkitSettings.value(of: "world-container", in: $0) }, "worlds", "world-container is written as checked")
+    equal(pinnedOnce.flatMap { try? BukkitSettings.value(of: "allow-end", in: $0) }, "true", "other settings are kept")
+    check(pinnedOnce?.contains("other:\n  x: 1") == true, "and so are other sections")
+    equal(pinnedOnce.flatMap { pin($0, "worlds") }, pinnedOnce, "pinning twice changes nothing")
+    let pinnedEmpty = pin("other:\n  x: 1\n", nil)
+    equal(pinnedEmpty.flatMap { try? BukkitSettings.value(of: "update-folder", in: $0) }, "update", "a file without settings gets a settings section")
+    check(pinnedEmpty?.contains("world-container") == false, "and no world-container")
+    // `{}` is an empty map: it's rewritten as a plain settings section, without the braces.
+    equal(pin("# made-up\n{}\n", nil), "# made-up\n\nsettings:\n  update-folder: update\n", "a file that is only {} gets a settings section in its place")
+    check((try? BukkitSettings.parse("{}\nsettings:\n  a: 1\n")) == nil, "but {} with anything else is still refused")
+    equal(pin("settings:\n  world-container: x\n", "it's here")
+            .flatMap { try? BukkitSettings.value(of: "world-container", in: $0) }, "it's here", "a quote in world-container is written safely")
 
     section("A copy starts without Java's option settings from the environment (K1009 re-review)")
     let base = ["JAVA_TOOL_OPTIONS": "-javaagent:/made-up/a.jar", "JDK_JAVA_OPTIONS": "-Dx=y", "_JAVA_OPTIONS": "-Dz=1", "CLASSPATH": "/made-up/lib", "HOME": "/made-up/home"]
@@ -142,6 +224,8 @@ import Foundation
     check(ServerProcess.copyDroppedEnvironment.allSatisfy { copyEnv[$0] == nil }, "a copy's Java gets none of them: \(copyEnv)")
     check(copyEnv["HOME"] == "/made-up/home" && copyEnv["TERM"] == "dumb", "and keeps the rest")
     equal(ServerProcess.environment(base, copy: false)["JAVA_TOOL_OPTIONS"], "-javaagent:/made-up/a.jar", "the real server's start is left as it was")
+    let dyld = ServerProcess.environment(["DYLD_INSERT_LIBRARIES": "/made-up/x.dylib", "DYLD_LIBRARY_PATH": "/made-up/lib", "HOME": "/made-up/home"], copy: true)
+    check(dyld["DYLD_INSERT_LIBRARIES"] == nil && dyld["DYLD_LIBRARY_PATH"] == nil && dyld["HOME"] == "/made-up/home", "a copy's Java gets no DYLD_ settings: \(dyld)")
 
     section("A copy only starts a program named java (K1009 re-review)")
     let javaHome = temp.appendingPathComponent("made-up-jdk/bin", isDirectory: true)
@@ -402,9 +486,11 @@ import Foundation
     await direct.refreshPlugins()
     launches = []
     await direct.start()
-    check(direct.blockers.first?.title.contains("sets the plugin update folder to \"../../made-up-update-elsewhere\", outside the plugins folder") == true,
-          "an update folder outside the plugins folder refuses the start: \(direct.blockers.map(\.title))")
-    equal(launches.count, 0, "and nothing started")
+    // Since the third review the copy's bukkit.yml is rewritten with update-folder pinned, so this one starts.
+    equal(direct.blockers.map(\.title), [], "an update folder outside the plugins folder is pinned back inside, and the copy starts")
+    equal(launches.count, 1, "once")
+    equal((try? String(contentsOf: direct.paths.root.appendingPathComponent("bukkit.yml"), encoding: .utf8)).flatMap { try? BukkitSettings.value(of: "update-folder", in: $0) },
+          "update", "its bukkit.yml now says update-folder: update")
     equal(names(elsewhere), ["DiscordSRV.jar"], "and nothing outside the copy was touched")
     await waitStopped(direct)
 
@@ -416,8 +502,10 @@ import Foundation
     await direct.refreshPlugins()
     launches = []
     await direct.start()
-    equal(direct.blockers.map(\.title), [], "a renamed update folder inside plugins is fine")
-    equal(names(renamed), ["DiscordSRV.jar.disabled"], "and what's waiting there is checked too")
+    equal(direct.blockers.map(\.title), [], "a renamed update folder inside plugins starts")
+    equal((try? String(contentsOf: direct.paths.root.appendingPathComponent("bukkit.yml"), encoding: .utf8)).flatMap { try? BukkitSettings.value(of: "update-folder", in: $0) },
+          "update", "with update-folder pinned back to update, so Paper never reads the renamed folder")
+    equal(names(renamed), ["DiscordSRV.jar"], "and what's in the renamed folder is left as it was")
     await waitStopped(direct)
 
     section("A plugins folder that can't be read refuses the start (K1009 review)")
@@ -476,6 +564,62 @@ import Foundation
           "and its Java saw none of the environment's Java options")
     await waitStopped(direct)
 
+    section("A marked copy opened again from disk gets every copy check (K1009 third review)")
+    let copiesFolder = temp.appendingPathComponent("servers/\(DrillCopies.usualFolderName)", isDirectory: true)
+    let markedTrial = copiesFolder.appendingPathComponent(TrialCopies.newName(TrialCopies.trialPrefix, forServer: URL(fileURLWithPath: "/made-up/survival")), isDirectory: true)
+    let unmarkedTrial = copiesFolder.appendingPathComponent(TrialCopies.newName(TrialCopies.trialPrefix, forServer: URL(fileURLWithPath: "/made-up/creative")), isDirectory: true)
+    for folder in [markedTrial, unmarkedTrial] {
+        try? FileOps.ensureDir(folder)
+        try? JSONStore.save(ServerProfile(), to: ServerPaths(root: folder).profile)
+    }
+    write("", TrialCopies.markURL(markedTrial))
+    equal(ServerController.open(root: markedTrial)?.isTrialCopy, true, "a marked test copy is opened as a copy")
+    equal(ServerController.open(root: unmarkedTrial)?.isTrialCopy, false, "a folder without the mark isn't")
+    try? fm.removeItem(at: copiesFolder)
+
+    section("A copy's recommended flags and jar go through the same checks (K1009 third review)")
+    let savedPreset = direct.profile.launch.preset, savedFlags = direct.profile.software.recommendedFlags, savedJar = direct.profile.software.jarName
+    clear(direct)
+    jar(direct.paths.plugins, "MadeUpFarm.jar")
+    direct.profile.launch.preset = .recommended
+    direct.profile.software.recommendedFlags = ["-XX:+UseG1GC", "-javaagent:/made-up/agent.jar"]
+    await direct.refreshPlugins()
+    launches = []
+    await direct.start()
+    check(direct.blockers.first?.title.contains("-javaagent:/made-up/agent.jar") == true, "a recommended flag the allow-list leaves out refuses the start: \(direct.blockers.map(\.title))")
+    equal(launches.count, 0, "and nothing started")
+    await waitStopped(direct)
+    direct.profile.software.recommendedFlags = savedFlags
+    direct.profile.launch.preset = savedPreset
+    // Each file is there, so the missing-jar check passes and this check is the one that refuses.
+    for name in ["-version", "../made-up-other.jar"] {
+        clear(direct)
+        jar(direct.paths.plugins, "MadeUpFarm.jar")
+        write("made up\n", direct.paths.root.appendingPathComponent(name))
+        direct.profile.software.jarName = name
+        await direct.refreshPlugins()
+        launches = []
+        await direct.start()
+        check(direct.blockers.first?.title.contains("isn't a jar inside the copy") == true, "a jar named \(name) refuses the start: \(direct.blockers.map(\.title))")
+        equal(launches.count, 0, "\(name): nothing started")
+        await waitStopped(direct)
+        try? fm.removeItem(at: direct.paths.root.appendingPathComponent(name))
+    }
+    direct.profile.software.jarName = savedJar
+
+    section("A bukkit.yml that can't be checked is left as it was (K1009 third review)")
+    clear(direct)
+    jar(direct.paths.plugins, "MadeUpFarm.jar")
+    let refusedText = "settings:\n  world-container: worlds\n    /../../made-up-real\n"
+    write(refusedText, direct.paths.root.appendingPathComponent("bukkit.yml"))
+    await direct.refreshPlugins()
+    launches = []
+    await direct.start()
+    check(direct.blockers.first?.title.contains("can't be checked, because") == true, "it refuses the start: \(direct.blockers.map(\.title))")
+    equal(try? String(contentsOf: direct.paths.root.appendingPathComponent("bukkit.yml"), encoding: .utf8), refusedText, "and the file is untouched")
+    await waitStopped(direct)
+    try? fm.removeItem(at: direct.paths.root.appendingPathComponent("bukkit.yml"))
+
     section("A copy whose worlds would be outside it doesn't start (K1009 re-review)")
     let realWorlds = temp.appendingPathComponent("servers/made-up-real-worlds", isDirectory: true)
     try? FileOps.ensureDir(realWorlds.appendingPathComponent("world"))
@@ -491,7 +635,9 @@ import Foundation
         (properties, "settings:\n  world-container: \(realWorlds.path)\n", "", "world folder is set to \"\(realWorlds.path)\", outside the copy", "an absolute world-container"),
         (properties, "settings:\n  world-container: ../made-up-real-worlds\n", "", "world folder is set to \"../made-up-real-worlds\", outside the copy", "a world-container with .."),
         (properties, "settings:\n  world-container: worlds-link\n", "", "world folder is set to \"worlds-link\", outside the copy", "a world-container through a link"),
-        (properties, "settings: {world-container: /made-up}\n", "", "can't be read for its world folder, because", "a world-container GilaMonster can't read"),
+        (properties, "settings: {world-container: /made-up}\n", "", "can't be checked, because", "a world-container GilaMonster can't read"),
+        (properties, "settings:\n  world-container: worlds\n    /../../made-up-real-worlds\n", "", "can't be checked, because", "a world-container carried onto the next line"),
+        (properties, "settings:\n  \"world\\x2dcontainer\": \"../made-up-real-worlds\"\n", "", "can't be checked, because", "an escaped world-container key"),
         // The start command guard is first to see this one.
         (properties, nil, "--world=world-link", "start command has --world=world-link (it points outside", "a --world through a link"),
     ] as [(String, String?, String, String, String)] {
@@ -518,9 +664,12 @@ import Foundation
     let outsidePlugins = temp.appendingPathComponent("servers/made-up-real-plugins", isDirectory: true)
     for (bukkitText, expect, what) in [
         // The world folder check reads the same file first, and refuses for the same reason.
-        ("settings: {update-folder: ../../made-up-real-plugins}\n", "because its settings section is written on one line", "flow style"),
-        ("settings:\n  {update-folder: ../../made-up-real-plugins}\n", "can't be read for its plugin update folder, because update-folder appears in a form", "the key in braces"),
-        ("settings:\n  \"update-folder\": /made-up/update\n", "sets the plugin update folder to \"/made-up/update\", outside the plugins folder", "a quoted key"),
+        ("settings: {update-folder: ../../made-up-real-plugins}\n", "can't be checked, because its settings section is written on one line", "flow style"),
+        ("settings:\n  {update-folder: ../../made-up-real-plugins}\n", "can't be checked, because", "the key in braces"),
+        // The third review's three forms that SnakeYAML reads differently from a line reader.
+        ("settings:\n  \"update\\x2dfolder\": \"../../made-up-real-plugins\"\n", "can't be checked, because", "an escaped key"),
+        ("\"setting\\x73\":\n  update-folder: ../../made-up-real-plugins\n", "can't be checked, because", "an escaped section name"),
+        ("settings:\n  update-folder: up\n    /../../made-up-real-plugins\n", "can't be checked, because", "a value carried onto the next line"),
     ] {
         clear(direct)
         jar(direct.paths.plugins, "MadeUpFarm.jar")

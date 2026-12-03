@@ -232,6 +232,9 @@ public final class ServerController: Identifiable {
         }
         // The Lab is disposable, so it skips restore points, schedules and analytics.
         controller.isTrialCopy = LabFiles.isLab(root: root, profile: profile)
+            // A copy GilaMonster made and marked, opened again from disk, gets every copy check (K1009 third review).
+            || TrialCopies.markedFolder(holding: root) != nil || DrillCopies.isMarkedCopy(root)
+            || DrillCopies.isMarkedCopy(root.deletingLastPathComponent())
         // A backup cut short by a quit or crash leaves its partial file; clear it before anything counts space.
         controller.sweepLeftoverPartials()
         return controller

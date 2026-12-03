@@ -286,6 +286,21 @@ extension ServerController {
         return "\(names) \(still.count == 1 ? "is" : "are") still on in the test copy and could reach outside it, so the test copy was stopped before it started."
     }
 
+    /// The recommended flags a copy would start with that the Java allow-list leaves out. Empty when they aren't used.
+    func recommendedFlagsLeftOut() -> [CopyLaunchGuard.Removed] {
+        guard profile.launch.preset == .recommended, !profile.software.recommendedFlags.isEmpty else { return [] }
+        return CopyLaunchGuard.jvm(profile.software.recommendedFlags, root: paths.root).removed
+    }
+
+    /// Why a copy's server jar can't be started, or nil. It must be a plain file name inside the copy (K1009 third
+    /// review).
+    static func copyJarProblem(_ jarName: String, root: URL) -> String? {
+        guard !jarName.hasPrefix("-"), !jarName.contains("/"), staysInside(jarName, base: root, root: root) else {
+            return "The test copy is set to start \(jarName), which isn't a jar inside the copy, so the test copy was stopped before it started."
+        }
+        return nil
+    }
+
     /// Names what a copy's start command still has that a copy can't start with, and why (K1009 review).
     static func launchRefusal(_ removed: [CopyLaunchGuard.Removed]) -> String {
         let what = removed.map { "\($0.text) (\($0.reason))" }.joined(separator: "; ")
@@ -327,13 +342,19 @@ extension ServerController {
             appendWrapper(message, level: .warn)
             return Blocker(kind: .other, title: message, detail: "Nothing in the copy was started.")
         }
-        let unsafe = CopyLaunchGuard.clean(profile.launch, root: paths.root).removed
+        let unsafe = CopyLaunchGuard.clean(profile.launch, root: paths.root).removed + recommendedFlagsLeftOut()
         if !unsafe.isEmpty { return refuse(Self.launchRefusal(unsafe)) }
+        if let problem = Self.copyJarProblem(profile.software.jarName, root: paths.root) { return refuse(problem) }
         if let problem = Self.copyJavaProblem(resolvedJava()?.path) { return refuse(problem) }
+        do {
+            try Self.pinCopyAddress(paths)
+            try Self.pinCopySettings(paths, launch: profile.launch)
+        } catch {
+            return refuse(error.localizedDescription)
+        }
         if let problem = Self.copyWorldsProblem(paths, launch: profile.launch) { return refuse(problem) }
         var report = TrialReport()
         do {
-            try Self.pinCopyAddress(paths)
             try await switchOffOutwardPlugins(in: paths, launch: profile.launch, report: &report)
             for line in report.notes { appendWrapper("Before starting: \(line)", level: .info) }
             let still = try await outwardPluginsOn(in: paths, launch: profile.launch)
@@ -365,15 +386,22 @@ extension ServerController {
         // The server's start command can name another plugins folder, worlds elsewhere or its own port. A copy keeps
         // only what stays inside it, and the report names what was left out (K1009 review).
         let (launch, leftOut) = CopyLaunchGuard.clean(profile.launch, root: copy)
-        for item in leftOut {
+        // The recommended flags join the start command too, so they go through the same list (K1009 third review).
+        let flagsLeftOut = recommendedFlagsLeftOut()
+        for item in leftOut + flagsLeftOut {
             let line = "\(item.text) was left out of the copy's start command, because \(item.reason)."
             if !report.notes.contains(line) { report.notes.append(line) }
         }
+        // Paper takes plugin updates only from plugins/update in the copy, and keeps worlds where they were checked.
+        try Self.pinCopySettings(copyPaths, launch: launch)
         try await switchOffOutwardPlugins(in: copyPaths, launch: launch, report: &report)
 
         var p = profile
         p.id = UUID()
         p.launch = launch
+        if !flagsLeftOut.isEmpty {
+            p.software.recommendedFlags = CopyLaunchGuard.jvm(profile.software.recommendedFlags, root: copy).kept
+        }
         // A copy of the Lab is a copy like any other, so it gets every copy check (K1009 review).
         p.isLab = false
         p.name = "Test copy of \(displayName)"
