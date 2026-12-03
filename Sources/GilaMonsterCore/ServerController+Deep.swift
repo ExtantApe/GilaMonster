@@ -122,6 +122,9 @@ extension ServerController {
                 try await work(child)
             }
             if let held = child.pending.compactMap(\.conflict).first { throw AppError(held) }
+            // The change can turn a switched-off plugin back on or add a new one, so the copy is checked again
+            // before it starts, and doesn't start unless every plugin that reaches outside is off (K1007).
+            try await keepOutwardPluginsOff(in: child, report: &report)
 
             trialPhase = .booting
             let started = Date()
@@ -161,20 +164,21 @@ extension ServerController {
 
     /// Turns off, in a test copy, the plugins that reach outside or share the real server's database. One that can't
     /// be turned off stops the copy before it starts, and the error says which, so it never runs live from a copy (K1003).
+    /// The move never replaces a file: if a switched-off jar of the same name is already there, the copy stops (K1007).
     func switchOffOutwardPlugins(in copyPaths: ServerPaths, report: inout TrialReport) async throws {
         func switchOff(_ plugin: InstalledPlugin) throws {
             do {
                 guard let jar = FileOps.child(plugin.fileName, of: copyPaths.plugins) else { throw AppError("its file name can't be used") }
-                let off = jar.appendingPathExtension("disabled")
-                try pluginMoveFault?(jar, off)
-                try FileOps.move(jar, to: off)
+                try movePluginFile(jar, to: jar.appendingPathExtension("disabled"))
             } catch {
                 throw AppError("\(plugin.name) couldn't be switched off in the test copy, so the test copy was stopped before it started. \(Self.sentence(error.localizedDescription))")
             }
         }
+        // Said once, even when the copy is checked again after the change. The culprit search reads the first wording.
+        func note(_ text: String) { if !report.notes.contains(text) { report.notes.append(text) } }
         for plugin in await PluginScanner.scan(copyPaths) where plugin.enabled && Trial.disabledInCopies.contains(plugin.key) {
             try switchOff(plugin)
-            report.notes.append("\(plugin.name) is off in the copy, so it can't reach anything outside.")
+            note("\(plugin.name) is off in the copy, so it can't reach anything outside.")
         }
         // A plugin on an outside database would share it with the real server, and could change or migrate it from
         // the copy (K158 audit). It's turned off in the copy instead.
@@ -182,9 +186,41 @@ extension ServerController {
         if !shared.isEmpty {
             for plugin in await PluginScanner.scan(copyPaths) where plugin.enabled && (shared.contains(plugin.key) || shared.contains(plugin.name.lowercased())) {
                 try switchOff(plugin)
-                report.notes.append("\(plugin.name) uses an outside database that the real server also uses, so it's off in the copy.")
+                note("\(plugin.name) uses an outside database that the real server also uses, so it's off in the copy.")
             }
         }
+    }
+
+    /// The plugins in a copy that are on and reach outside or share the real server's database.
+    func outwardPluginsOn(in copyPaths: ServerPaths) async -> [InstalledPlugin] {
+        let shared = Set(Trial.databasePlugins(copyPaths).map { $0.lowercased() })
+        return await PluginScanner.scan(copyPaths).filter {
+            $0.enabled && (Trial.disabledInCopies.contains($0.key) || shared.contains($0.key) || shared.contains($0.name.lowercased()))
+        }
+    }
+
+    /// Runs once the change is in the copy and before it starts (K1007). An update applied to the copy can turn a
+    /// switched-off plugin back on or add a new one, so they're switched off again. The copy doesn't start if a plugin
+    /// change is still waiting (it would apply as the copy starts, after this check), if a switch-off fails, or if
+    /// anything that reaches outside is still on afterwards. Each says so in the error.
+    func keepOutwardPluginsOff(in child: ServerController, report: inout TrialReport) async throws {
+        let waiting = child.pending.filter {
+            switch $0.kind {
+            case .pluginInstall, .pluginToggle: true
+            default: false
+            }
+        }
+        if !waiting.isEmpty {
+            let what = waiting.map(\.summary).joined(separator: ", ")
+            throw AppError("A plugin change in the test copy was still waiting to be made (\(what)), and it could switch on a plugin that reaches outside, so the test copy was stopped before it started.")
+        }
+        try await switchOffOutwardPlugins(in: child.paths, report: &report)
+        let still = await outwardPluginsOn(in: child.paths)
+        if !still.isEmpty {
+            let names = still.map(\.name).joined(separator: ", ")
+            throw AppError("\(names) \(still.count == 1 ? "is" : "are") still on in the test copy and could reach outside it, so the test copy was stopped before it started.")
+        }
+        await child.refreshPlugins()
     }
 
     /// Gives a copy its own identity, port and data, so it can't be mistaken for the real thing.
