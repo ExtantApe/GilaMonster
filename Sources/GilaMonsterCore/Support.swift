@@ -104,7 +104,6 @@ public enum FileOps {
         return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
     }
 
-    /// Moves a file, replacing any existing destination.
     /// A file directly inside a folder, or nil if the name could mean anything else. An empty name would be the folder
     /// itself, so nothing that deletes or moves a named file should go without this.
     public static func child(_ name: String, of folder: URL) -> URL? {
@@ -124,6 +123,7 @@ public enum FileOps {
         return x.st_dev == y.st_dev
     }
 
+    /// Moves a file, replacing any existing destination. Never for the plugins folder: that's `moveNew` (K1009).
     public static func move(_ from: URL, to: URL) throws {
         try ensureDir(to.deletingLastPathComponent())
         if exists(to) { try FileManager.default.removeItem(at: to) }
@@ -144,11 +144,15 @@ public enum FileOps {
         try FileManager.default.moveItem(at: from, to: to)
     }
 
-    /// `fileName`, or the first of "name (2).jar", "name (3).jar" and so on that isn't in `folder` yet (K919).
+    /// `fileName`, or the first of "name (2).jar", "name (3).jar" and so on that isn't in `folder` yet (K919). A
+    /// switched-off jar keeps `.jar.disabled` whole, so "name (2).jar.disabled" is still read as one (K1009).
     public static func freeName(_ fileName: String, in folder: URL) -> String {
         var s = stat()
         guard lstat(folder.appendingPathComponent(fileName).path, &s) == 0 else { return fileName }
-        let ext = (fileName as NSString).pathExtension, base = (fileName as NSString).deletingPathExtension
+        let compound = ".jar.disabled"
+        let isOff = fileName.lowercased().hasSuffix(compound) && fileName.count > compound.count
+        let ext = isOff ? String(fileName.suffix(compound.count - 1)) : (fileName as NSString).pathExtension
+        let base = isOff ? String(fileName.dropLast(compound.count)) : (fileName as NSString).deletingPathExtension
         var n = 2
         while true {
             let name = ext.isEmpty ? "\(base) (\(n))" : "\(base) (\(n)).\(ext)"

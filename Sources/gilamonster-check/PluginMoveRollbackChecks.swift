@@ -178,7 +178,7 @@ import Foundation
         var report = TrialReport()
         var stopped: String?
         do { try await c.switchOffOutwardPlugins(in: copyPaths, report: &report) } catch { stopped = error.localizedDescription }
-        check(stopped?.contains("DiscordSRV couldn't be switched off in the test copy, so the test copy was stopped before it started. Made-up disk error.") == true,
+        check(stopped?.contains("DiscordSRV (DiscordSRV.jar) couldn't be switched off in the test copy, so the test copy was stopped before it started. Made-up disk error.") == true,
               "a plugin that reaches outside and can't be switched off stops the copy: \(stopped ?? "nil")")
         check(report.notes.isEmpty, "and the report doesn't claim it's off")
         try FileManager.default.removeItem(at: outward)
@@ -187,7 +187,7 @@ import Foundation
         write("storage-method: mysql\n", copyPaths.plugins.appendingPathComponent("MadeUpLedger/config.yml"))
         stopped = nil
         do { try await c.switchOffOutwardPlugins(in: copyPaths, report: &report) } catch { stopped = error.localizedDescription }
-        check(stopped?.contains("MadeUpLedger couldn't be switched off in the test copy, so the test copy was stopped") == true,
+        check(stopped?.contains("MadeUpLedger (MadeUpLedger.jar) couldn't be switched off in the test copy, so the test copy was stopped") == true,
               "so does one on the real server's database: \(stopped ?? "nil")")
         check(report.notes.isEmpty, "with nothing claimed")
         makeJar(outward, yaml: yaml("DiscordSRV", "1.0"))

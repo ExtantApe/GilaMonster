@@ -164,63 +164,101 @@ extension ServerController {
 
     /// Turns off, in a test copy, the plugins that reach outside or share the real server's database. One that can't
     /// be turned off stops the copy before it starts, and the error says which, so it never runs live from a copy (K1003).
-    /// The move never replaces a file: if a switched-off jar of the same name is already there, the copy stops (K1007).
+    /// The move never replaces a file (K1007). When a switched-off jar of the same name is already there, the jar goes
+    /// to the next free name ("name (2).jar.disabled"), so the copy can still run (K1009). An enabled jar whose
+    /// plugin.yml can't be read could be anything, so it's turned off too (K1009).
     func switchOffOutwardPlugins(in copyPaths: ServerPaths, report: inout TrialReport) async throws {
         func switchOff(_ plugin: InstalledPlugin) throws {
             do {
                 guard let jar = FileOps.child(plugin.fileName, of: copyPaths.plugins) else { throw AppError("its file name can't be used") }
-                try movePluginFile(jar, to: jar.appendingPathExtension("disabled"))
+                let off = FileOps.freeName(plugin.fileName + ".disabled", in: copyPaths.plugins)
+                try movePluginFile(jar, to: copyPaths.plugins.appendingPathComponent(off))
             } catch {
-                throw AppError("\(plugin.name) couldn't be switched off in the test copy, so the test copy was stopped before it started. \(Self.sentence(error.localizedDescription))")
+                throw AppError("\(plugin.name) (\(plugin.fileName)) couldn't be switched off in the test copy, so the test copy was stopped before it started. \(Self.sentence(error.localizedDescription))")
             }
         }
         // Said once, even when the copy is checked again after the change. The culprit search reads the first wording.
         func note(_ text: String) { if !report.notes.contains(text) { report.notes.append(text) } }
-        for plugin in await PluginScanner.scan(copyPaths) where plugin.enabled && Trial.disabledInCopies.contains(plugin.key) {
-            try switchOff(plugin)
-            note("\(plugin.name) is off in the copy, so it can't reach anything outside.")
-        }
-        // A plugin on an outside database would share it with the real server, and could change or migrate it from
-        // the copy (K158 audit). It's turned off in the copy instead.
-        let shared = Set(Trial.databasePlugins(copyPaths).map { $0.lowercased() })
-        if !shared.isEmpty {
-            for plugin in await PluginScanner.scan(copyPaths) where plugin.enabled && (shared.contains(plugin.key) || shared.contains(plugin.name.lowercased())) {
+        let keys = Self.outwardKeys(in: copyPaths)
+        for plugin in await PluginScanner.scan(copyPaths) where plugin.enabled {
+            if plugin.descriptor == nil {
+                try switchOff(plugin)
+                note("\(plugin.fileName) couldn't be read, so GilaMonster can't tell whether it reaches outside. It's off in the copy.")
+            } else if Trial.disabledInCopies.contains(plugin.key) {
+                try switchOff(plugin)
+                note("\(plugin.name) is off in the copy, so it can't reach anything outside.")
+            } else if keys.contains(plugin.key) {
+                // A plugin on an outside database would share it with the real server, and could change or migrate
+                // it from the copy (K158 audit). It's turned off in the copy instead.
                 try switchOff(plugin)
                 note("\(plugin.name) uses an outside database that the real server also uses, so it's off in the copy.")
             }
         }
     }
 
-    /// The plugins in a copy that are on and reach outside or share the real server's database.
+    /// The plugin names, in lower case, that a copy must never run: the ones that reach outside, and the ones whose
+    /// settings point at an outside database the real server also uses.
+    static func outwardKeys(in copyPaths: ServerPaths) -> Set<String> {
+        Trial.disabledInCopies.union(Trial.databasePlugins(copyPaths).map { $0.lowercased() })
+    }
+
+    /// The plugins in a copy that are on and reach outside, share the real server's database, or can't be read.
     func outwardPluginsOn(in copyPaths: ServerPaths) async -> [InstalledPlugin] {
-        let shared = Set(Trial.databasePlugins(copyPaths).map { $0.lowercased() })
-        return await PluginScanner.scan(copyPaths).filter {
-            $0.enabled && (Trial.disabledInCopies.contains($0.key) || shared.contains($0.key) || shared.contains($0.name.lowercased()))
-        }
+        let keys = Self.outwardKeys(in: copyPaths)
+        return await PluginScanner.scan(copyPaths).filter { $0.enabled && ($0.descriptor == nil || keys.contains($0.key)) }
+    }
+
+    /// Names each plugin still on with its file, so the person can find it (K1009).
+    static func stillOnMessage(_ still: [InstalledPlugin]) -> String {
+        let names = still.map { "\($0.name) (\($0.fileName))" }.joined(separator: ", ")
+        return "\(names) \(still.count == 1 ? "is" : "are") still on in the test copy and could reach outside it, so the test copy was stopped before it started."
     }
 
     /// Runs once the change is in the copy and before it starts (K1007). An update applied to the copy can turn a
     /// switched-off plugin back on or add a new one, so they're switched off again. The copy doesn't start if a plugin
-    /// change is still waiting (it would apply as the copy starts, after this check), if a switch-off fails, or if
-    /// anything that reaches outside is still on afterwards. Each says so in the error.
+    /// or settings change is still waiting (it would apply as the copy starts, after this check), if a switch-off
+    /// fails, or if anything that reaches outside is still on afterwards. Each says so in the error.
     func keepOutwardPluginsOff(in child: ServerController, report: inout TrialReport) async throws {
         let waiting = child.pending.filter {
             switch $0.kind {
-            case .pluginInstall, .pluginToggle: true
+            // A settings change can point a plugin at the real server's database (K1009).
+            case .pluginInstall, .pluginToggle, .config: true
             default: false
             }
         }
         if !waiting.isEmpty {
             let what = waiting.map(\.summary).joined(separator: ", ")
-            throw AppError("A plugin change in the test copy was still waiting to be made (\(what)), and it could switch on a plugin that reaches outside, so the test copy was stopped before it started.")
+            throw AppError("A change in the test copy was still waiting to be made (\(what)), and it could switch on a plugin that reaches outside or point one at the real server's database, so the test copy was stopped before it started.")
         }
         try await switchOffOutwardPlugins(in: child.paths, report: &report)
         let still = await outwardPluginsOn(in: child.paths)
-        if !still.isEmpty {
-            let names = still.map(\.name).joined(separator: ", ")
-            throw AppError("\(names) \(still.count == 1 ? "is" : "are") still on in the test copy and could reach outside it, so the test copy was stopped before it started.")
-        }
+        if !still.isEmpty { throw AppError(Self.stillOnMessage(still)) }
         await child.refreshPlugins()
+    }
+
+    /// The last check before a copy of a server starts, whatever started it: a test copy, each boot of the culprit
+    /// search, a backup drill, or a later start of a copy left open (K1009). It runs after waiting changes are made
+    /// and right before Java starts, switches off anything that reaches outside, and looks again. Nil when the copy
+    /// can start. Anything still on, or a switch-off that fails, refuses the start and names the plugin and its file.
+    /// The Lab is left to its own checks: it's built from its recipe, never copied from a server.
+    func copyStartBlocker() async -> Blocker? {
+        guard isTrialCopy, !profile.isLab else { return nil }
+        var report = TrialReport()
+        do {
+            try await switchOffOutwardPlugins(in: paths, report: &report)
+        } catch {
+            appendWrapper(error.localizedDescription, level: .warn)
+            return Blocker(kind: .other, title: error.localizedDescription, detail: "Nothing in the copy was started.")
+        }
+        for line in report.notes { appendWrapper("Before starting: \(line)", level: .info) }
+        let still = await outwardPluginsOn(in: paths)
+        if !still.isEmpty {
+            let message = Self.stillOnMessage(still)
+            appendWrapper(message, level: .warn)
+            return Blocker(kind: .other, title: message, detail: "Nothing in the copy was started.")
+        }
+        if !report.notes.isEmpty { await refreshPlugins() }
+        return nil
     }
 
     /// Gives a copy its own identity, port and data, so it can't be mistaken for the real thing.
@@ -421,34 +459,77 @@ extension ServerController {
         finishTrial(report)
     }
 
+    /// What one boot of the culprit search showed.
+    enum CulpritBoot: Equatable {
+        case ok, problem
+        /// The boot never ran, so it says nothing about the plugins: a start refused, or a plugin file that couldn't move.
+        case couldNotRun(String)
+    }
+
+    /// The suspects a culprit search can test in a copy, and the ones it can't (K1009). A suspect that needs, through
+    /// `depend` at any depth, a plugin that reaches outside or shares the real server's database can't run in a copy
+    /// without it, so it's left out, with the plugin it needs. Only plugins that are on are suspects.
+    static func culpritSuspects(_ all: [InstalledPlugin], outward: Set<String>) -> (testable: [String], untestable: [(name: String, needs: String)]) {
+        var testable: [String] = [], untestable: [(name: String, needs: String)] = []
+        for p in all where p.enabled && p.descriptor != nil && !outward.contains(p.key) {
+            if let needs = withDependencies([p.key], all: all).sorted().first(where: outward.contains) {
+                let shown = all.first { $0.key == needs }?.name ?? needs
+                untestable.append((p.name, shown))
+            } else {
+                testable.append(p.key)
+            }
+        }
+        return (Array(Set(testable)).sorted(), untestable.sorted { $0.name.lowercased() < $1.name.lowercased() })
+    }
+
+    /// The plugins named, with everything they need through `depend`, at any depth. Lower-case names.
+    static func withDependencies(_ keys: Set<String>, all: [InstalledPlugin]) -> Set<String> {
+        var wanted = keys
+        var grew = true
+        while grew {
+            grew = false
+            for p in all where wanted.contains(p.key) {
+                for need in p.descriptor?.depend ?? [] where wanted.insert(need.lowercased()).inserted { grew = true }
+            }
+        }
+        return wanted
+    }
+
     /// Finds which plugin causes a problem by booting the copy with half of them, then halving again.
-    /// Plugins can't be switched on reliably in a running server, so each step is a real boot.
+    /// Plugins can't be switched on reliably in a running server, so each step is a real boot. Plugins that reach
+    /// outside or share the real server's database are never switched on, nor is a suspect that needs one (K1009).
     public func findTrialCulprit() async {
         guard let child = trialController, trialPhase == .finished, var report = trialReport else { return }
         await stopChild(child)
-        func boot(_ enabled: Set<String>, step: String) async -> Bool {
+        func boot(_ enabled: Set<String>, step: String) async -> CulpritBoot {
             trialPhase = .searching(step)
             let all = await PluginScanner.scan(child.paths)
             // Whatever a plugin needs has to come along with it.
-            var wanted = enabled
-            var grew = true
-            while grew {
-                grew = false
-                for p in all where wanted.contains(p.key) {
-                    for need in p.descriptor?.depend ?? [] where wanted.insert(need.lowercased()).inserted { grew = true }
-                }
+            let wanted = Self.withDependencies(enabled, all: all)
+            // Never reached while the suspects are worked out as below, and checked here so a change there can't
+            // switch one on. Nothing is moved.
+            if let outward = wanted.intersection(Self.outwardKeys(in: child.paths)).sorted().first {
+                return .couldNotRun("This step would have needed \(outward), which is off in copies.")
             }
             for p in all where p.descriptor != nil {
                 let on = wanted.contains(p.key)
                 if on == p.enabled { continue }
-                let url = child.paths.plugins.appendingPathComponent(p.fileName)
-                try? FileOps.move(url, to: on ? url.deletingPathExtension() : url.appendingPathExtension("disabled"))
+                do {
+                    guard let url = FileOps.child(p.fileName, of: child.paths.plugins) else { throw AppError("its file name can't be used") }
+                    let target = on ? url.deletingPathExtension() : child.paths.plugins.appendingPathComponent(FileOps.freeName(p.fileName + ".disabled", in: child.paths.plugins))
+                    try movePluginFile(url, to: target)
+                } catch {
+                    await child.refreshPlugins()
+                    return .couldNotRun("\(p.name) (\(p.fileName)) couldn't be switched \(on ? "on" : "off") in the copy. \(Self.sentence(error.localizedDescription))")
+                }
             }
             await child.refreshPlugins()
             child.clearIssues()
             child.clearConsole()
             await child.start()
-            guard child.blockers.isEmpty else { return false }
+            guard child.blockers.isEmpty else {
+                return .couldNotRun("The copy didn't start: \(child.blockers.map(\.title).joined(separator: " "))")
+            }
             for _ in 0..<(300 * 4) {
                 if child.state == .running || child.state.canStart { break }
                 try? await Task.sleep(for: .milliseconds(250))
@@ -459,31 +540,45 @@ extension ServerController {
             check.booted = up
             collect(into: &check, child: child)
             await stopChild(child)
-            return up && check.failedPlugins.isEmpty
+            return up && check.failedPlugins.isEmpty ? .ok : .problem
         }
 
-        let suspects = await PluginScanner.scan(child.paths)
-            .filter { $0.descriptor != nil && $0.enabled && !report.notes.contains("\($0.name) is off in the copy, so it can't reach anything outside.") }
-            .map(\.key).sorted()
-        if await boot([], step: "Starting the copy with no plugins…") == false {
+        let all = await PluginScanner.scan(child.paths)
+        let (suspects, untestable) = Self.culpritSuspects(all, outward: Self.outwardKeys(in: child.paths))
+        for left in untestable {
+            let line = "\(left.name) needs \(left.needs), which is off in copies, so it can't be tested in a copy. The search left it out."
+            if !report.notes.contains(line) { report.notes.append(line) }
+        }
+        let untested = untestable.isEmpty ? "" : " The search couldn't test \(untestable.map(\.name).joined(separator: ", ")), so it may be one of those."
+        func stopped(_ why: String) -> String { "The search stopped part-way and found nothing. \(why)" }
+        switch await boot([], step: "Starting the copy with no plugins…") {
+        case .couldNotRun(let why):
+            report.culprit = stopped(why)
+        case .problem:
             report.culprit = "It has the problem even with no plugins, so a plugin isn't the cause."
-        } else {
+        case .ok:
             var remaining = suspects
             var round = 1
+            var halted: String?
             while remaining.count > 1 {
                 let half = Array(remaining.prefix(remaining.count / 2))
-                let ok = await boot(Set(half), step: "Search round \(round): trying \(half.count) of \(remaining.count) plugins…")
-                remaining = ok ? Array(remaining.dropFirst(half.count)) : half
+                let result = await boot(Set(half), step: "Search round \(round): trying \(half.count) of \(remaining.count) plugins…")
+                if case .couldNotRun(let why) = result { halted = why; break }
+                remaining = result == .ok ? Array(remaining.dropFirst(half.count)) : half
                 round += 1
             }
-            if let found = remaining.first {
-                let alone = await boot([found], step: "Confirming \(found)…")
+            if let halted {
+                report.culprit = stopped(halted)
+            } else if let found = remaining.first {
+                let result = await boot([found], step: "Confirming \(found)…")
                 let name = await PluginScanner.scan(child.paths).first { $0.key == found }?.name ?? found
-                report.culprit = alone
-                    ? "No single plugin causes it alone. \(name) was the last suspect, so it may be a combination of plugins."
-                    : "\(name) causes it. It has the problem by itself, along with anything it depends on."
+                switch result {
+                case .couldNotRun(let why): report.culprit = stopped(why)
+                case .ok: report.culprit = "No single plugin causes it alone. \(name) was the last suspect, so it may be a combination of plugins.\(untested)"
+                case .problem: report.culprit = "\(name) causes it. It has the problem by itself, along with anything it depends on."
+                }
             } else {
-                report.culprit = "There are no plugins to suspect."
+                report.culprit = untestable.isEmpty ? "There are no plugins to suspect." : "There are no plugins the search can test in a copy.\(untested)"
             }
         }
         finishTrial(report)

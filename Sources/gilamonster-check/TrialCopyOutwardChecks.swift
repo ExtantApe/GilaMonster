@@ -86,7 +86,7 @@ import Foundation
     // 3. The switch-off after the update fails: the copy stops before it starts, and says which plugin and why.
     c.pluginMoveFault = { _, to in if to.lastPathComponent == "DiscordSRV-2.0.jar.disabled" { throw madeUpError } }
     await run("Switch-off fails", { try updateDiscord($0) }) { report, plugins in
-        check(report.failure?.contains("DiscordSRV couldn't be switched off in the test copy, so the test copy was stopped before it started. Made-up disk error.") == true,
+        check(report.failure?.contains("DiscordSRV (DiscordSRV-2.0.jar) couldn't be switched off in the test copy, so the test copy was stopped before it started. Made-up disk error.") == true,
               "a failed switch-off stops the copy: \(report.failure ?? "nil")")
         equal(report.blockers, [], "it never got to start")
         equal(report.booted, false, "and didn't boot")
@@ -94,18 +94,19 @@ import Foundation
     }
     c.pluginMoveFault = nil
 
-    // 4. A switched-off jar of the same name is already there: it isn't replaced, and the copy stops.
+    // 4. A switched-off jar of the same name is already there: it isn't replaced, the new one is switched off under a
+    // free name, and the copy goes on to start (K1009; it stopped here before).
     var oldBytes: Data?
     await run("Switched-off name taken", { child in
         let off = child.paths.plugins.appendingPathComponent("DiscordSRV.jar.disabled")
         oldBytes = try Data(contentsOf: off)
         makeJar(child.paths.plugins.appendingPathComponent("DiscordSRV.jar"), yaml: yaml("DiscordSRV", "2.0"))
     }) { report, plugins in
-        check(report.failure?.contains("DiscordSRV couldn't be switched off in the test copy, so the test copy was stopped before it started. DiscordSRV.jar.disabled is already there, so it wasn't replaced.") == true,
-              "a switch-off onto a taken name stops the copy: \(report.failure ?? "nil")")
-        equal(report.blockers, [], "it never got to start")
+        equal(report.failure, nil, "a taken switched-off name doesn't stop the copy")
+        check(wentOnToStart(report), "it went on to start: \(report.blockers)")
+        equal(names(plugins), ["DiscordSRV (2).jar.disabled", "DiscordSRV.jar.disabled", "MadeUpFarm.jar"], "the new jar is off under a free name")
         equal(try? Data(contentsOf: plugins.appendingPathComponent("DiscordSRV.jar.disabled")), oldBytes, "the switched-off jar already there is untouched")
-        check(oldBytes != nil && FileOps.exists(plugins.appendingPathComponent("DiscordSRV.jar")), "and the new jar wasn't moved anywhere")
+        check(oldBytes != nil, "the old switched-off jar was read")
     }
 
     // 5. Nothing outward changes: the copy starts as before.
@@ -123,7 +124,7 @@ import Foundation
         }
     }
     await run("Still on afterwards", { try updateDiscord($0) }) { report, _ in
-        check(report.failure?.contains("DiscordSRV is still on in the test copy and could reach outside it, so the test copy was stopped before it started.") == true,
+        check(report.failure?.contains("DiscordSRV (MadeUpShadow.jar) is still on in the test copy and could reach outside it, so the test copy was stopped before it started.") == true,
               "an outward plugin still on after the switch-off stops the copy: \(report.failure ?? "nil")")
         equal(report.blockers, [], "it never got to start")
     }
@@ -133,7 +134,7 @@ import Foundation
     await run("Change still waiting", { child in
         child.enqueue(PendingChange(kind: .pluginToggle(fileName: "DiscordSRV.jar.disabled", enable: true), summary: "Turn on DiscordSRV"))
     }) { report, plugins in
-        check(report.failure?.contains("A plugin change in the test copy was still waiting to be made (Turn on DiscordSRV), and it could switch on a plugin that reaches outside, so the test copy was stopped before it started.") == true,
+        check(report.failure?.contains("A change in the test copy was still waiting to be made (Turn on DiscordSRV), and it could switch on a plugin that reaches outside or point one at the real server's database, so the test copy was stopped before it started.") == true,
               "a waiting plugin change stops the copy: \(report.failure ?? "nil")")
         equal(names(plugins), ["DiscordSRV.jar.disabled", "MadeUpFarm.jar"], "and DiscordSRV wasn't turned on")
     }
