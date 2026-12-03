@@ -173,6 +173,14 @@ public enum FileOps {
         return path.hasPrefix(base) ? String(path.dropFirst(base.count)) : path
     }
 
+    /// A folder's contents, or none when the folder isn't there. Any other failure throws, so a folder that can't be
+    /// read never passes for an empty one (K1009).
+    public static func listing(_ url: URL) throws -> [URL] {
+        var s = stat()
+        if lstat(url.path, &s) != 0, errno == ENOENT { return [] }
+        return try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [])
+    }
+
     public static func children(_ url: URL) -> [URL] {
         (try? FileManager.default.contentsOfDirectory(
             at: url, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],

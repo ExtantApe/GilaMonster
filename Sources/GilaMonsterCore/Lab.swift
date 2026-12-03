@@ -304,6 +304,10 @@ public final class LabController {
         let skipped = LabDependencies.skips(installed: other.plugins, leftOut: reachesOutside)
         let skippedFiles = Set(skipped.map(\.plugin.fileName))
         for plugin in other.plugins where plugin.enabled {
+            if plugin.descriptor == nil {
+                leftOut.append("\(plugin.fileName) couldn't be read, so GilaMonster can't tell whether it reaches outside. It doesn't run here.")
+                continue
+            }
             if reachesOutside(plugin) {
                 leftOut.append("\(plugin.name) reaches outside this Mac, so it doesn't run here.")
                 continue
@@ -1214,7 +1218,9 @@ public enum StationLight: Equatable, Sendable {
 
 extension LabController {
     /// Plugins that would act on the outside world if they ran here, such as uploading backups.
-    static func reachesOutside(_ plugin: InstalledPlugin) -> Bool { Trial.disabledInCopies.contains(plugin.key) }
+    /// A jar whose plugin.yml can't be read counts too, since nothing says what it would do (K1009 review), and so
+    /// does one that `provides:` the name of a plugin that reaches outside.
+    static func reachesOutside(_ plugin: InstalledPlugin) -> Bool { ServerController.isOutward(plugin, keys: Trial.disabledInCopies) }
 
     /// Inside a plugin's folder, whatever's in these is about players and worlds, not how the plugin should behave.
     static let dataFolders: Set<String> = ["worlds", "groups", "players", "playerdata", "userdata", "users", "data", "storage", "cache", "logs", "backups", "stats"]
