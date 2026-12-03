@@ -57,7 +57,14 @@ public enum CopyLaunchGuard {
 
     /// The server arguments a copy keeps, and the ones left out.
     public static func server(_ args: [String], root: URL) -> (kept: [String], removed: [Removed]) {
-        var kept: [String] = [], removed: [Removed] = []
+        let r = parseServer(args, root: root)
+        return (r.kept, r.removed)
+    }
+
+    /// As `server(_:root:)`, with each kept option's name (without dashes) and value as it was read, so later checks
+    /// use the same reading (K1009 third review).
+    static func parseServer(_ args: [String], root: URL) -> (kept: [String], removed: [Removed], options: [(name: String, value: String?)]) {
+        var kept: [String] = [], removed: [Removed] = [], options: [(name: String, value: String?)] = []
         var i = 0
         while i < args.count {
             let arg = args[i]
@@ -104,7 +111,7 @@ public enum CopyLaunchGuard {
                 continue
             }
             if kind == .none {
-                if inline == nil { kept.append(arg) } else {
+                if inline == nil { kept.append(arg); options.append((name, nil)) } else {
                     removed.append(Removed(text: arg, reason: "it isn't an option GilaMonster knows, so it could point the copy anywhere"))
                 }
                 continue
@@ -116,15 +123,20 @@ public enum CopyLaunchGuard {
             switch kind {
             case .refused(let reason):
                 removed.append(Removed(text: join(text), reason: reason))
+            case _ where inline == nil && value?.hasPrefix("-") == true:
+                // `--server-name -W`: Paper may read the -W as the value or as an option of its own, so it goes (K1009
+                // third review).
+                removed.append(Removed(text: join(text), reason: "its value looks like another option, so GilaMonster can't be sure how Paper reads it"))
             case .number where value.map({ Int($0) == nil }) ?? false:
                 removed.append(Removed(text: join(text), reason: "its value isn't a number"))
             case .insidePath where value.map({ !staysInside($0, root: root) }) ?? false:
                 removed.append(Removed(text: join(text), reason: "it points outside the copy's own folder"))
             default:
                 kept += text
+                options.append((name, value))
             }
         }
-        return (kept, removed)
+        return (kept, removed, options)
     }
 
     // MARK: Java's own options
@@ -238,14 +250,25 @@ public enum CopyLaunchGuard {
                     removed.append(Removed(text: arg, reason: "it sets a system property GilaMonster doesn't know is safe in a copy, and one could move a file, a folder, a port or a connection"))
                 } else if !markerProperties.contains(name), let why = outsideReason(value) {
                     removed.append(Removed(text: arg, reason: why))
+                } else if !markerProperties.contains(name), value.contains("/"), !staysInside(value, root: root) {
+                    removed.append(Removed(text: arg, reason: "it points outside the copy's own folder"))
                 } else {
                     kept.append(arg)
                 }
                 continue
             }
             if arg.hasPrefix("-Xlog:") || arg == "-Xlog" {
-                // A log file must stay inside the copy.
-                if let why = outsideReason(arg, embedded: true) { removed.append(Removed(text: arg, reason: why)) } else { kept.append(arg) }
+                // A log file must stay inside the copy. Java reads a file name in double quotes with anything in it,
+                // including colons, so a quote refuses it outright (K1009 third review).
+                if arg.contains("\"") {
+                    removed.append(Removed(text: arg, reason: "it names a log file in quotes, which GilaMonster can't check stays inside the copy"))
+                } else if let why = outsideReason(arg, embedded: true) {
+                    removed.append(Removed(text: arg, reason: why))
+                } else if let file = xlogFile(arg), !staysInside(file, root: root) {
+                    removed.append(Removed(text: arg, reason: "it points outside the copy's own folder"))
+                } else {
+                    kept.append(arg)
+                }
                 continue
             }
             if arg.hasPrefix("--"), !arg.contains("="), i < args.count, !args[i].hasPrefix("-") {
@@ -273,13 +296,19 @@ public enum CopyLaunchGuard {
         return nil
     }
 
-    /// True when a relative path stays inside `root`, following any links that already exist on the way.
+    /// True when a relative path stays inside `root`, following each link on the way, one part at a time.
     static func staysInside(_ path: String, root: URL) -> Bool {
-        if path.isEmpty || path.hasPrefix("/") || path.hasPrefix("~") || path.contains("\\") { return false }
-        if path.split(separator: "/").contains("..") { return false }
-        let base = root.standardizedFileURL.resolvingSymlinksInPath().path
-        let target = root.appendingPathComponent(path).standardizedFileURL.resolvingSymlinksInPath().path
-        return target == base || target.hasPrefix(base + "/")
+        ServerController.staysInside(path, base: root, root: root)
+    }
+
+    /// The file an `-Xlog` option writes to, or nil for the console. The output is its second colon-separated part:
+    /// `file=name`, or a name that isn't `stdout` or `stderr`. Only for options without quotes.
+    static func xlogFile(_ arg: String) -> String? {
+        let parts = arg.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count > 2 else { return nil }
+        let output = parts[2]
+        if output.isEmpty || output == "stdout" || output == "stderr" { return nil }
+        return output.hasPrefix("file=") ? String(output.dropFirst(5)) : output
     }
 
     static func join(_ args: [String]) -> String { args.map(ArgumentString.quote).joined(separator: " ") }
@@ -295,28 +324,15 @@ public enum CopyLaunchGuard {
     }
 
     /// The value a copy's arguments give one of `names` (long or one-letter, without dashes), the last one winning,
-    /// or nil. The arguments have been through `server(_:root:)`, so only `--name value`, `--name=value` and
-    /// `-n value` are left.
-    static func optionValue(_ names: Set<String>, in launch: LaunchConfig?) -> String? {
-        let args = ArgumentString.split(launch?.serverArgs ?? "")
-        var found: String?
-        var i = 0
-        while i < args.count {
-            let arg = args[i]
-            i += 1
-            if arg.hasPrefix("--"), let eq = arg.firstIndex(of: "="), names.contains(String(arg.dropFirst(2).prefix { $0 != "=" })) {
-                found = String(arg[arg.index(after: eq)...])
-            } else if arg.hasPrefix("-"), !arg.contains("="), names.contains(String(arg.drop { $0 == "-" })), i < args.count {
-                found = args[i]
-                i += 1
-            }
-        }
-        return found
+    /// or nil. It uses the start command's own reading, so an option's value is never also read as an option (K1009
+    /// third review).
+    static func optionValue(_ names: Set<String>, in launch: LaunchConfig?, root: URL) -> String? {
+        parseServer(ArgumentString.split(launch?.serverArgs ?? ""), root: root).options.last { names.contains($0.name) }?.value
     }
 
     /// The bukkit settings file a copy reads: `bukkit.yml`, or the one its arguments name inside the copy.
     static func bukkitSettings(_ launch: LaunchConfig?, root: URL) -> URL {
-        if let found = optionValue(["b", "bukkit-settings"], in: launch), staysInside(found, root: root) { return root.appendingPathComponent(found) }
+        if let found = optionValue(["b", "bukkit-settings"], in: launch, root: root), staysInside(found, root: root) { return root.appendingPathComponent(found) }
         return root.appendingPathComponent("bukkit.yml")
     }
 }
