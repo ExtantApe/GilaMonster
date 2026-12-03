@@ -423,7 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// source (SessionAskChecks), since SwiftUI builds its accessibility tree only for a connected assistive app.
     /// Opens the real quit question with a made-up backup, off screen, clicks Wait, and says what went wrong (K860
     /// review): Cancel Backup and Quit sliding into the place Wait left, either of the other buttons moving, Wait's
-    /// place not kept, a press of Cancel Backup and Quit right after Wait counting, or one a moment later not counting.
+    /// place not kept, a press of Cancel Backup and Quit or Keep Using right after Wait counting, or one a moment later not counting.
     /// The presses are made outside any mouse event, the way a key press or a VoiceOver press arrives. Nothing is cancelled: the made-up question's cancel only counts.
     @MainActor private static func driveQuitQuestion(look: (NSView) -> Void) async -> [String] {
         let state = QuitDuringBackupState(reason: .user, progress: [
@@ -450,6 +450,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fromPointer = [NSEvent.EventType.leftMouseDown, .leftMouseUp].contains(NSApp.currentEvent?.type)
         if fromPointer { lines.append("NOT A KEY quit: the press after Wait was made during a mouse event") }
         if asker.chose(.cancelAndQuit) || cancels > 0 { lines.append("UNGUARDED quit: a key or VoiceOver press on Cancel Backup and Quit straight after Wait counted") }
+        // Focus is on Keep Using now, so a quick second press of Wait lands there; it must not drop the quit (K903 review).
+        if asker.chose(.keepUsing) { lines.append("UNGUARDED quit: a press on Keep Using straight after Wait counted, dropping the quit") }
         // Laid out at once, before the window is fitted to its new content; just after it is fitted; and a while later.
         for (moment, delay) in [("before the fit", 0.0), ("at once", 0.15), ("later", 1.5)] {
             if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }

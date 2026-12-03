@@ -27,7 +27,7 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
         service.onAsk = { approval in
             SessionAskWindow.shared.show()
             SessionAskWindow.shared.callAttention(critical: true)
-            Announcer.say("\(approval.sentence). Press Option-Command-R, or choose Requests Waiting for You in the Window menu or the GilaMonster menu bar item, to answer. No answer means no.", urgent: true, force: true)
+            Announcer.say("\(approval.words.spoken). Press Option-Command-R, or choose Requests Waiting for You in the Window menu or the GilaMonster menu bar item, to answer. No answer means no.", urgent: true, force: true)
             SessionPrompts.post(approval)
             SessionAskWindow.shared.scheduleReminder(for: approval.id, from: approval.asked)
         }
@@ -37,7 +37,7 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
             case .denied: "Denied"
             case .noAnswer: "No answer, so it was not allowed"
             }
-            Announcer.say("\(word): \(ask.sentence)", urgent: answer != .allowed, force: true)
+            Announcer.say("\(word): \(ask.words.spoken)", urgent: answer != .allowed, force: true)
         }
         service.onAutoAllowed = { text in
             SessionPrompts.log.notice("Allowed for today: \(text, privacy: .public)")
@@ -70,7 +70,8 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
             Task { @MainActor in SessionAskStatus.shared.last = line }
         }
         let content = UNMutableNotificationContent()
-        content.title = approval.sentence
+        // Shown and read out like the prompt: the server's name after "Server:", apart from the session's own words.
+        content.title = approval.words.spoken
         let reach = approval.action.todayFamily.map { " Allow for Today covers \($0.words) on every server until midnight." } ?? ""
         content.body = "Asked through gilamonster-session. The name is the session's own. No answer in \(Int(approval.deadline.timeIntervalSince(approval.asked) / 60)) minutes means no.\(reach)"
         content.sound = .default
@@ -371,8 +372,10 @@ extension Notification.Name {
 /// The ask's sentence, with the server's name always shown whole (K820). This is a security prompt, so the name is
 /// never cut short and never hidden in a tooltip. It gets lines of its own under the words before it, and a long one
 /// wraps at its spaces, or anywhere only when a single word is wider than the window. Nothing is measured: the layout
-/// decides, with the font as it is really drawn, Bold Text included. VoiceOver gets the plain sentence.
+/// decides, with the font as it is really drawn, Bold Text included.
 /// The two pieces come apart from the start (`AskWords`, K903): the finished sentence is never searched for the name.
+/// The name's line starts with a muted "Server:", with more space above it, so a session name that copies the
+/// sentence can't pass for the real one. VoiceOver hears the same split: the lead, then "Server:" and the name.
 struct AskSentence: View {
     let words: AskWords
 
@@ -382,13 +385,13 @@ struct AskSentence: View {
     static var narrowest: CGFloat { 200 * Theme.grow }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 6 * Theme.grow) {
             if !words.lead.isEmpty { Text(words.lead).type(.prompt).fixedSize(horizontal: false, vertical: true) }
-            Text(words.server).type(.prompt).fixedSize(horizontal: false, vertical: true)
+            (Text("Server: ").foregroundStyle(Theme.muted) + Text(words.shownServer)).type(.prompt).fixedSize(horizontal: false, vertical: true)
         }
         .foregroundStyle(Theme.ink)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(words.sentence)
+        .accessibilityLabel(words.spoken)
     }
 }
 
@@ -509,14 +512,14 @@ struct SessionAskList: View {
                             Button("Deny") { if settled() { service.resolve(ask.id, allow: false) } }.buttonStyle(.themed).fixedSize()
                                 .keyboardShortcut(index == 0 && focusFirst ? .defaultAction : nil)
                                 .focused($focused, equals: ask.id)
-                                .accessibilityLabel("Deny: \(ask.sentence)").opacity(dropped ? 0.4 : 1)
+                                .accessibilityLabel("Deny: \(ask.words.spoken)").opacity(dropped ? 0.4 : 1)
                             Button("Allow") { if settled() { service.resolve(ask.id, allow: true) } }.buttonStyle(.themedPrimary).fixedSize()
-                                .accessibilityLabel("Allow: \(ask.sentence)").opacity(dropped ? 0.4 : 1)
+                                .accessibilityLabel("Allow: \(ask.words.spoken)").opacity(dropped ? 0.4 : 1)
                             if let family = ask.action.todayFamily {
                                 Button("Allow for Today") { if settled() { service.resolveForToday(ask.id) } }.buttonStyle(.themed).fixedSize()
                                     .padding(.leading, 20 * Theme.grow)   // kept apart from Allow
                                     .helped("Allows \(family.words) on every server without asking again until midnight. Each one still checks nobody is online.")
-                                    .accessibilityLabel("Allow for today: \(ask.sentence). Covers \(family.words) on every server until midnight.")
+                                    .accessibilityLabel("Allow for today: \(ask.words.spoken). Covers \(family.words) on every server until midnight.")
                             }
                         }
                         .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in if index == 0 { firstButtons?(frame) } }
@@ -530,7 +533,7 @@ struct SessionAskList: View {
                         .buttonStyle(.disclosureLink("plus")).type(.body).fixedSize()
                         .disabled(left <= 0)
                         .help("Waits another minute before the answer becomes no. Nothing is allowed by this.")
-                        .accessibilityLabel("Need more time for: \(ask.sentence). Adds a minute, \(left) left. Nothing is allowed.")
+                        .accessibilityLabel("Need more time for: \(ask.words.spoken). Adds a minute, \(left) left. Nothing is allowed.")
                         if left <= 0 {
                             Text("No more time can be added. No answer means no.").type(.body).foregroundStyle(Theme.muted)
                                 .fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.trailing)
