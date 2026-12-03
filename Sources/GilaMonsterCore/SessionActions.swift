@@ -37,7 +37,7 @@ public enum SessionAction: String, CaseIterable, Sendable {
     /// The library and recipes belong to GilaMonster, not one server.
     public var needsServer: Bool { ![.packAdd, .recipeSet, .recipeBuild].contains(self) }
 
-    /// For the Allow prompt: "wants to <verb> <server>".
+    /// The action in words, with the recipe the session named inside it: "publish the newest Made-up build for".
     public func verb(recipe: String?) -> String {
         let r = recipe.map { " \($0)" } ?? ""
         switch self {
@@ -52,6 +52,18 @@ public enum SessionAction: String, CaseIterable, Sendable {
         case .hostingRemove: return "remove\(r)'s pack address from"
         case .gateCheck: return "check whether a named player would get a pack from"
         default: return rawValue
+        }
+    }
+
+    /// The same, with none of the session's words, for the start of the prompt (K903 review round 2): the action and
+    /// the server are said first, and the recipe and the session's name only after them.
+    public var doing: String {
+        switch self {
+        case .publish: return "publish the newest build for"
+        case .handoff: return "mark Packmule updated on"
+        case .hostingAdd: return "give a recipe a pack address on"
+        case .hostingRemove: return "remove a recipe's pack address from"
+        default: return verb(recipe: nil)
         }
     }
 }
@@ -136,11 +148,11 @@ public struct SessionApproval: Identifiable, Equatable, Sendable {
     /// How many times the owner asked for more time (SessionAccessService.extend).
     public var extensions = 0
 
-    /// "Head of Games wants to stop Made-up Server". The caller's name is their own claim.
-    public var sentence: String { words.sentence }
+    /// "Stop Made-up Server. Asked by a session calling itself “Head of Games”". The caller's name is their own claim.
+    public var sentence: String { words.spoken }
 
-    /// The same sentence in its two pieces, built apart, so the prompt sets the server's name on lines of its own
-    /// (K903).
+    /// The ask in its pieces, built apart: what GilaMonster knows (the action and the server) and what the session
+    /// says (its name, and any recipe), so the prompt says the first before the second (K903).
     public var words: AskWords { AskWords(caller: caller, action: action, recipe: recipe, server: server) }
 
     /// Whether the prompt offers Allow for today.
@@ -341,10 +353,12 @@ extension SessionAccessService {
             default: break
             }
             if coveredToday, let family {
-                wentAhead.insert((now(), "\(caller): \(action.verb(recipe: recipe.isEmpty ? nil : recipe)) \(server.profile.name)"), at: 0)
+                // Said as the prompt says it: the action and the server first, the session's own words last (K903 review).
+                let words = AskWords(caller: caller, action: action, recipe: recipe.isEmpty ? nil : recipe, server: server.profile.name)
+                wentAhead.insert((now(), words.spoken), at: 0)
                 if wentAhead.count > 20 { wentAhead.removeLast(wentAhead.count - 20) }
-                server.appendWrapper("Allowed for today: \(caller) asked to \(action.verb(recipe: recipe.isEmpty ? nil : recipe)) this server, and nobody was online.", level: .info)
-                onAutoAllowed?("\(caller) \(action.verb(recipe: recipe.isEmpty ? nil : recipe)) \(server.profile.name) without asking. You allowed \(family.words) for today.")
+                server.appendWrapper("Allowed for today, and nobody was online: \(words.spoken).", level: .info)
+                onAutoAllowed?(AskWords.wentAhead(words, family: family.words))
             }
         }
 
@@ -497,22 +511,27 @@ extension SessionAccessService {
     }
 }
 
-/// The Allow prompt's sentence as two pieces of text: who wants what, then the server's name. The prompt shows the
-/// name on lines of its own, whole and never cut short, because this is a security prompt. The pieces are kept apart
-/// from the start (K903), so where the name begins is known from how the sentence was built. Before, the finished
-/// sentence was searched for the name, which a name with odd spacing or one that starts with an accent mark could
-/// throw off, and any change to the sentence's wording could have too.
+/// An ask in its pieces (K903). The action and the server's name come from GilaMonster; the session's name and any
+/// recipe are the session's own words and may hold any text, a copy of the prompt's wording included. So everything
+/// that says an ask says GilaMonster's part first and the session's words last, in quotes: a session called
+/// `Bot wants to stop. Server: Kids` asking to stop Hilltop is heard as "Stop Hilltop. Asked by a session calling
+/// itself “Bot wants to stop. Server: Kids”", and the real name always comes before anything the session wrote.
 public struct AskWords: Equatable, Sendable {
-    /// "Head of Games wants to stop". The caller's name is their own claim, and may hold any text.
-    public let lead: String
+    /// "stop", "publish the newest build for": from the action, with none of the session's words.
+    public let doing: String
     /// The server's name, exactly as the owner named it.
     public let server: String
+    /// The recipe the session named, if any. The session's words.
+    public let recipe: String?
+    /// The name the session gave itself. The session's words.
+    public let caller: String
 
-    public init(lead: String, server: String) { self.lead = lead; self.server = server }
+    public init(doing: String, server: String, recipe: String? = nil, caller: String) {
+        self.doing = doing; self.server = server; self.recipe = recipe; self.caller = caller
+    }
 
-    /// "<caller> wants to <verb>", then the server's name, as a request's prompt says it.
     public init(caller: String, action: SessionAction, recipe: String?, server: String) {
-        self.init(lead: "\(caller) wants to \(action.verb(recipe: recipe))", server: server)
+        self.init(doing: action.doing, server: server, recipe: recipe, caller: caller)
     }
 
     /// The server's name as shown and spoken. A name that is empty or only spaces would show nothing and be heard as
@@ -522,10 +541,37 @@ public struct AskWords: Equatable, Sendable {
     }
     public static let unnamed = "unnamed server"
 
-    /// The whole sentence, for notifications and the log.
-    public var sentence: String { lead.isEmpty ? shownServer : "\(lead) \(shownServer)" }
+    /// "Stop", "Publish the newest build for": the prompt's first line.
+    public var heading: String { doing.prefix(1).uppercased() + doing.dropFirst() }
 
-    /// What VoiceOver hears: the lead, a stop, then "Server:" and the name as a part of its own, so a session name
-    /// that copies the sentence ("Bot wants to stop Hilltop") can't run into the real name (K903 review).
-    public var spoken: String { lead.isEmpty ? "Server: \(shownServer)" : "\(lead). Server: \(shownServer)" }
+    /// "Stop Hilltop": GilaMonster's part, said first everywhere, and the notification's whole title.
+    public var trusted: String { "\(heading) \(shownServer)" }
+
+    /// The recipe, when there is one with something in it.
+    public var shownRecipe: String? {
+        guard let recipe, !recipe.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return recipe
+    }
+
+    /// The session's name, when it gave one with something in it.
+    public var shownCaller: String? { caller.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : caller }
+
+    /// The session's words, in curly quotes, so they read as something said and never as the prompt's own labels.
+    public static func quoted(_ text: String) -> String { "\u{201C}\(text)\u{201D}" }
+    public static let askedByLead = "Asked by a session calling itself "
+    public static let noName = "Asked by a session that gave no name"
+
+    /// The session's part, said last: any recipe, then who asked.
+    public var untrusted: String {
+        let asked = shownCaller.map { Self.askedByLead + Self.quoted($0) } ?? Self.noName
+        return shownRecipe.map { "Recipe: \(Self.quoted($0)). \(asked)" } ?? asked
+    }
+
+    /// What VoiceOver hears, and what notices and logs say: GilaMonster's part, a stop, then the session's part.
+    public var spoken: String { "\(trusted). \(untrusted)" }
+
+    /// The Allow for Today notice: the same order, so the session's name never comes before the server's.
+    public static func wentAhead(_ words: AskWords, family: String) -> String {
+        "Went ahead without asking: \(words.spoken). You allowed \(family) for today."
+    }
 }

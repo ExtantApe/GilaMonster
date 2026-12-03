@@ -27,7 +27,7 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
         service.onAsk = { approval in
             SessionAskWindow.shared.show()
             SessionAskWindow.shared.callAttention(critical: true)
-            Announcer.say("\(approval.words.spoken). Press Option-Command-R, or choose Requests Waiting for You in the Window menu or the GilaMonster menu bar item, to answer. No answer means no.", urgent: true, force: true)
+            Announcer.say("Request waiting: \(approval.words.spoken). Press Option-Command-R, or choose Requests Waiting for You in the Window menu or the GilaMonster menu bar item, to answer. No answer means no.", urgent: true, force: true)
             SessionPrompts.post(approval)
             SessionAskWindow.shared.scheduleReminder(for: approval.id, from: approval.asked)
         }
@@ -70,10 +70,11 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
             Task { @MainActor in SessionAskStatus.shared.last = line }
         }
         let content = UNMutableNotificationContent()
-        // Shown and read out like the prompt: the server's name after "Server:", apart from the session's own words.
-        content.title = approval.words.spoken
+        // The title is only GilaMonster's part, the action and the server, so a long session name can't push the
+        // server's name out of it. The session's words go in the body (K903 review).
+        content.title = approval.words.trusted
         let reach = approval.action.todayFamily.map { " Allow for Today covers \($0.words) on every server until midnight." } ?? ""
-        content.body = "Asked through gilamonster-session. The name is the session's own. No answer in \(Int(approval.deadline.timeIntervalSince(approval.asked) / 60)) minutes means no.\(reach)"
+        content.body = "\(approval.words.untrusted), through gilamonster-session. The name is the session's own. No answer in \(Int(approval.deadline.timeIntervalSince(approval.asked) / 60)) minutes means no.\(reach)"
         content.sound = .default
         content.categoryIdentifier = approval.canAllowForToday ? categoryToday : category
         content.interruptionLevel = .timeSensitive
@@ -373,9 +374,11 @@ extension Notification.Name {
 /// never cut short and never hidden in a tooltip. It gets lines of its own under the words before it, and a long one
 /// wraps at its spaces, or anywhere only when a single word is wider than the window. Nothing is measured: the layout
 /// decides, with the font as it is really drawn, Bold Text included.
-/// The two pieces come apart from the start (`AskWords`, K903): the finished sentence is never searched for the name.
-/// The name's line starts with a muted "Server:", with more space above it, so a session name that copies the
-/// sentence can't pass for the real one. VoiceOver hears the same split: the lead, then "Server:" and the name.
+/// The pieces come apart from the start (`AskWords`, K903): the finished sentence is never searched for the name.
+/// GilaMonster's part comes first: the action, then a muted "Server:" and the name in bold. The session's words come
+/// last, in curly quotes and the regular weight, after a muted "Asked by a session calling itself", so a session name
+/// that copies the prompt's wording can't pass for the real name, by order, quotes and weight as well as colour.
+/// VoiceOver hears the same order (`AskWords.spoken`).
 struct AskSentence: View {
     let words: AskWords
 
@@ -386,8 +389,18 @@ struct AskSentence: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6 * Theme.grow) {
-            if !words.lead.isEmpty { Text(words.lead).type(.prompt).fixedSize(horizontal: false, vertical: true) }
-            (Text("Server: ").foregroundStyle(Theme.muted) + Text(words.shownServer)).type(.prompt).fixedSize(horizontal: false, vertical: true)
+            Text(words.heading).type(.prompt).fixedSize(horizontal: false, vertical: true)
+            (Text("Server: ").foregroundStyle(Theme.muted) + Text(words.shownServer).bold()).type(.prompt).fixedSize(horizontal: false, vertical: true)
+            if let recipe = words.shownRecipe {
+                (Text("Recipe: ").foregroundStyle(Theme.muted) + Text(AskWords.quoted(recipe))).type(.prompt).fixedSize(horizontal: false, vertical: true)
+            }
+            Group {
+                if let caller = words.shownCaller {
+                    Text(AskWords.askedByLead).foregroundStyle(Theme.muted) + Text(AskWords.quoted(caller))
+                } else {
+                    Text(AskWords.noName).foregroundStyle(Theme.muted)
+                }
+            }.type(.prompt).fixedSize(horizontal: false, vertical: true)
         }
         .foregroundStyle(Theme.ink)
         .accessibilityElement(children: .ignore)

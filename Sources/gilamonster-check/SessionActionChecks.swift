@@ -98,7 +98,7 @@ import Security
     r = await call("hosting-add", ["recipe": "made-up-recipe"])
     check(r["ok"] as? Bool == false && error(r).contains("said no"), "denied, it's a no")
     check(server.packHostSettings.recipes["made-up-recipe"] == nil, "and nothing changed")
-    check(asked.last?.sentence == "Made-up Session wants to give made-up-recipe a pack address on Made-up Actions", "the prompt says who wants what: \(asked.last?.sentence ?? "")")
+    check(asked.last?.sentence == "Give a recipe a pack address on Made-up Actions. Recipe: \u{201C}made-up-recipe\u{201D}. Asked by a session calling itself \u{201C}Made-up Session\u{201D}", "the prompt says the action and the server first, then the recipe and who asked: \(asked.last?.sentence ?? "")")
     reply = nil
     service.approvalWait = 0.3
     r = await call("hosting-add", ["recipe": "made-up-recipe"])

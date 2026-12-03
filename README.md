@@ -297,8 +297,9 @@ A session can also do these. Some go ahead, and some wait for you:
   updated, start or stop pack serving, give a recipe a pack address or take it away, and ask whether a named player
   would get a pack right now. That last one says whether they're joining, so it asks too.
 
-Each ask opens a small GilaMonster window, such as "Server lead wants to stop Made-up Server", with **Allow** and
-**Deny**. It stays in front of other windows without taking the keyboard, and the menu bar leaf shows how many asks are
+Each ask opens a small GilaMonster window with **Allow** and **Deny**. It says the action and the server first, then
+the name the session gave itself, in quotes: "Stop Made-up Server. Asked by a session calling itself “Server lead”". A
+session's name is its own claim, so it always comes last and can't put words in front of the real server's name. It stays in front of other windows without taking the keyboard, and the menu bar leaf shows how many asks are
 waiting. A Mac notification with the same buttons goes out too, when macOS lets GilaMonster show one; the window is there
 because notifications can be off or hidden by a Focus. The request also waits in Settings > Session access. No answer
 in 2 minutes is a no.

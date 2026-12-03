@@ -284,56 +284,94 @@ import GilaMonsterCore
     }
     check(fixedWidths.isEmpty, "no sheet has a fixed width that larger text can't grow: \(fixedWidths.joined(separator: ", "))")
     check(type.contains("font(token.font).tracking(CGFloat(token.resolved.tracking)).textCase(.uppercase)") && type.components(separatedBy: ".tracking(").count == 2, "extra spacing is applied in one place, for headings only")
-    // K903: the sentence is built as two pieces, who wants what and then the server's name, and the prompt sets the
-    // name apart by those pieces. Nothing searches the finished sentence for the name.
+    // K903: an ask is built in pieces, GilaMonster's (the action and the server's name) and the session's (its name
+    // and any recipe), and the prompt sets the name apart by those pieces. Nothing searches the finished sentence.
+    // Review round 2: everything that says an ask says GilaMonster's part first and the session's words last, in
+    // quotes, so a session name can't put words before the real server's name.
     func askWords(_ caller: String, _ action: SessionAction, _ server: String, recipe: String? = nil) -> AskWords {
         AskWords(caller: caller, action: action, recipe: recipe, server: server)
     }
+    let q = AskWords.quoted
     let plain = askWords("Made-up Session", .stop, "Made-up Server")
-    check(plain == AskWords(lead: "Made-up Session wants to stop", server: "Made-up Server") && plain.sentence == "Made-up Session wants to stop Made-up Server", "the sentence is who wants what, then the server's name")
+    check(plain == AskWords(doing: "stop", server: "Made-up Server", caller: "Made-up Session") && plain.heading == "Stop" && plain.trusted == "Stop Made-up Server", "the ask starts with the action and the server's name")
+    equal(plain.spoken, "Stop Made-up Server. Asked by a session calling itself \u{201C}Made-up Session\u{201D}", "then a stop, and the session's name last, in quotes")
     let long = askWords("helper", .stop, "A Very Long Made-up Realm Name Here")
-    check(long.lead == "helper wants to stop" && long.server == "A Very Long Made-up Realm Name Here", "a long name is kept whole, for lines of its own")
-    // A session's name is its own claim, so it can hold the server's name, or the whole of what follows it.
+    check(long.server == "A Very Long Made-up Realm Name Here" && long.trusted == "Stop A Very Long Made-up Realm Name Here", "a long name is kept whole, for lines of its own")
+    // A session's name is its own claim, so it can hold the server's name, the old sentence, or the prompt's labels.
     let named = askWords("Hilltop helper", .stop, "Hilltop")
-    check(named.lead == "Hilltop helper wants to stop" && named.server == "Hilltop", "a session name that holds the server's name still sets the server's name apart")
+    check(named.spoken.hasPrefix("Stop Hilltop. ") && named.spoken.hasSuffix(q("Hilltop helper")), "a session name that holds the server's name comes after the real name")
     let echo = askWords("Bot wants to stop Hilltop", .stop, "Hilltop")
-    check(echo.lead == "Bot wants to stop Hilltop wants to stop" && echo.server == "Hilltop" && echo.sentence == "Bot wants to stop Hilltop wants to stop Hilltop", "a session name that copies the whole sentence still splits where the server's name was put")
+    equal(echo.spoken, "Stop Hilltop. Asked by a session calling itself \u{201C}Bot wants to stop Hilltop\u{201D}", "a session name that copies the old sentence is heard after the real name, in quotes")
+    // The forgery from the review: a session name with its own ". Server: " and another server's name.
+    let forged = askWords("Bot wants to stop. Server: Kids", .stop, "Hilltop")
+    equal(forged.spoken, "Stop Hilltop. Asked by a session calling itself \u{201C}Bot wants to stop. Server: Kids\u{201D}", "a session name holding Server: and another name is heard after the real name")
+    if let real = forged.spoken.range(of: "Hilltop"), let fake = forged.spoken.range(of: "Kids"), let server = forged.spoken.range(of: "Server"), let asked = forged.spoken.range(of: AskWords.askedByLead) {
+        check(real.upperBound <= asked.lowerBound && asked.upperBound <= server.lowerBound && server.upperBound <= fake.lowerBound && forged.spoken.hasPrefix(forged.trusted + ". ")
+              && forged.spoken.hasSuffix(AskWords.askedByLead + q(forged.caller)), "the real name is said first; the first Server and the made-up name come only inside the session's quoted words, at the end")
+    } else { check(false, "the forged ask says every piece") }
+    check(forged.trusted == "Stop Hilltop" && !forged.trusted.contains("Kids") && !forged.trusted.contains("Bot"), "the notification's title is only the action and the real name")
+    for (label, said) in [("Deny", "Deny: "), ("Allow", "Allow: "), ("Allow for today", "Allow for today: "), ("Need more time", "Need more time for: ")] {
+        check((said + forged.spoken).hasPrefix(said + "Stop Hilltop. Asked by"), "\(label)'s label names the action and the real server before the session's words")
+    }
     let inVerb = askWords("helper", .restart, "art"), inWord = askWords("backstop", .stop, "stop")
-    check(inVerb.lead == "helper wants to restart" && inVerb.server == "art" && inWord.lead == "backstop wants to stop" && inWord.server == "stop", "a name that is also part of the verb or inside a word is set apart where it was put")
+    check(inVerb.trusted == "Restart art" && inWord.trusted == "Stop stop" && inWord.spoken.hasSuffix(q("backstop")), "a name that is also part of the verb or inside a word is said where it was put")
+    // A recipe is the session's word too: it comes after the server's name, in quotes, and never inside the action.
     let inRecipe = askWords("helper", .publish, "Hilltop", recipe: "Hilltop")
-    check(inRecipe.lead == "helper wants to publish the newest Hilltop build for" && inRecipe.server == "Hilltop", "a name that is also the recipe's name is set apart where it was put")
-    // Names the old search of the finished sentence got wrong: it found no place to cut, so the name ran on in the
-    // sentence with no lines of its own.
+    equal(inRecipe.spoken, "Publish the newest build for Hilltop. Recipe: \u{201C}Hilltop\u{201D}. Asked by a session calling itself \u{201C}helper\u{201D}", "a recipe is said after the server's name, in quotes")
+    let recipeActions = SessionAction.allCases.filter { !askWords("helper", $0, "Made-up Server", recipe: "ZZ-RECIPE").trusted.hasSuffix(" Made-up Server") || askWords("helper", $0, "Made-up Server", recipe: "ZZ-RECIPE").trusted.contains("ZZ-RECIPE") }
+    check(recipeActions.isEmpty, "no action's words hold the recipe, and every one ends with the server's name: \(recipeActions.map(\.rawValue).joined(separator: ", "))")
+    check(SessionAction.hostingRemove.doing == "remove a recipe's pack address from" && SessionAction.handoff.doing == "mark Packmule updated on" && askWords("helper", .publish, "S", recipe: " ").shownRecipe == nil, "the action's own words read whole without the recipe, and an empty recipe is left out")
+    // Names the old search of the finished sentence got wrong: put together piece by piece, since a separator search
+    // treats a leading accent mark as part of the space before it.
     let accent = askWords("helper", .stop, "\u{301}Hilltop"), spaces = askWords("helper", .stop, "  ")
-    check(accent.server == "\u{301}Hilltop" && accent.lead == "helper wants to stop" && spaces.server == "  " && spaces.lead == "helper wants to stop", "a name that starts with an accent mark, or is only spaces, still gets lines of its own")
-    check(AskWords(lead: "", server: "Made-up Server").sentence == "Made-up Server", "a sentence that is only the name has no leading space")
-    // K903 review: VoiceOver hears the server's name as a part of its own, after a stop and "Server:", and a name of
-    // only spaces is shown and heard as "unnamed server".
-    // Put together piece by piece: a separator search would treat a leading accent mark as part of the space before it.
-    func namePart(_ w: AskWords) -> String? { w.spoken == w.lead + ". Server: " + w.shownServer ? w.shownServer : nil }
-    equal(plain.spoken, "Made-up Session wants to stop. Server: Made-up Server", "VoiceOver hears who wants what, a stop, then Server: and the name")
-    equal(echo.spoken, "Bot wants to stop Hilltop wants to stop. Server: Hilltop", "a session name that copies the whole sentence is heard apart from the real name")
-    check(namePart(echo) == "Hilltop" && namePart(named) == "Hilltop" && namePart(inRecipe) == "Hilltop" && namePart(long) == long.server && namePart(accent) == "\u{301}Hilltop"
-          && echo.spoken.unicodeScalars.split(separator: ".").last.map { String(String.UnicodeScalarView($0)) } == " Server: Hilltop",
-          "the name after Server: is exactly the server's name, whatever the session called itself")
-    check(echo.spoken.hasPrefix(echo.lead + ".") && !echo.spoken.hasPrefix(echo.lead + " Hilltop"), "the session's own words end with a stop before the real name")
-    check(spaces.shownServer == "unnamed server" && spaces.spoken == "helper wants to stop. Server: unnamed server" && spaces.sentence == "helper wants to stop unnamed server"
-          && askWords("helper", .stop, "").shownServer == "unnamed server" && askWords("helper", .stop, "\t\n").shownServer == "unnamed server",
+    check(accent.server == "\u{301}Hilltop" && accent.trusted == "Stop " + "\u{301}Hilltop" && accent.spoken == "Stop " + "\u{301}Hilltop" + ". " + accent.untrusted, "a name that starts with an accent mark is said whole, first")
+    check(spaces.shownServer == "unnamed server" && spaces.trusted == "Stop unnamed server" && askWords("helper", .stop, "").shownServer == "unnamed server" && askWords("helper", .stop, "\t\n").shownServer == "unnamed server",
           "a name that is empty or only spaces is shown and heard as unnamed server")
     check(plain.shownServer == "Made-up Server" && askWords("helper", .stop, " Made-up Server ").shownServer == " Made-up Server ", "any other name is shown exactly as written")
-    equal(AskWords(lead: "", server: "Made-up Server").spoken, "Server: Made-up Server", "with no lead, VoiceOver still hears Server: before the name")
+    equal(askWords("  ", .stop, "Hilltop").spoken, "Stop Hilltop. Asked by a session that gave no name", "a session with no name is said to have given none")
+    // Allow for Today's notice and the menu's list say it in the same order (review round 2, item F).
+    equal(AskWords.wentAhead(forged, family: "starts and stops"), "Went ahead without asking: Stop Hilltop. Asked by a session calling itself \u{201C}Bot wants to stop. Server: Kids\u{201D}. You allowed starts and stops for today.", "the Allow for Today notice names the action and the real server before the session's words")
     let core = (try? String(contentsOf: repo.appendingPathComponent("Sources/GilaMonsterCore/PixelType.swift"), encoding: .utf8)) ?? ""
     check(!core.isEmpty && !core.contains("func split(_ sentence") && !prompts.contains("PixelType.split(") && !prompts.contains(".range(of: server"), "the prompt never searches the finished sentence for the server's name")
-    check(prompts.contains("(Text(\"Server: \").foregroundStyle(Theme.muted) + Text(words.shownServer)).type(.prompt).fixedSize(horizontal: false, vertical: true)") && prompts.contains("Text(words.lead).type(.prompt).fixedSize(horizontal: false, vertical: true)")
-          && !prompts.contains(".truncationMode(.middle)") && !prompts.contains(".lineLimit(1).truncationMode") && prompts.contains("AskSentence(words: ask.words)"), "the prompt wraps the name, never cuts it, and shows it on a line of its own after a muted Server:")
-    check(prompts.contains("VStack(alignment: .leading, spacing: 6 * Theme.grow) {\n            if !words.lead.isEmpty"), "the name's line has more space above it than the lead's lines, growing with the text")
-    check(prompts.contains(".accessibilityElement(children: .ignore)\n        .accessibilityLabel(words.spoken)") && !prompts.contains(".accessibilityLabel(words.sentence)"), "VoiceOver reads the prompt as one element, with the name as a part of its own")
-    // Every place VoiceOver hears the ask: each button's label, the announcement when it arrives, and the outcome.
-    for said in ["Announcer.say(\"\\(approval.words.spoken). Press Option-Command-R", "Announcer.say(\"\\(word): \\(ask.words.spoken)\"", ".accessibilityLabel(\"Deny: \\(ask.words.spoken)\")",
-                 ".accessibilityLabel(\"Allow: \\(ask.words.spoken)\")", ".accessibilityLabel(\"Allow for today: \\(ask.words.spoken).", ".accessibilityLabel(\"Need more time for: \\(ask.words.spoken).", "content.title = approval.words.spoken"] {
-        check(prompts.contains(said), "VoiceOver hears the name apart in: \(said.prefix(48))")
+    // On screen: the action, then a muted Server: and the name in bold, then the session's words in quotes and the
+    // regular weight after a muted lead-in. Order, quotes and weight set them apart as well as colour.
+    let headingLine = "Text(words.heading).type(.prompt).fixedSize(horizontal: false, vertical: true)"
+    let serverLine = "(Text(\"Server: \").foregroundStyle(Theme.muted) + Text(words.shownServer).bold()).type(.prompt).fixedSize(horizontal: false, vertical: true)"
+    let callerLine = "Text(AskWords.askedByLead).foregroundStyle(Theme.muted) + Text(AskWords.quoted(caller))"
+    if let h = prompts.range(of: headingLine), let s = prompts.range(of: serverLine), let c = prompts.range(of: callerLine) {
+        check(h.upperBound <= s.lowerBound && s.upperBound <= c.lowerBound, "the prompt shows the action, then the server's name, then the session's words")
+    } else { check(false, "the prompt shows the action, the server's name in bold after Server:, and the session's words in quotes") }
+    check(prompts.contains("(Text(\"Recipe: \").foregroundStyle(Theme.muted) + Text(AskWords.quoted(recipe)))") && prompts.contains("Text(AskWords.noName).foregroundStyle(Theme.muted)")
+          && !prompts.contains("words.lead") && !prompts.contains(".truncationMode(.middle)") && !prompts.contains(".lineLimit(1).truncationMode") && prompts.contains("AskSentence(words: ask.words)"), "the prompt wraps every line, never cuts the name, and quotes the recipe")
+    check(prompts.contains("VStack(alignment: .leading, spacing: 6 * Theme.grow) {\n            Text(words.heading)"), "the lines are set apart with space that grows with the text")
+    check(prompts.contains(".accessibilityElement(children: .ignore)\n        .accessibilityLabel(words.spoken)"), "VoiceOver reads the prompt as one element, in the same order")
+    // Every place the ask is said: each button's label, the announcement when it arrives, the outcome, and the
+    // notification, whose title holds only the action and the server.
+    for said in ["Announcer.say(\"Request waiting: \\(approval.words.spoken). Press Option-Command-R", "Announcer.say(\"\\(word): \\(ask.words.spoken)\"", ".accessibilityLabel(\"Deny: \\(ask.words.spoken)\")",
+                 ".accessibilityLabel(\"Allow: \\(ask.words.spoken)\")", ".accessibilityLabel(\"Allow for today: \\(ask.words.spoken).", ".accessibilityLabel(\"Need more time for: \\(ask.words.spoken).",
+                 "content.title = approval.words.trusted\n", "content.body = \"\\(approval.words.untrusted), through gilamonster-session."] {
+        check(prompts.contains(said), "said with the server first in: \(said.prefix(48))")
     }
-    check(!prompts.contains("ask.sentence") && !prompts.contains("approval.sentence"), "no spoken label, announcement or notification uses the run-on sentence")
+    check(!prompts.contains("content.title = approval.words.spoken") && !prompts.contains("content.title = approval.sentence"), "the notification's title carries none of the session's words")
+    let actions = (try? String(contentsOf: repo.appendingPathComponent("Sources/GilaMonsterCore/SessionActions.swift"), encoding: .utf8)) ?? ""
+    check(actions.contains("onAutoAllowed?(AskWords.wentAhead(words, family: family.words))") && actions.contains("wentAhead.insert((now(), words.spoken), at: 0)")
+          && actions.contains("server.appendWrapper(\"Allowed for today, and nobody was online: \\(words.spoken).\""), "Allow for Today's notice, menu line and log line use the same order")
+    // No file in the app or GilaMonsterCore says an ask any other way: no run-on sentence, no session name at the
+    // start of a sentence, and the recipe-holding verb only where `doing` is made from it.
+    var runOn: [String] = []
+    for dir in ["Sources/GilaMonster", "Sources/GilaMonsterCore"] {
+        let url = repo.appendingPathComponent(dir)
+        for file in (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? [] where file.pathExtension == "swift" {
+            for (n, line) in ((try? String(contentsOf: file, encoding: .utf8)) ?? "").split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+                let l = String(line)
+                if l.contains("ask.sentence") || l.contains("approval.sentence") || l.contains("\"\\(caller) ") || l.contains("\"\\(caller):") || l.contains("wants to \\(")
+                    || (l.contains("verb(recipe:") && !l.contains("public func verb(recipe:") && !l.contains("default: return verb(recipe: nil)")) {
+                    runOn.append("\(file.lastPathComponent):\(n + 1)")
+                }
+            }
+        }
+    }
+    check(runOn.isEmpty, "no file says an ask with the session's words first: \(runOn.joined(separator: ", "))")
     check(prompts.contains("AskRow {") && prompts.contains("maxWidth: widest ?? AskPanelSize.shared.widest") && prompts.contains("SessionAskPlacement.contentWidth(ideal: fresh.view.fittingSize.width + Self.gutter, visible: visible)"), "the window is never wider than the screen, and the buttons move under the words when it is narrow")
     equal(SessionAskPlacement.contentWidth(ideal: 900, visible: 700), 700, "the window's content is capped to the usable screen")
     equal(SessionAskPlacement.contentWidth(ideal: 580, visible: 1400), 580, "and keeps its own width when the screen has room")
@@ -446,13 +484,23 @@ struct PixelLabelScan {
           && buttons.allSatisfy { $0.contains("Button(spec.label, role:") || $0.contains("Button(QuitButtons.wait.label) {}.buttonStyle(.themedPrimary)") },
           "all four buttons, Wait's kept place included, grow with the text (\(buttons.count) button lines found)")
     // Pressing Wait says what it did, and a press of Keep Using or Cancel too soon after it is refused out loud.
-    check(quit.contains("Announcer.say(QuitButtons.waitChosen(backups: !state.progress.isEmpty, testCopy: state.testCopy), force: true)"), "choosing Wait is announced")
+    check(quit.contains("Announcer.say(QuitButtons.waitChosen(backups: !state.progress.isEmpty, testCopy: state.testCopy, reason: state.reason), urgent: true, force: true)"), "choosing Wait is announced, urgently, so the focus moving to Keep Using doesn't cut it off")
     check(quit.components(separatedBy: "guard SessionAskPlacement.acceptsAnyPress(sinceChange: ProcessInfo.processInfo.systemUptime - waitChosen) else {").count == 3
-          && quit.contains("Announcer.say(QuitButtons.keepUsingIgnored(backups: !state.progress.isEmpty, testCopy: state.testCopy), urgent: true, force: true)\n                return false\n            }\n            finish(.keepUsing)"),
+          && quit.contains("refuse(QuitButtons.keepUsingIgnored(backups: !state.progress.isEmpty, testCopy: state.testCopy, reason: state.reason))\n                return false\n            }\n            finish(.keepUsing)"),
           "Keep Using waits out the same 0.8 second guard after Wait as Cancel does, and says the press was ignored")
-    check(quit.contains("Announcer.say(QuitButtons.cancelIgnored(testCopyOnly: state.progress.isEmpty && state.testCopy), urgent: true, force: true)") && !quit.contains("Press Cancel Backup and Quit again"), "a refused Cancel press names the button by its real label")
-    equal(QuitButtons.cancelIgnored(testCopyOnly: true), "Wait was just pressed, so that press was ignored. Press Cancel Copy and Quit again to cancel the test copy.", "with only a test copy running, the refusal names Cancel Copy and Quit")
-    equal(QuitButtons.cancelIgnored(testCopyOnly: false), "Wait was just pressed, so that press was ignored. Press Cancel Backup and Quit again to cancel the backup.", "with a backup running, it names Cancel Backup and Quit")
+    check(quit.contains("refuse(QuitButtons.cancelIgnored(backups: !state.progress.isEmpty, testCopy: state.testCopy))") && !quit.contains("Press Cancel Backup and Quit again"), "a refused Cancel press names the button by its real label")
+    equal(QuitButtons.cancelIgnored(backups: false, testCopy: true), "Wait was just pressed, so that press was ignored. Press Cancel Copy and Quit again to cancel the test copy.", "with only a test copy running, the refusal names Cancel Copy and Quit")
+    equal(QuitButtons.cancelIgnored(backups: true, testCopy: false), "Wait was just pressed, so that press was ignored. Press Cancel Backup and Quit again to cancel the backup.", "with a backup running, it names Cancel Backup and Quit")
+    equal(QuitButtons.cancelIgnored(backups: true, testCopy: true), "Wait was just pressed, so that press was ignored. Press Cancel Backup and Quit again to cancel the backup and the test copy.", "with both running, it says both are cancelled")
+    // Review round 2: a refusal is shown in the panel too, since the announcement reaches only VoiceOver. It sits
+    // above the buttons and the panel keeps its bottom edge, so the buttons don't move.
+    check(quit.contains("private func refuse(_ why: String) {\n        Announcer.say(why, urgent: true, force: true)\n        state.refusal = why\n        DispatchQueue.main.async { [weak self] in self?.fit() }")
+          && quit.contains("if let refusal = state.refusal {\n                Label(refusal, systemImage: \"exclamationmark.circle\").foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)\n            }\n            WrapRow(trailing: true) {")
+          && quit.contains("func chose(_ choice: QuitChoice) -> Bool {\n        state.refusal = nil\n"), "a refused press is said and shown above the buttons until the next press")
+    check(quit.contains("Text(QuitButtons.waiting(backups: !state.progress.isEmpty, testCopy: state.testCopy, reason: state.reason))") && !quit.contains("GilaMonster quits as soon as it's done."), "the line shown after Wait names what it waits for, and what the Mac does next")
+    equal(QuitButtons.waiting(backups: true, testCopy: false, reason: .shutdown), "GilaMonster quits as soon as the backup is done, and then the Mac shuts down. Running servers are stopped with a save first.", "when the Mac is shutting down, it says the Mac goes ahead after")
+    check(QuitButtons.waiting(backups: true, testCopy: false).contains("done. Running") && QuitButtons.waitChosen(backups: false, testCopy: true, reason: .restart).contains("the test copy is done, and then the Mac restarts.")
+          && QuitButtons.keepUsingIgnored(backups: true, testCopy: true, reason: .logout).contains("the backup and the test copy are done, and then you're logged out."), "a quit the owner asked for says nothing about the Mac; restart and logout say what follows")
     equal(QuitButtons.waitChosen(backups: true, testCopy: false), "Wait, Then Quit chosen. GilaMonster quits as soon as the backup is done. Running servers are stopped with a save first.", "Wait's announcement says what happens next")
     check(QuitButtons.waitChosen(backups: false, testCopy: true).contains("as soon as the test copy is done") && QuitButtons.waitChosen(backups: true, testCopy: true).contains("as soon as the backup and the test copy are done"), "and names what it waits for")
     check(QuitButtons.keepUsingIgnored(backups: true, testCopy: false).contains("still quits as soon as the backup is done") && QuitButtons.keepUsingIgnored(backups: true, testCopy: false).hasSuffix("Press Keep Using GilaMonster again to stay open."),
