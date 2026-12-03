@@ -372,9 +372,9 @@ extension Notification.Name {
 /// never cut short and never hidden in a tooltip. It gets lines of its own under the words before it, and a long one
 /// wraps at its spaces, or anywhere only when a single word is wider than the window. Nothing is measured: the layout
 /// decides, with the font as it is really drawn, Bold Text included. VoiceOver gets the plain sentence.
+/// The two pieces come apart from the start (`AskWords`, K903): the finished sentence is never searched for the name.
 struct AskSentence: View {
-    let sentence: String
-    let server: String
+    let words: AskWords
 
     /// The column the words ask for beside the buttons, and the narrowest they are kept at before the buttons move
     /// under them.
@@ -382,18 +382,13 @@ struct AskSentence: View {
     static var narrowest: CGFloat { 200 * Theme.grow }
 
     var body: some View {
-        if let parts = PixelType.split(sentence, around: server) {
-            VStack(alignment: .leading, spacing: 2) {
-                if !parts.before.isEmpty { Text(parts.before).type(.prompt).fixedSize(horizontal: false, vertical: true) }
-                Text(server).type(.prompt).fixedSize(horizontal: false, vertical: true)
-                if !parts.after.isEmpty { Text(parts.after).type(.prompt).fixedSize(horizontal: false, vertical: true) }
-            }
-            .foregroundStyle(Theme.ink)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(sentence)
-        } else {
-            Text(sentence).type(.prompt).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 2) {
+            if !words.lead.isEmpty { Text(words.lead).type(.prompt).fixedSize(horizontal: false, vertical: true) }
+            Text(words.server).type(.prompt).fixedSize(horizontal: false, vertical: true)
         }
+        .foregroundStyle(Theme.ink)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(words.sentence)
     }
 }
 
@@ -495,7 +490,7 @@ struct SessionAskList: View {
             ForEach(Array(service.waiting.enumerated()), id: \.element.id) { index, ask in
                 AskRow {
                     VStack(alignment: .leading, spacing: 2) {
-                        AskSentence(sentence: ask.sentence, server: ask.server)
+                        AskSentence(words: ask.words)
                         if let family = ask.action.todayFamily {
                             Text("Allow for Today covers \(family.words) on every server until midnight.")
                                 .type(.body).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
