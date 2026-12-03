@@ -218,6 +218,84 @@ import Foundation
     equal(pin("settings:\n  world-container: x\n", "it's here")
             .flatMap { try? BukkitSettings.value(of: "world-container", in: $0) }, "it's here", "a quote in world-container is written safely")
 
+    section("Dotted keys, nested settings and quotes in plain values (K1009 fourth review)")
+    // Paper splits a key at its dots, so each of these would set settings.update-folder or settings.world-container.
+    for (text, what) in [
+        ("settings.update-folder: ../made-up-outside\n", "a dotted update-folder at the top"),
+        ("settings.world-container: /made-up/real\n", "a dotted world-container at the top"),
+        ("'settings.world-container': /made-up/real\n", "a single-quoted dotted key at the top"),
+        ("\"settings.world-container\": /made-up/real\n", "a double-quoted dotted key at the top"),
+        ("settings:\n  allow-end: true\nsettings.update-folder: ../x\n", "a dotted key at the top after settings"),
+        ("other.thing: 1\n", "any dotted key at the top"),
+        ("settings:\n  update.folder: x\n", "a dotted key under settings"),
+        ("settings:\n  'a.b': x\n", "a quoted dotted key under settings"),
+        ("settings:\n  spawn-limits:\n    a.b: 1\n", "a dotted key inside a settings section"),
+        ("settings:\n  spawn-limits:\n    - a.b: 1\n", "a dotted key in a list inside settings"),
+        ("settings:\n  allow-end: true\n    monsters: 70\n", "a deeper line after a setting with a value"),
+        ("settings:\n  spawn-limits:\n    monsters\n", "a deeper line that isn't a key or a list item"),
+        ("settings:\n  spawn-limits:\n    - |\n      x\n", "a block value in a settings list"),
+        ("settings:\n  allow-end: true\n  - x\n", "a list item after a setting with a value"),
+        ("other:\n  - - {a: 1,\n    b: 2}\n", "a flow map after two dashes in another section"),
+        ("settings:\n  shutdown-message: 'unclosed\n", "a value that starts with a quote it doesn't close"),
+        ("settings:\n  shutdown-message: \"unclosed\n", "the same with a double quote"),
+        ("settings:\n  update-folder:\n    - /made-up/real\n", "an update folder written as a list"),
+        ("settings:\n  update-folder: # nothing\n", "an update folder with only a comment"),
+    ] {
+        check(bukkit(text).hasPrefix("refused: "), "\(what) refuses: \(bukkit(text))")
+    }
+    check(worldContainer("settings:\n  world-container:\n    a: /made-up/real\n").hasPrefix("refused: "), "a world-container written as a section refuses")
+    check(worldContainer("settings:\n  world-container:\n").hasPrefix("refused: "), "and one with no value")
+    func setting(_ key: String, _ text: String) -> String {
+        do { return try BukkitSettings.value(of: key, in: text) ?? "unset" } catch let e as BukkitSettings.Ambiguous { return "refused: \(e.why)" } catch { return "error" }
+    }
+    equal(setting("shutdown-message", "settings:\n  shutdown-message: Server's closed\n"), "Server's closed", "a quote inside a plain value is read as part of it")
+    equal(setting("shutdown-message", "settings:\n  shutdown-message: Say \"bye\" # note\n"), "Say \"bye\"", "and a double quote too")
+    let nested = "settings:\n  allow-end: true\n  spawn-limits:\n    monsters: 70\n    animals: 10\n  aliases:\n  - made-up\n  update-folder: waiting\nother:\n  x: 1\n"
+    equal(setting("update-folder", nested), "waiting", "a settings section with a section and a list in it is read")
+    let pinnedNested = (try? BukkitSettings.parse(nested)).map { BukkitSettings.pinned($0, pins: [("spawn-limits", "none"), ("update-folder", "update")]) }
+    equal(pinnedNested, "settings:\n  spawn-limits: none\n  update-folder: update\n  allow-end: true\n  aliases:\n  - made-up\nother:\n  x: 1\n",
+          "pinning a setting written as a section drops the lines under it too, and keeps the rest")
+    // A spigot.yml laid out the way Paper writes it reads, and pins.
+    let spigot = """
+    settings:
+      debug: false
+      restart-on-crash: true
+      restart-script: ./start.sh
+      attribute:
+        maxHealth:
+          max: 1024.0
+    messages:
+      unknown-command: Unknown command. Type "/help" for help.
+      outdated-server: Outdated server! I'm still on {0}
+    advancements:
+      disabled:
+      - minecraft:story/disabled
+    config-version: 12
+
+    """
+    let spigotPinned = (try? BukkitSettings.parse(spigot)).map {
+        BukkitSettings.pinned($0, pins: [("restart-on-crash", "false"), ("restart-script", ServerController.noRestartScript)])
+    }
+    equal(spigotPinned.flatMap { try? BukkitSettings.value(of: "restart-on-crash", in: $0) }, "false", "a spigot.yml as Paper writes it pins restart-on-crash off")
+    equal(spigotPinned.flatMap { try? BukkitSettings.value(of: "restart-script", in: $0) }, ServerController.noRestartScript, "and the restart script to one that can't exist")
+    check(spigotPinned?.contains("    maxHealth:\n      max: 1024.0") == true && spigotPinned?.contains("- minecraft:story/disabled") == true, "and keeps the rest")
+
+    section("Option files named with @ are kept out of a copy (K1009 fourth review)")
+    for args in ["--add-modules @/made-up/opts.txt", "--add-modules=@/made-up/opts.txt", "--add-opens @made-up-opts", "--add-exports=@made-up-opts", "@/made-up/opts.txt"] {
+        let r = jvm(args)
+        equal(r.kept, [], "java \(args): nothing kept")
+        check(!r.removed.isEmpty && r.removed.allSatisfy { $0.contains("@") }, "java \(args): left out: \(r.removed)")
+    }
+    equal(jvm("--add-modules jdk.incubator.vector").removed, [], "a plain module name is still kept")
+    for args in ["--server-name @made-up", "--server-name=@made-up", "-b @bukkit.yml"] {
+        check(server(args).kept.isEmpty, "paper \(args): left out: \(server(args).removed)")
+    }
+    for args in ["--log-pattern %h/made-up.log", "--log-pattern=%t/made-up.log", "--log-pattern %T/x.log"] {
+        check(server(args).kept.isEmpty, "paper \(args): a log pattern naming the home or temp folder is left out")
+    }
+    equal(server("--log-pattern logs/made-up-%g.log").removed, [], "a log pattern inside the copy is kept")
+    check(ServerController.copyJarProblem("@made-up.jar", root: inside)?.contains("isn't a jar inside the copy") == true, "a jar named with @ refuses")
+
     section("A copy starts without Java's option settings from the environment (K1009 re-review)")
     let base = ["JAVA_TOOL_OPTIONS": "-javaagent:/made-up/a.jar", "JDK_JAVA_OPTIONS": "-Dx=y", "_JAVA_OPTIONS": "-Dz=1", "CLASSPATH": "/made-up/lib", "HOME": "/made-up/home"]
     let copyEnv = ServerProcess.environment(base, copy: true)
@@ -226,6 +304,26 @@ import Foundation
     equal(ServerProcess.environment(base, copy: false)["JAVA_TOOL_OPTIONS"], "-javaagent:/made-up/a.jar", "the real server's start is left as it was")
     let dyld = ServerProcess.environment(["DYLD_INSERT_LIBRARIES": "/made-up/x.dylib", "DYLD_LIBRARY_PATH": "/made-up/lib", "HOME": "/made-up/home"], copy: true)
     check(dyld["DYLD_INSERT_LIBRARIES"] == nil && dyld["DYLD_LIBRARY_PATH"] == nil && dyld["HOME"] == "/made-up/home", "a copy's Java gets no DYLD_ settings: \(dyld)")
+    let prefixed = ServerProcess.environment(["JDK_AOT_VM_OPTIONS": "-javaagent:/made-up/a.jar", "JAVA_HOME": "/made-up/jdk", "JDK_MADE_UP": "x",
+                                              "_JAVA_MADE_UP": "x", "java_options": "x", "MADEUP_JAVA_OPTIONS": "kept", "HOME": "/made-up/home"], copy: true)
+    equal(prefixed.keys.filter { $0 != "TERM" }.sorted(), ["HOME", "MADEUP_JAVA_OPTIONS"], "a copy's Java gets no JAVA_, _JAVA_ or JDK_ variable, in any case")
+    equal(ServerProcess.environment(["JDK_AOT_VM_OPTIONS": "x"], copy: false)["JDK_AOT_VM_OPTIONS"], "x", "the real server's start keeps them")
+
+    section("A copy's server.properties has no chat filter service (K1009 fourth review)")
+    let propsCopy = ServerPaths(root: inside)
+    write("server-port=25565\ntext-filtering-config={\"apiServer\":\"https://made-up.example\"}\n", propsCopy.properties)
+    try? ServerController.pinCopyAddress(propsCopy)
+    let pinnedProps = try? String(contentsOf: propsCopy.properties, encoding: .utf8)
+    equal(pinnedProps.flatMap { try? JavaProperties.value("text-filtering-config", in: $0) }, "", "text-filtering-config is cleared")
+    equal(pinnedProps.flatMap { try? JavaProperties.value("server-ip", in: $0) }, "127.0.0.1", "and server-ip pinned")
+    let propsDate = (try? fm.attributesOfItem(atPath: propsCopy.properties.path))?[.modificationDate] as? Date
+    chmod(propsCopy.properties.path, 0o444)
+    var secondPin: Error?
+    do { try ServerController.pinCopyAddress(propsCopy) } catch { secondPin = error }
+    chmod(propsCopy.properties.path, 0o644)
+    check(secondPin == nil, "pinning again writes nothing, so a read-only file that's already pinned is fine: \(String(describing: secondPin))")
+    equal((try? fm.attributesOfItem(atPath: propsCopy.properties.path))?[.modificationDate] as? Date, propsDate, "and the file is untouched")
+    try? fm.removeItem(at: propsCopy.properties)
 
     section("A copy only starts a program named java (K1009 re-review)")
     let javaHome = temp.appendingPathComponent("made-up-jdk/bin", isDirectory: true)
@@ -710,6 +808,149 @@ import Foundation
     try? fm.removeItem(at: direct.paths.plugins)
     try? fm.moveItem(at: savedPlugins, to: direct.paths.plugins)
 
+    section("A copy's settings with dotted keys refuse, and spigot.yml never runs a restart script (K1009 fourth review)")
+    let spigotFile = direct.paths.root.appendingPathComponent("spigot.yml")
+    let startScript = direct.paths.root.appendingPathComponent("start.sh")
+    for (bukkitText, what) in [
+        ("settings.update-folder: ../made-up-outside\n", "a dotted update-folder at the top of bukkit.yml"),
+        ("settings.world-container: /made-up/real\n", "a dotted world-container at the top of bukkit.yml"),
+        ("'settings.world-container': /made-up/real\n", "a quoted dotted key at the top of bukkit.yml"),
+        ("settings:\n  world-container:\n    a: /made-up/real\n", "a world-container written as a section"),
+    ] {
+        clear(direct)
+        jar(direct.paths.plugins, "MadeUpFarm.jar")
+        write(bukkitText, direct.paths.root.appendingPathComponent("bukkit.yml"))
+        await direct.refreshPlugins()
+        launches = []
+        await direct.start()
+        check(direct.blockers.first?.title.contains("can't be") == true, "\(what) refuses the start: \(direct.blockers.map(\.title))")
+        equal(launches.count, 0, "\(what): nothing started")
+        equal(try? String(contentsOf: direct.paths.root.appendingPathComponent("bukkit.yml"), encoding: .utf8), bukkitText, "\(what): the file is untouched")
+        await waitStopped(direct)
+    }
+    func spigotValue(_ key: String, _ file: URL) -> String? { (try? String(contentsOf: file, encoding: .utf8)).flatMap { try? BukkitSettings.value(of: key, in: $0) } }
+
+    clear(direct)
+    jar(direct.paths.plugins, "MadeUpFarm.jar")
+    let scriptText = "#!/bin/sh\necho made-up restart\n"
+    write(scriptText, startScript)
+    chmod(startScript.path, 0o755)
+    write("settings:\n  restart-on-crash: true\n  restart-script: \(startScript.path)\n  timeout-time: 60\nmessages:\n  restart: Server's restarting\n", spigotFile)
+    await direct.refreshPlugins()
+    launches = []
+    await direct.start()
+    equal(direct.blockers.map(\.title), [], "a copy whose spigot.yml runs its start.sh on a crash starts")
+    equal(launches.count, 1, "once")
+    equal(spigotValue("restart-on-crash", spigotFile), "false", "with restart-on-crash pinned off")
+    equal(spigotValue("restart-script", spigotFile), ServerController.noRestartScript, "and the restart script pinned to one that can't exist")
+    check(!FileOps.exists(direct.paths.root.appendingPathComponent(ServerController.noRestartScript)), "which doesn't")
+    equal(spigotValue("timeout-time", spigotFile), "60", "other settings are kept")
+    equal(try? String(contentsOf: startScript, encoding: .utf8), scriptText, "and start.sh is untouched")
+    await waitStopped(direct)
+
+    clear(direct)
+    jar(direct.paths.plugins, "MadeUpFarm.jar")
+    try? fm.removeItem(at: spigotFile)
+    await direct.refreshPlugins()
+    launches = []
+    await direct.start()
+    equal(direct.blockers.map(\.title), [], "a copy without spigot.yml starts")
+    equal(spigotValue("restart-on-crash", spigotFile), "false", "and gets one with restart-on-crash off")
+    equal(spigotValue("restart-script", spigotFile), ServerController.noRestartScript, "and the restart script pinned")
+    await waitStopped(direct)
+
+    clear(direct)
+    jar(direct.paths.plugins, "MadeUpFarm.jar")
+    let customSpigot = direct.paths.root.appendingPathComponent("made-up-spigot.yml")
+    write("settings:\n  restart-on-crash: true\n  restart-script: ./start.sh\n", customSpigot)
+    direct.profile.launch.serverArgs = "-S made-up-spigot.yml"
+    await direct.refreshPlugins()
+    launches = []
+    await direct.start()
+    equal(direct.blockers.map(\.title), [], "a copy started with -S starts")
+    equal(spigotValue("restart-on-crash", customSpigot), "false", "with the spigot file it names pinned")
+    equal(spigotValue("restart-script", customSpigot), ServerController.noRestartScript, "restart script too")
+    await waitStopped(direct)
+    direct.profile.launch.serverArgs = ""
+    try? fm.removeItem(at: customSpigot)
+
+    for (spigotText, what) in [
+        ("settings:\n  restart-script: ./start.sh\n  restart-script: ./start.sh\n", "a restart script set twice"),
+        ("settings.restart-script: /made-up/real/start.sh\n", "a dotted restart script at the top"),
+        ("settings: {restart-on-crash: true}\n", "spigot settings in flow style"),
+        ("settings:\n  restart-script: ./start\n    .sh\n", "a restart script carried onto the next line"),
+    ] {
+        clear(direct)
+        jar(direct.paths.plugins, "MadeUpFarm.jar")
+        write(spigotText, spigotFile)
+        await direct.refreshPlugins()
+        launches = []
+        await direct.start()
+        check(direct.blockers.first?.title.contains("spigot.yml in the test copy can't be checked") == true, "\(what) refuses the start: \(direct.blockers.map(\.title))")
+        equal(launches.count, 0, "\(what): nothing started")
+        equal(try? String(contentsOf: spigotFile, encoding: .utf8), spigotText, "\(what): the file is untouched")
+        await waitStopped(direct)
+    }
+
+    // A file that can't be written refuses the start; one already pinned that can't be written is read back and starts.
+    clear(direct)
+    jar(direct.paths.plugins, "MadeUpFarm.jar")
+    write("settings:\n  restart-on-crash: true\n", spigotFile)
+    chmod(direct.paths.root.path, 0o555)
+    await direct.refreshPlugins()
+    launches = []
+    await direct.start()
+    chmod(direct.paths.root.path, 0o755)
+    check(direct.blockers.first.map { $0.title.contains("couldn't be rewritten") || $0.title.contains("couldn't") } == true,
+          "a spigot.yml that can't be rewritten refuses the start: \(direct.blockers.map(\.title))")
+    equal(launches.count, 0, "and nothing started")
+    await waitStopped(direct)
+
+    // Read back: a pin whose written line doesn't read back as one plain setting is caught by reading what's on disk.
+    clear(direct)
+    try? fm.removeItem(at: spigotFile)
+    var readBack: String?
+    do {
+        try ServerController.pinSettingsFile(spigotFile, root: direct.paths.root, why: "a check", createIfMissing: true) { _ in [("restart-script", "{made-up: 1}")] }
+    } catch { readBack = error.localizedDescription }
+    check(readBack?.contains("didn't read back as written") == true, "a pin that doesn't read back as written refuses: \(readBack ?? "no refusal")")
+    // This one parses, but its key reads back without the trailing space, so the pinned key isn't found as written.
+    try? fm.removeItem(at: spigotFile)
+    var keyBack: String?
+    do {
+        try ServerController.pinSettingsFile(spigotFile, root: direct.paths.root, why: "a check", createIfMissing: true) { _ in [("restart-script ", "made-up")] }
+    } catch { keyBack = error.localizedDescription }
+    check(keyBack?.contains("didn't read back as written") == true, "a pin that parses but doesn't read back as the key written refuses: \(keyBack ?? "no refusal")")
+    try? fm.removeItem(at: spigotFile)
+
+    clear(direct)
+    jar(direct.paths.plugins, "MadeUpFarm.jar")
+    write("made up\n", direct.paths.root.appendingPathComponent("@made-up.jar"))
+    direct.profile.software.jarName = "@made-up.jar"
+    await direct.refreshPlugins()
+    launches = []
+    await direct.start()
+    check(direct.blockers.first?.title.contains("isn't a jar inside the copy") == true, "a jar named with @ refuses the start: \(direct.blockers.map(\.title))")
+    equal(launches.count, 0, "and nothing started")
+    await waitStopped(direct)
+    direct.profile.software.jarName = "server.jar"
+    try? fm.removeItem(at: direct.paths.root.appendingPathComponent("@made-up.jar"))
+
+    clear(direct)
+    jar(direct.paths.plugins, "MadeUpFarm.jar")
+    direct.profile.launch.preset = .recommended
+    let flagsBefore = direct.profile.software.recommendedFlags
+    direct.profile.software.recommendedFlags = ["-XX:+UseG1GC", "--add-modules", "@/made-up/opts.txt"]
+    await direct.refreshPlugins()
+    launches = []
+    await direct.start()
+    check(direct.blockers.first?.title.contains("@/made-up/opts.txt") == true, "a recommended flag with an @ value refuses the start: \(direct.blockers.map(\.title))")
+    equal(launches.count, 0, "and nothing started")
+    await waitStopped(direct)
+    direct.profile.software.recommendedFlags = flagsBefore
+    direct.profile.launch.preset = savedPreset
+    try? fm.removeItem(at: startScript)
+
     section("A copy set to start a program not named java doesn't start (K1009 re-review)")
     clear(direct)
     jar(direct.paths.plugins, "MadeUpFarm.jar")
@@ -729,10 +970,16 @@ import Foundation
     jar(c.paths.plugins, "MadeUpFarm.jar")
     jar(c.paths.plugins, "MadeUpFarm-old.jar", name: "MadeUpFarm")
     jar(c.paths.plugins, "MadeUpZed.jar")
+    let realSpigot = "settings:\n  restart-on-crash: true\n  restart-script: ./start.sh\n"
+    write(realSpigot, c.paths.root.appendingPathComponent("spigot.yml"))
     await c.refreshPlugins()
     launches = []
     await c.startTrial(.custom(title: "Two jars of one plugin", { _ in }))
-    if c.trialController != nil {
+    if let child = c.trialController {
+        let copySpigot = child.paths.root.appendingPathComponent("spigot.yml")
+        equal(spigotValue("restart-on-crash", copySpigot), "false", "a test copy made from a server gets restart-on-crash off")
+        equal(spigotValue("restart-script", copySpigot), ServerController.noRestartScript, "and the restart script pinned")
+        equal(try? String(contentsOf: c.paths.root.appendingPathComponent("spigot.yml"), encoding: .utf8), realSpigot, "while the server's own spigot.yml is untouched")
         launches = []
         await c.findTrialCulprit()
         let search = launches.map(\.jars)

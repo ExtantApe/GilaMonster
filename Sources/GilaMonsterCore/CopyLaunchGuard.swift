@@ -123,6 +123,13 @@ public enum CopyLaunchGuard {
             switch kind {
             case .refused(let reason):
                 removed.append(Removed(text: join(text), reason: reason))
+            case _ where value?.hasPrefix("@") == true:
+                // Kept off for the same reason as in Java's options, though Paper itself doesn't read option files
+                // (K1009 fourth review).
+                removed.append(Removed(text: join(text), reason: argfileReason))
+            case .insidePath where name == "log-pattern" && value.map({ $0.lowercased().contains("%h") || $0.lowercased().contains("%t") }) == true:
+                // Java's log file pattern reads %h as the home folder and %t as the temporary folder.
+                removed.append(Removed(text: join(text), reason: "it names the home or temporary folder, outside the copy"))
             case _ where inline == nil && value?.hasPrefix("-") == true:
                 // `--server-name -W`: Paper may read the -W as the value or as an option of its own, so it goes (K1009
                 // third review).
@@ -188,6 +195,7 @@ public enum CopyLaunchGuard {
     ]
     /// Aikar's flags mark themselves with a web address that nothing reads.
     static let markerProperties: Set<String> = ["using.aikars.flags", "aikars.new.flags"]
+    static let argfileReason = "it reads more options from a file GilaMonster doesn't check"
     static let javaUnknown = "it isn't a Java option GilaMonster knows is safe in a copy, so it could run code or reach outside"
 
     private static func isSize(_ value: Substring) -> Bool {
@@ -208,7 +216,7 @@ public enum CopyLaunchGuard {
             let arg = args[i]
             i += 1
             if arg.hasPrefix("@") {
-                removed.append(Removed(text: arg, reason: "it reads more options from a file GilaMonster doesn't check"))
+                removed.append(Removed(text: arg, reason: argfileReason))
                 continue
             }
             guard arg.hasPrefix("-"), arg.count > 1 else {
@@ -221,12 +229,21 @@ public enum CopyLaunchGuard {
                 removed.append(Removed(text: join(text), reason: reason))
                 continue
             }
+            // Java reads an argument starting with @ as a file of more options, wherever it is, so a value like that
+            // goes with its option (K1009 fourth review).
             if jvmKeptWithValue.contains(arg), i < args.count, !args[i].hasPrefix("-") {
-                kept += [arg, args[i]]
+                if args[i].hasPrefix("@") {
+                    removed.append(Removed(text: join([arg, args[i]]), reason: argfileReason))
+                } else {
+                    kept += [arg, args[i]]
+                }
                 i += 1
                 continue
             }
-            if let eq = arg.firstIndex(of: "="), jvmKeptWithValue.contains(String(arg[..<eq])) { kept.append(arg); continue }
+            if let eq = arg.firstIndex(of: "="), jvmKeptWithValue.contains(String(arg[..<eq])) {
+                if arg[arg.index(after: eq)...].hasPrefix("@") { removed.append(Removed(text: arg, reason: argfileReason)) } else { kept.append(arg) }
+                continue
+            }
             if jvmKeptPlain.contains(arg) { kept.append(arg); continue }
             if ["-Xms", "-Xmx", "-Xss", "-Xmn"].contains(where: { arg.hasPrefix($0) && isSize(arg.dropFirst($0.count)) }) {
                 kept.append(arg)
@@ -328,6 +345,13 @@ public enum CopyLaunchGuard {
     /// third review).
     static func optionValue(_ names: Set<String>, in launch: LaunchConfig?, root: URL) -> String? {
         parseServer(ArgumentString.split(launch?.serverArgs ?? ""), root: root).options.last { names.contains($0.name) }?.value
+    }
+
+    /// The spigot settings file a copy reads: `spigot.yml`, or the one its arguments name inside the copy (K1009
+    /// fourth review).
+    static func spigotSettings(_ launch: LaunchConfig?, root: URL) -> URL {
+        if let found = optionValue(["S", "spigot-settings"], in: launch, root: root), staysInside(found, root: root) { return root.appendingPathComponent(found) }
+        return root.appendingPathComponent("spigot.yml")
     }
 
     /// The bukkit settings file a copy reads: `bukkit.yml`, or the one its arguments name inside the copy.

@@ -32,6 +32,9 @@ public final class ServerProcess: @unchecked Sendable {
             for name in copyDroppedEnvironment { env[name] = nil }
             // The dynamic loader's settings could load a library into Java (K1009 third review).
             for name in env.keys where name.hasPrefix("DYLD_") { env[name] = nil }
+            // Java reads more options from several variables, and new ones come with new versions
+            // (JDK_AOT_VM_OPTIONS, for one), so every JAVA_, _JAVA_ and JDK_ variable goes (K1009 fourth review).
+            for name in env.keys where ["JAVA_", "_JAVA_", "JDK_"].contains(where: { name.uppercased().hasPrefix($0) }) { env[name] = nil }
         }
         return env
     }
