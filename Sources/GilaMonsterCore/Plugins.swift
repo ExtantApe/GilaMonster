@@ -13,6 +13,8 @@ public struct PluginDescriptor: Codable, Equatable, Sendable {
     public var depend: [String] = []
     public var softDepend: [String] = []
     public var isPaperPlugin = false
+    /// Other names this plugin answers to, as Paper reads `provides:`. Another plugin's `depend` can name one (K1009).
+    public var provides: [String] = []
 }
 
 public enum PluginYAML {
@@ -50,6 +52,7 @@ public enum PluginYAML {
         d.depend = lists["depend"] ?? []
         d.softDepend = (lists["softdepend"] ?? []) + (lists["loadbefore"] ?? [])
         d.isPaperPlugin = paper
+        d.provides = lists["provides"] ?? []
         if paper {
             // Paper's own format nests what a plugin needs, so the flat reading above never sees it (K804).
             let nested = paperDependencies(text)
@@ -145,7 +148,12 @@ public struct InstalledPlugin: Identifiable, Equatable, Sendable {
 
 public enum PluginScanner {
     public static func scan(_ paths: ServerPaths) async -> [InstalledPlugin] {
-        let files = FileOps.children(paths.plugins).filter {
+        await scan(folder: paths.plugins)
+    }
+
+    /// The jars in one folder, such as the plugins folder or its update folder.
+    public static func scan(folder: URL) async -> [InstalledPlugin] {
+        let files = FileOps.children(folder).filter {
             let n = $0.lastPathComponent.lowercased()
             return n.hasSuffix(".jar") || n.hasSuffix(".jar.disabled")
         }

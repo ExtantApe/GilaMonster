@@ -166,33 +166,41 @@ extension ServerController {
     /// be turned off stops the copy before it starts, and the error says which, so it never runs live from a copy (K1003).
     /// The move never replaces a file (K1007). When a switched-off jar of the same name is already there, the jar goes
     /// to the next free name ("name (2).jar.disabled"), so the copy can still run (K1009). An enabled jar whose
-    /// plugin.yml can't be read could be anything, so it's turned off too (K1009).
-    func switchOffOutwardPlugins(in copyPaths: ServerPaths, report: inout TrialReport) async throws {
-        func switchOff(_ plugin: InstalledPlugin) throws {
+    /// plugin.yml can't be read could be anything, so it's turned off too (K1009). The same goes for jars waiting in
+    /// the plugin update folder, which Paper puts in place over a jar of the same name as it starts. A plugins or
+    /// update folder that can't be read stops the copy, since nothing in it can be checked (K1009 review).
+    func switchOffOutwardPlugins(in copyPaths: ServerPaths, launch: LaunchConfig? = nil, report: inout TrialReport) async throws {
+        func switchOff(_ plugin: InstalledPlugin, in folder: URL, shown: String) throws {
             do {
-                guard let jar = FileOps.child(plugin.fileName, of: copyPaths.plugins) else { throw AppError("its file name can't be used") }
-                let off = FileOps.freeName(plugin.fileName + ".disabled", in: copyPaths.plugins)
-                try movePluginFile(jar, to: copyPaths.plugins.appendingPathComponent(off))
+                guard let jar = FileOps.child(plugin.fileName, of: folder) else { throw AppError("its file name can't be used") }
+                let off = FileOps.freeName(plugin.fileName + ".disabled", in: folder)
+                try movePluginFile(jar, to: folder.appendingPathComponent(off))
             } catch {
-                throw AppError("\(plugin.name) (\(plugin.fileName)) couldn't be switched off in the test copy, so the test copy was stopped before it started. \(Self.sentence(error.localizedDescription))")
+                throw AppError("\(plugin.name) (\(shown)) couldn't be switched off in the test copy, so the test copy was stopped before it started. \(Self.sentence(error.localizedDescription))")
             }
         }
-        // Said once, even when the copy is checked again after the change. The culprit search reads the first wording.
+        // Said once, even when the copy is checked again after the change.
         func note(_ text: String) { if !report.notes.contains(text) { report.notes.append(text) } }
         let keys = Self.outwardKeys(in: copyPaths)
-        for plugin in await PluginScanner.scan(copyPaths) where plugin.enabled {
+        for plugin in try await Self.listedPlugins(in: copyPaths.plugins, what: "plugins folder") where plugin.enabled {
             if plugin.descriptor == nil {
-                try switchOff(plugin)
+                try switchOff(plugin, in: copyPaths.plugins, shown: plugin.fileName)
                 note("\(plugin.fileName) couldn't be read, so GilaMonster can't tell whether it reaches outside. It's off in the copy.")
-            } else if Trial.disabledInCopies.contains(plugin.key) {
-                try switchOff(plugin)
+            } else if Self.isOutward(plugin, keys: Trial.disabledInCopies) {
+                try switchOff(plugin, in: copyPaths.plugins, shown: plugin.fileName)
                 note("\(plugin.name) is off in the copy, so it can't reach anything outside.")
-            } else if keys.contains(plugin.key) {
+            } else if Self.isOutward(plugin, keys: keys) {
                 // A plugin on an outside database would share it with the real server, and could change or migrate
                 // it from the copy (K158 audit). It's turned off in the copy instead.
-                try switchOff(plugin)
+                try switchOff(plugin, in: copyPaths.plugins, shown: plugin.fileName)
                 note("\(plugin.name) uses an outside database that the real server also uses, so it's off in the copy.")
             }
+        }
+        let update = try Self.updateFolder(copyPaths, launch: launch)
+        for plugin in try await Self.listedPlugins(in: update, what: "plugin update folder") where plugin.enabled && Self.isOutward(plugin, keys: keys) {
+            let shown = "\(update.lastPathComponent)/\(plugin.fileName)"
+            try switchOff(plugin, in: update, shown: shown)
+            note("\(shown) is waiting in the plugin update folder, and Paper would put it in place as the copy starts. It reaches outside or couldn't be read, so it's off in the copy.")
         }
     }
 
@@ -202,16 +210,74 @@ extension ServerController {
         Trial.disabledInCopies.union(Trial.databasePlugins(copyPaths).map { $0.lowercased() })
     }
 
-    /// The plugins in a copy that are on and reach outside, share the real server's database, or can't be read.
-    func outwardPluginsOn(in copyPaths: ServerPaths) async -> [InstalledPlugin] {
+    /// A plugin a copy must never run: one that can't be read, or one whose name, or a name it `provides:`, is in `keys`.
+    static func isOutward(_ plugin: InstalledPlugin, keys: Set<String>) -> Bool {
+        guard let descriptor = plugin.descriptor else { return true }
+        return keys.contains(plugin.key) || descriptor.provides.contains { keys.contains($0.lowercased()) }
+    }
+
+    /// `keys`, plus the plugins in `all` that are outward only through a name they provide.
+    static func expandOutward(_ keys: Set<String>, all: [InstalledPlugin]) -> Set<String> {
+        keys.union(all.filter { $0.descriptor != nil && isOutward($0, keys: keys) }.map(\.key))
+    }
+
+    /// The jars in one of a copy's plugin folders. A folder that can't be listed throws: an empty answer there would
+    /// read as all clear (K1009 review). A folder that isn't there has nothing in it.
+    static func listedPlugins(in folder: URL, what: String) async throws -> [InstalledPlugin] {
+        do {
+            _ = try FileOps.listing(folder)
+        } catch {
+            throw AppError("The \(what) in the test copy couldn't be read, so GilaMonster can't tell what would run, and the test copy was stopped before it started. \(Self.sentence(error.localizedDescription))")
+        }
+        return await PluginScanner.scan(folder: folder)
+    }
+
+    private static let updateFolderSetting = regex(#"^\s*update-folder\s*:(.*)$"#, [.anchorsMatchLines])
+
+    /// The folder Paper takes plugin updates from as it starts: `plugins/update`, or what the bukkit settings name.
+    /// A setting that leaves the plugins folder, or settings that can't be read, stop the copy (K1009 review).
+    static func updateFolder(_ copyPaths: ServerPaths, launch: LaunchConfig?) throws -> URL {
+        let settings = CopyLaunchGuard.bukkitSettings(launch, root: copyPaths.root)
+        var name = "update"
+        if FileOps.exists(settings) {
+            guard let text = try? String(contentsOf: settings, encoding: .utf8) else {
+                throw AppError("\(settings.lastPathComponent) in the test copy couldn't be read, so GilaMonster can't tell where Paper looks for plugin updates, and the test copy was stopped before it started.")
+            }
+            if let raw = updateFolderSetting.firstGroup(in: text) {
+                var value = raw.trimmingCharacters(in: .whitespaces)
+                if let hash = value.range(of: " #") { value = String(value[..<hash.lowerBound]).trimmingCharacters(in: .whitespaces) }
+                if let q = value.first, q == "\"" || q == "'", value.count >= 2, value.last == q { value = String(value.dropFirst().dropLast()) }
+                name = value
+            }
+        }
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\"), !name.hasPrefix("~") else {
+            throw AppError("\(settings.lastPathComponent) in the test copy sets the plugin update folder to \"\(name)\", outside the plugins folder, so GilaMonster can't check what Paper would put in place, and the test copy was stopped before it started.")
+        }
+        return copyPaths.plugins.appendingPathComponent(name, isDirectory: true)
+    }
+
+    /// The plugins in a copy that are on and reach outside, share the real server's database, or can't be read,
+    /// including any waiting in the plugin update folder. A folder that can't be read throws.
+    func outwardPluginsOn(in copyPaths: ServerPaths, launch: LaunchConfig? = nil) async throws -> [InstalledPlugin] {
         let keys = Self.outwardKeys(in: copyPaths)
-        return await PluginScanner.scan(copyPaths).filter { $0.enabled && ($0.descriptor == nil || keys.contains($0.key)) }
+        var still = try await Self.listedPlugins(in: copyPaths.plugins, what: "plugins folder").filter { $0.enabled && Self.isOutward($0, keys: keys) }
+        let update = try Self.updateFolder(copyPaths, launch: launch)
+        for p in try await Self.listedPlugins(in: update, what: "plugin update folder") where p.enabled && Self.isOutward(p, keys: keys) {
+            still.append(InstalledPlugin(fileName: "\(update.lastPathComponent)/\(p.fileName)", enabled: true, descriptor: p.descriptor, digests: nil, size: p.size))
+        }
+        return still
     }
 
     /// Names each plugin still on with its file, so the person can find it (K1009).
     static func stillOnMessage(_ still: [InstalledPlugin]) -> String {
         let names = still.map { "\($0.name) (\($0.fileName))" }.joined(separator: ", ")
         return "\(names) \(still.count == 1 ? "is" : "are") still on in the test copy and could reach outside it, so the test copy was stopped before it started."
+    }
+
+    /// Names what a copy's start command still has that a copy can't start with, and why (K1009 review).
+    static func launchRefusal(_ removed: [CopyLaunchGuard.Removed]) -> String {
+        let what = removed.map { "\($0.text) (\($0.reason))" }.joined(separator: "; ")
+        return "The test copy's start command has \(what), so the test copy was stopped before it started."
     }
 
     /// Runs once the change is in the copy and before it starts (K1007). An update applied to the copy can turn a
@@ -230,32 +296,35 @@ extension ServerController {
             let what = waiting.map(\.summary).joined(separator: ", ")
             throw AppError("A change in the test copy was still waiting to be made (\(what)), and it could switch on a plugin that reaches outside or point one at the real server's database, so the test copy was stopped before it started.")
         }
-        try await switchOffOutwardPlugins(in: child.paths, report: &report)
-        let still = await outwardPluginsOn(in: child.paths)
+        try await switchOffOutwardPlugins(in: child.paths, launch: child.profile.launch, report: &report)
+        let still = try await outwardPluginsOn(in: child.paths, launch: child.profile.launch)
         if !still.isEmpty { throw AppError(Self.stillOnMessage(still)) }
         await child.refreshPlugins()
     }
 
     /// The last check before a copy of a server starts, whatever started it: a test copy, each boot of the culprit
-    /// search, a backup drill, or a later start of a copy left open (K1009). It runs after waiting changes are made
-    /// and right before Java starts, switches off anything that reaches outside, and looks again. Nil when the copy
-    /// can start. Anything still on, or a switch-off that fails, refuses the start and names the plugin and its file.
-    /// The Lab is left to its own checks: it's built from its recipe, never copied from a server.
+    /// search, a backup drill, a test copy made from the Lab, or a later start of a copy left open (K1009). It runs
+    /// after waiting changes are made and right before Java starts. The start command must hold nothing that points
+    /// outside the copy or at another port. Then anything that reaches outside is switched off, and it looks again.
+    /// Nil when the copy can start. Anything else refuses the start and says why, naming the plugin and its file.
+    /// Only the Lab itself is left to its own checks: it's built from its recipe, never copied from a server. That's
+    /// read from its folder as well as its settings, so a copy of the Lab is still checked (K1009 review).
     func copyStartBlocker() async -> Blocker? {
-        guard isTrialCopy, !profile.isLab else { return nil }
-        var report = TrialReport()
-        do {
-            try await switchOffOutwardPlugins(in: paths, report: &report)
-        } catch {
-            appendWrapper(error.localizedDescription, level: .warn)
-            return Blocker(kind: .other, title: error.localizedDescription, detail: "Nothing in the copy was started.")
-        }
-        for line in report.notes { appendWrapper("Before starting: \(line)", level: .info) }
-        let still = await outwardPluginsOn(in: paths)
-        if !still.isEmpty {
-            let message = Self.stillOnMessage(still)
+        guard isTrialCopy, !isLab else { return nil }
+        func refuse(_ message: String) -> Blocker {
             appendWrapper(message, level: .warn)
             return Blocker(kind: .other, title: message, detail: "Nothing in the copy was started.")
+        }
+        let unsafe = CopyLaunchGuard.clean(profile.launch, root: paths.root).removed
+        if !unsafe.isEmpty { return refuse(Self.launchRefusal(unsafe)) }
+        var report = TrialReport()
+        do {
+            try await switchOffOutwardPlugins(in: paths, launch: profile.launch, report: &report)
+            for line in report.notes { appendWrapper("Before starting: \(line)", level: .info) }
+            let still = try await outwardPluginsOn(in: paths, launch: profile.launch)
+            if !still.isEmpty { return refuse(Self.stillOnMessage(still)) }
+        } catch {
+            return refuse(error.localizedDescription)
         }
         if !report.notes.isEmpty { await refreshPlugins() }
         return nil
@@ -276,10 +345,20 @@ extension ServerController {
         doc.set("management-server-enabled", "false")
         doc.set("motd", "Test copy of \(displayName)")
         try FileOps.writeAtomic(doc.text, to: copyPaths.properties)
-        try await switchOffOutwardPlugins(in: copyPaths, report: &report)
+        // The server's start command can name another plugins folder, worlds elsewhere or its own port. A copy keeps
+        // only what stays inside it, and the report names what was left out (K1009 review).
+        let (launch, leftOut) = CopyLaunchGuard.clean(profile.launch, root: copy)
+        for item in leftOut {
+            let line = "\(item.text) was left out of the copy's start command, because \(item.reason)."
+            if !report.notes.contains(line) { report.notes.append(line) }
+        }
+        try await switchOffOutwardPlugins(in: copyPaths, launch: launch, report: &report)
 
         var p = profile
         p.id = UUID()
+        p.launch = launch
+        // A copy of the Lab is a copy like any other, so it gets every copy check (K1009 review).
+        p.isLab = false
         p.name = "Test copy of \(displayName)"
         p.customName = p.name
         p.customNameSettled = true
@@ -469,7 +548,9 @@ extension ServerController {
     /// The suspects a culprit search can test in a copy, and the ones it can't (K1009). A suspect that needs, through
     /// `depend` at any depth, a plugin that reaches outside or shares the real server's database can't run in a copy
     /// without it, so it's left out, with the plugin it needs. Only plugins that are on are suspects.
-    static func culpritSuspects(_ all: [InstalledPlugin], outward: Set<String>) -> (testable: [String], untestable: [(name: String, needs: String)]) {
+    static func culpritSuspects(_ all: [InstalledPlugin], outward given: Set<String>) -> (testable: [String], untestable: [(name: String, needs: String)]) {
+        // A plugin that provides an outward plugin's name stands in for it, so it counts as outward too (K1009 review).
+        let outward = expandOutward(given, all: all)
         var testable: [String] = [], untestable: [(name: String, needs: String)] = []
         for p in all where p.enabled && p.descriptor != nil && !outward.contains(p.key) {
             if let needs = withDependencies([p.key], all: all).sorted().first(where: outward.contains) {
@@ -482,17 +563,43 @@ extension ServerController {
         return (Array(Set(testable)).sorted(), untestable.sorted { $0.name.lowercased() < $1.name.lowercased() })
     }
 
-    /// The plugins named, with everything they need through `depend`, at any depth. Lower-case names.
+    /// The plugins named, with everything they need through `depend`, at any depth. Lower-case names. A need that no
+    /// plugin is called, but that some plugins list under `provides:`, brings those plugins along (K1009 review).
     static func withDependencies(_ keys: Set<String>, all: [InstalledPlugin]) -> Set<String> {
+        let named = Set(all.map(\.key))
+        var providers: [String: [String]] = [:]
+        for p in all {
+            for alias in p.descriptor?.provides ?? [] { providers[alias.lowercased(), default: []].append(p.key) }
+        }
         var wanted = keys
         var grew = true
         while grew {
             grew = false
             for p in all where wanted.contains(p.key) {
-                for need in p.descriptor?.depend ?? [] where wanted.insert(need.lowercased()).inserted { grew = true }
+                for need in (p.descriptor?.depend ?? []).map({ $0.lowercased() }) {
+                    if wanted.insert(need).inserted { grew = true }
+                    if named.contains(need) { continue }
+                    for provider in providers[need] ?? [] where wanted.insert(provider).inserted { grew = true }
+                }
             }
         }
         return wanted
+    }
+
+    /// The jar the culprit search uses for each plugin name, when a copy has more than one jar of it: the shortest
+    /// file name, ignoring `.disabled`, then the first in order. The same jar every round, whatever is on now.
+    static func culpritJars(_ all: [InstalledPlugin]) -> [String: String] {
+        func base(_ name: String) -> String { name.hasSuffix(".disabled") ? String(name.dropLast(".disabled".count)) : name }
+        var chosen: [String: String] = [:]
+        for p in all where p.descriptor != nil {
+            if let current = chosen[p.key] {
+                let a = base(p.fileName), b = base(current)
+                if (a.count, a) < (b.count, b) { chosen[p.key] = p.fileName }
+            } else {
+                chosen[p.key] = p.fileName
+            }
+        }
+        return chosen
     }
 
     /// Finds which plugin causes a problem by booting the copy with half of them, then halving again.
@@ -508,11 +615,13 @@ extension ServerController {
             let wanted = Self.withDependencies(enabled, all: all)
             // Never reached while the suspects are worked out as below, and checked here so a change there can't
             // switch one on. Nothing is moved.
-            if let outward = wanted.intersection(Self.outwardKeys(in: child.paths)).sorted().first {
+            if let outward = wanted.intersection(Self.expandOutward(Self.outwardKeys(in: child.paths), all: all)).sorted().first {
                 return .couldNotRun("This step would have needed \(outward), which is off in copies.")
             }
+            // One jar per plugin name: two of the same plugin would both load, or clash (K1009 review).
+            let jars = Self.culpritJars(all)
             for p in all where p.descriptor != nil {
-                let on = wanted.contains(p.key)
+                let on = wanted.contains(p.key) && jars[p.key] == p.fileName
                 if on == p.enabled { continue }
                 do {
                     guard let url = FileOps.child(p.fileName, of: child.paths.plugins) else { throw AppError("its file name can't be used") }
@@ -545,6 +654,14 @@ extension ServerController {
 
         let all = await PluginScanner.scan(child.paths)
         let (suspects, untestable) = Self.culpritSuspects(all, outward: Self.outwardKeys(in: child.paths))
+        let jars = Self.culpritJars(all)
+        for key in Set(all.filter { $0.descriptor != nil }.map(\.key)).sorted() {
+            let files = all.filter { $0.descriptor != nil && $0.key == key }.map(\.fileName).sorted()
+            guard files.count > 1, let used = jars[key] else { continue }
+            let name = all.first { $0.key == key }?.name ?? key
+            let line = "The copy has more than one jar of \(name). The search only ever turned on \(used), and left \(files.filter { $0 != used }.joined(separator: ", ")) off."
+            if !report.notes.contains(line) { report.notes.append(line) }
+        }
         for left in untestable {
             let line = "\(left.name) needs \(left.needs), which is off in copies, so it can't be tested in a copy. The search left it out."
             if !report.notes.contains(line) { report.notes.append(line) }
