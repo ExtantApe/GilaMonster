@@ -100,21 +100,26 @@ enum JavaProperties {
     }
 }
 
-/// Reads bukkit.yml's `settings:` section strictly, and rewrites it so a copy's plugin updates and worlds stay inside
-/// the copy (K1009 second and third reviews). Paper reads the file with a full YAML reader, and YAML has many ways to
-/// write one key (escapes in quoted keys, values carried onto the next line, flow style, anchors and more). So this
-/// doesn't try to read them all. It reads only the plain layout Paper writes, and throws on anything else it finds:
+/// Reads the `settings:` section of bukkit.yml or spigot.yml strictly, and rewrites it so a copy's plugin updates and
+/// worlds stay inside the copy and Paper runs no restart script (K1009 second, third and fourth reviews). Paper reads
+/// these files with a full YAML reader, and YAML has many ways to write one key (escapes in quoted keys, values carried
+/// onto the next line, flow style, anchors, dotted keys read as paths and more). So this doesn't try to read them all.
+/// It reads only the plain layout Paper writes, and throws on anything else it finds:
 ///
-/// - at the top level, every line is a plain or plainly quoted key, with `settings:` once and nothing after it but a
-///   comment;
-/// - under `settings:`, every line is one `key: value` at one indent, the key plain or quoted without a backslash,
-///   the value plain, or quoted and closed on the same line, and no key twice;
+/// - at the top level, every line is a plain or plainly quoted key without a dot, with `settings:` once and nothing
+///   after it but a comment;
+/// - under `settings:`, each setting is a `key: value` line at one indent, the key plain or quoted without a backslash
+///   or a dot, the value plain (a quote inside it is fine), or quoted and closed on the same line, and no key twice. A
+///   setting with nothing after its colon may have deeper lines or a list under it, and those lines may only be keys
+///   without a dot or list items;
 /// - anywhere, no tab in an indent, no YAML document marker or directive, no flow value (`[` or `{`), no quoted value
 ///   left open at the end of its line, no backslash in a quoted key, and no line break YAML 1.1 knows that Swift's
 ///   line split doesn't (NEL, LS, PS).
 ///
-/// What passes has one reading: the top-level keys are the lines at column 0, and each setting is one line. A copy
-/// then gets the file back with `update-folder` set to `update` and `world-container` written in one plain form.
+/// What passes has one reading: the top-level keys are the lines at column 0, and each setting with a value is one
+/// line. A copy then gets the file back with its pinned settings written in one plain form, in place of whatever was
+/// there for those keys, lines under them included. A pinned setting read for its value (`world-container`) must
+/// have a value on its line.
 enum BukkitSettings {
     struct Ambiguous: Error { var why: String }
 
@@ -126,6 +131,8 @@ enum BukkitSettings {
         var childIndent: Int?
         /// Each setting: its line, key without quotes, and value without quotes or comment.
         var entries: [(line: Int, key: String, value: String)]
+        /// For a setting written as a section or a list, the lines that belong to it, by the setting's line.
+        var belongs: [Int: [Int]]
     }
 
     static let plainKeyCharacters = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
@@ -146,10 +153,12 @@ enum BukkitSettings {
         if content.count == 1, lines[content[0]].trimmingCharacters(in: .whitespaces) == "{}" {
             var empty = lines
             empty[content[0]] = ""
-            return Parsed(lines: empty, header: nil, childIndent: nil, entries: [])
+            return Parsed(lines: empty, header: nil, childIndent: nil, entries: [], belongs: [:])
         }
-        var parsed = Parsed(lines: lines, header: nil, childIndent: nil, entries: [])
+        var parsed = Parsed(lines: lines, header: nil, childIndent: nil, entries: [], belongs: [:])
         var inSettings = false
+        // The last setting had nothing after its colon, so deeper lines (or a list at its own indent) belong to it.
+        var open: Int?
         for (n, line) in lines.enumerated() {
             let lead = line.prefix { $0 == " " || $0 == "\t" }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -161,7 +170,11 @@ enum BukkitSettings {
             let indent = lead.count
             if indent == 0 {
                 guard let (key, value) = try keyLine(trimmed) else { throw Ambiguous(why: "a line at the top isn't a plain setting") }
+                // Paper splits a key at its dots, so `settings.update-folder:` at the top would set a setting
+                // (K1009 fourth review).
+                if key.contains(".") { throw Ambiguous(why: "a key at the top has a dot in it, which Paper reads as a path") }
                 inSettings = key == "settings"
+                open = nil
                 if inSettings {
                     if parsed.header != nil { throw Ambiguous(why: "it has more than one settings section") }
                     if !value.isEmpty, !value.hasPrefix("#") { throw Ambiguous(why: "its settings section is written on one line") }
@@ -173,35 +186,76 @@ enum BukkitSettings {
             }
             if !inSettings {
                 // Another section: only what could carry a line on, or hide a key, is refused.
-                if let (_, value) = try keyLine(trimmed) { try checkValue(value, strict: false) } else {
-                    var item = Substring(trimmed)
-                    if item.hasPrefix("- ") { item = item.dropFirst(2) }
-                    try checkValue(String(item).trimmingCharacters(in: .whitespaces), strict: false)
-                }
+                try checkLoose(trimmed, dotted: false)
                 continue
             }
             if parsed.childIndent == nil { parsed.childIndent = indent }
-            guard indent == parsed.childIndent else { throw Ambiguous(why: "a settings value is carried onto another line, or nested") }
+            let child = parsed.childIndent!
+            if indent < child { throw Ambiguous(why: "a settings line is indented less than the ones before it") }
+            if indent > child || trimmed == "-" || trimmed.hasPrefix("- ") {
+                // Inside a setting written as a section or a list. Only a key or a list item may be here; anything
+                // else would carry a value on from the line before.
+                guard let owner = open else { throw Ambiguous(why: "a settings value is carried onto another line") }
+                try checkLoose(trimmed, dotted: true)
+                parsed.belongs[owner, default: []].append(n)
+                continue
+            }
             guard let (key, raw) = try keyLine(trimmed) else { throw Ambiguous(why: "a settings line isn't a plain key and value") }
-            let value = try checkValue(raw, strict: true)
+            if key.contains(".") { throw Ambiguous(why: "a setting's key has a dot in it, which Paper reads as a path") }
             if parsed.entries.contains(where: { $0.key == key }) { throw Ambiguous(why: "it sets \(key) more than once") }
-            parsed.entries.append((n, key, value))
+            if raw.isEmpty || raw.hasPrefix("#") {
+                open = n
+                parsed.entries.append((n, key, ""))
+            } else {
+                open = nil
+                parsed.entries.append((n, key, try checkValue(raw, strict: true)))
+            }
         }
         return parsed
     }
 
-    /// What `key` is set to under `settings:`, or nil when it isn't set. Throws on anything `parse` refuses.
-    static func value(of key: String, in text: String) throws -> String? {
-        try parse(text).entries.first { $0.key == key }?.value
+    /// A line inside another section, or inside a setting written as a section: a key and value, or list items (any
+    /// number of `- ` before it). `dotted` refuses a key with a dot, as Paper would read it as a path. Throws on
+    /// anything that could carry a line on or hide a key. Inside settings, a line that is neither throws too.
+    private static func checkLoose(_ trimmed: String, dotted: Bool) throws {
+        var item = Substring(trimmed)
+        var listed = false
+        while item == "-" || item.hasPrefix("- ") { item = item.dropFirst().drop { $0 == " " }; listed = true }
+        let body = String(item)
+        if let (key, value) = try keyLine(body) {
+            if dotted, key.contains(".") { throw Ambiguous(why: "a setting's key has a dot in it, which Paper reads as a path") }
+            try checkValue(value, strict: false)
+        } else {
+            if dotted, !listed { throw Ambiguous(why: "a settings value is carried onto another line") }
+            try checkValue(body, strict: false)
+        }
     }
 
-    /// The file with `update-folder: update`, and `world-container` written single-quoted when it's set (nil leaves
-    /// it out), in the settings section. Everything else is kept as it was.
-    static func pinned(_ parsed: Parsed, worldContainer: String?) -> String {
-        let drop = Set(parsed.entries.filter { ["update-folder", "world-container"].contains($0.key) }.map(\.line))
+    /// What `key` is set to under `settings:`, or nil when it isn't set. Throws on anything `parse` refuses.
+    static func value(of key: String, in text: String) throws -> String? {
+        try setting(key, in: parse(text))
+    }
+
+    /// What `key` is set to in what `parse` read, or nil when it isn't set. A setting written as a section, a list or
+    /// nothing throws: Paper would read it as something other than a folder name, and an empty world folder is the
+    /// top of the disk (K1009 fourth review).
+    static func setting(_ key: String, in parsed: Parsed) throws -> String? {
+        guard let entry = parsed.entries.first(where: { $0.key == key }) else { return nil }
+        if entry.value.isEmpty { throw Ambiguous(why: "its \(key) setting has no value on its line") }
+        return entry.value
+    }
+
+    /// The file with each of `pins` written as one setting line (a nil value leaves the key out), in place of any
+    /// line for those keys and whatever belonged to them. Everything else is kept as it was.
+    static func pinned(_ parsed: Parsed, pins: [(key: String, line: String?)]) -> String {
+        let keys = Set(pins.map(\.key))
+        var drop = Set<Int>()
+        for entry in parsed.entries where keys.contains(entry.key) {
+            drop.insert(entry.line)
+            drop.formUnion(parsed.belongs[entry.line] ?? [])
+        }
         let pad = String(repeating: " ", count: parsed.childIndent ?? 2)
-        var ours = ["\(pad)update-folder: update"]
-        if let worldContainer { ours.append("\(pad)world-container: '\(worldContainer.replacingOccurrences(of: "'", with: "''"))'") }
+        let ours = pins.compactMap { pin in pin.line.map { "\(pad)\(pin.key): \($0)" } }
         var out: [String] = []
         for (n, line) in parsed.lines.enumerated() where !drop.contains(n) {
             out.append(line)
@@ -211,6 +265,15 @@ enum BukkitSettings {
         if parsed.header == nil { out += ["settings:"] + ours }
         return out.joined(separator: "\n") + "\n"
     }
+
+    /// The bukkit settings with `update-folder: update`, and `world-container` written single-quoted when it's set
+    /// (nil leaves it out).
+    static func pinned(_ parsed: Parsed, worldContainer: String?) -> String {
+        pinned(parsed, pins: [("update-folder", "update"), ("world-container", worldContainer.map(quoted))])
+    }
+
+    /// A value in single quotes, as YAML reads it back.
+    static func quoted(_ value: String) -> String { "'\(value.replacingOccurrences(of: "'", with: "''"))'" }
 
     /// A `key: value` line's key, without quotes, and the rest after the colon. Nil when it isn't one. A quoted key with
     /// a backslash throws: YAML would read an escape there that this doesn't.
@@ -281,7 +344,8 @@ enum BukkitSettings {
             if "-?:,%@`".contains(first), !(first == "-" && value.dropFirst().first?.isNumber == true) {
                 throw Ambiguous(why: "a setting's value starts with a character YAML reads specially")
             }
-            if value.contains(": ") || value.hasSuffix(":") || value.contains("\\") || value.contains("\"") || value.contains("'") {
+            // A quote after the first character is part of a plain value in YAML (`Server's closed`).
+            if value.contains(": ") || value.hasSuffix(":") || value.contains("\\") {
                 throw Ambiguous(why: "a setting's value has characters GilaMonster doesn't read")
             }
         }
@@ -357,9 +421,10 @@ extension ServerController {
             text = ""
         }
         do {
-            if try JavaProperties.value("server-ip", in: text) == "127.0.0.1",
-               try JavaProperties.entries(text).filter({ $0.key == "server-ip" }).count == 1 { return }
-            try FileOps.writeAtomic(try JavaProperties.pinned(text, key: "server-ip", value: "127.0.0.1"), to: file)
+            // A chat filter service is a connection outward, so a copy has none (K1009 fourth review).
+            var out = try JavaProperties.pinned(text, key: "server-ip", value: "127.0.0.1")
+            out = try JavaProperties.pinned(out, key: "text-filtering-config", value: "")
+            if out != text { try FileOps.writeAtomic(out, to: file) }
         } catch is JavaProperties.Unreadable {
             throw AppError("server.properties in the test copy has a broken escape, so GilaMonster can't tell what the server would read, and the test copy was stopped before it started.")
         } catch {
@@ -374,29 +439,77 @@ extension ServerController {
     static func pinCopySettings(_ copyPaths: ServerPaths, launch: LaunchConfig?) throws {
         let root = copyPaths.root
         let file = CopyLaunchGuard.bukkitSettings(launch, root: root)
+        let why = "where Paper would take plugin updates from or keep worlds"
+        try pinSettingsFile(file, root: root, why: why, createIfMissing: false) { parsed in
+            let container = try BukkitSettings.setting("world-container", in: parsed)
+            if let container, !staysInside(container, base: root, root: root) {
+                throw AppError("The test copy's world folder is set to \"\(container)\", outside the copy, where it could change the real server's worlds, so the test copy was stopped before it started.")
+            }
+            return [("update-folder", "update"), ("world-container", container.map(BukkitSettings.quoted))]
+        }
+    }
+
+    /// The restart script a copy is given: a path under server.properties, a plain file, so nothing can ever be there
+    /// and Paper finds no script to run.
+    static let noRestartScript = "server.properties/no-restart-script-in-a-test-copy"
+
+    /// Rewrites the copy's spigot settings so Paper never runs a restart script (K1009 fourth review). A plugin that
+    /// hangs the server is what the culprit search boots, and on a crash or a restart Paper runs `restart-script`
+    /// (by default the real server's `./start.sh`) when it's a file. So `restart-on-crash` is false and the script
+    /// names a path that can't be a file. A missing file is written with just those two settings, since Paper's
+    /// defaults would turn the restart on. Throws, refusing the start, on anything the reader won't handle.
+    static func pinCopySpigot(_ copyPaths: ServerPaths, launch: LaunchConfig?) throws {
+        let root = copyPaths.root
+        let file = CopyLaunchGuard.spigotSettings(launch, root: root)
+        try pinSettingsFile(file, root: root, why: "whether Paper would run a restart script", createIfMissing: true) { _ in
+            [("restart-on-crash", "false"), ("restart-script", noRestartScript)]
+        }
+    }
+
+    /// Reads a settings file with `BukkitSettings.parse`, writes it back with `pins` (made from what was read), then
+    /// reads the file again and throws unless each pinned key is set once, to what was written (K1009 fourth review).
+    static func pinSettingsFile(_ file: URL, root: URL, why: String, createIfMissing: Bool,
+                                        pins makePins: (BukkitSettings.Parsed) throws -> [(key: String, line: String?)]) throws {
+        let name = file.lastPathComponent
         let stopped = "so the test copy was stopped before it started."
         guard resolvesInside(file, root: root) else {
-            throw AppError("\(file.lastPathComponent) in the test copy leads outside the copy, \(stopped)")
+            throw AppError("\(name) in the test copy leads outside the copy, \(stopped)")
         }
-        guard FileOps.exists(file) else { return }
-        guard let text = try? String(contentsOf: file, encoding: .utf8) else {
-            throw AppError("\(file.lastPathComponent) in the test copy couldn't be read, so GilaMonster can't tell where Paper would take plugin updates from or keep worlds, \(stopped)")
-        }
-        let parsed: BukkitSettings.Parsed
-        do {
-            parsed = try BukkitSettings.parse(text)
-        } catch let e as BukkitSettings.Ambiguous {
-            throw AppError("\(file.lastPathComponent) in the test copy can't be checked, because \(e.why), so GilaMonster can't be sure where Paper would take plugin updates from or keep worlds, \(stopped)")
-        }
-        let container = parsed.entries.first { $0.key == "world-container" }?.value
-        if let container, !staysInside(container, base: root, root: root) {
-            throw AppError("The test copy's world folder is set to \"\(container)\", outside the copy, where it could change the real server's worlds, \(stopped)")
-        }
-        let out = BukkitSettings.pinned(parsed, worldContainer: container)
-        if out != text {
-            do { try FileOps.writeAtomic(out, to: file) } catch {
-                throw AppError("\(file.lastPathComponent) in the test copy couldn't be rewritten to keep plugin updates and worlds inside it, \(stopped) \(Self.sentence(error.localizedDescription))")
+        let text: String
+        if FileOps.exists(file) {
+            guard let read = try? String(contentsOf: file, encoding: .utf8) else {
+                throw AppError("\(name) in the test copy couldn't be read, so GilaMonster can't tell \(why), \(stopped)")
             }
+            text = read
+        } else if createIfMissing {
+            text = ""
+        } else {
+            return
+        }
+        func parse(_ text: String) throws -> BukkitSettings.Parsed {
+            do { return try BukkitSettings.parse(text) } catch let e as BukkitSettings.Ambiguous {
+                throw AppError("\(name) in the test copy can't be checked, because \(e.why), so GilaMonster can't be sure \(why), \(stopped)")
+            }
+        }
+        let parsed = try parse(text)
+        let pins: [(key: String, line: String?)]
+        do { pins = try makePins(parsed) } catch let e as BukkitSettings.Ambiguous {
+            throw AppError("\(name) in the test copy can't be checked, because \(e.why), so GilaMonster can't be sure \(why), \(stopped)")
+        }
+        let out = BukkitSettings.pinned(parsed, pins: pins)
+        if out != text || !FileOps.exists(file) {
+            do { try FileOps.writeAtomic(out, to: file) } catch {
+                throw AppError("\(name) in the test copy couldn't be rewritten, so GilaMonster can't be sure \(why), \(stopped) \(Self.sentence(error.localizedDescription))")
+            }
+        }
+        // Read back what's on disk: each pinned key once, as written, and nothing else for a key left out.
+        guard let back = try? String(contentsOf: file, encoding: .utf8), let reread = try? BukkitSettings.parse(back),
+              pins.allSatisfy({ pin in
+                  let found = reread.entries.filter { $0.key == pin.key }
+                  guard let line = pin.line else { return found.isEmpty }
+                  return found.count == 1 && (try? BukkitSettings.checkValue(line, strict: true)) == found[0].value
+              }) else {
+            throw AppError("\(name) in the test copy didn't read back as written, so GilaMonster can't be sure \(why), \(stopped)")
         }
     }
 

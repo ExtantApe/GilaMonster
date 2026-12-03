@@ -295,7 +295,7 @@ extension ServerController {
     /// Why a copy's server jar can't be started, or nil. It must be a plain file name inside the copy (K1009 third
     /// review).
     static func copyJarProblem(_ jarName: String, root: URL) -> String? {
-        guard !jarName.hasPrefix("-"), !jarName.contains("/"), staysInside(jarName, base: root, root: root) else {
+        guard !jarName.hasPrefix("-"), !jarName.hasPrefix("@"), !jarName.contains("/"), staysInside(jarName, base: root, root: root) else {
             return "The test copy is set to start \(jarName), which isn't a jar inside the copy, so the test copy was stopped before it started."
         }
         return nil
@@ -349,6 +349,7 @@ extension ServerController {
         do {
             try Self.pinCopyAddress(paths)
             try Self.pinCopySettings(paths, launch: profile.launch)
+            try Self.pinCopySpigot(paths, launch: profile.launch)
         } catch {
             return refuse(error.localizedDescription)
         }
@@ -394,6 +395,8 @@ extension ServerController {
         }
         // Paper takes plugin updates only from plugins/update in the copy, and keeps worlds where they were checked.
         try Self.pinCopySettings(copyPaths, launch: launch)
+        // And never runs the real server's restart script (K1009 fourth review).
+        try Self.pinCopySpigot(copyPaths, launch: launch)
         try await switchOffOutwardPlugins(in: copyPaths, launch: launch, report: &report)
 
         var p = profile
