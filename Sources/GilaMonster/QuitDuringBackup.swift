@@ -47,8 +47,11 @@ struct QuitDuringBackupView: View {
     /// second key or VoiceOver press can't land on Cancel Backup and Quit (K860 review).
     @FocusState private var focus: QuitButton?
     @AccessibilityFocusState private var voiceOver: QuitButton?
+    /// Each button's width as drawn, so the panel is never narrower than its widest button (K903).
+    @State private var buttonWidths: [QuitButton: CGFloat] = [:]
 
     private func reported(_ button: QuitButton) -> some ViewModifier { FrameReport(button: button, report: buttonFrames) }
+    private func measured(_ button: QuitButton) -> some ViewModifier { WidthReport { [button] width in buttonWidths[button] = width } }
 
     /// The sentence at the top: a test copy says so when no backup is running (K935).
     private var heading: String {
@@ -82,19 +85,24 @@ struct QuitDuringBackupView: View {
                     .foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             }
             // Each button is as wide as its label, and the row wraps when the three don't fit (K820 review: two of
-            // them were cut short at the default text size).
+            // them were cut short at the default text size). They are GilaMonster's own buttons, which grow with the
+            // text in height, padding and font (K903): the system's buttons kept one height at every text size. The
+            // panel is at least as wide as the widest of them, so no label is cut.
             // Once Wait is clicked its place stays, empty and the same size (K860 review). The row hugs the trailing
             // edge, so without it Cancel Backup and Quit slid into Wait's spot, and a second click on the same place
             // cancelled the backup and quit. The empty place can't be pressed, focused or read out.
             WrapRow(trailing: true) {
-                Button("Keep Using GilaMonster") { choose(.keepUsing) }
-                    .keyboardShortcut(.cancelAction).fixedSize().modifier(reported(.keepUsing))
+                Button("Keep Using GilaMonster") { choose(.keepUsing) }.buttonStyle(.themed)
+                    .keyboardShortcut(.cancelAction).fixedSize().modifier(reported(.keepUsing)).modifier(measured(.keepUsing))
                     .focused($focus, equals: .keepUsing).accessibilityFocused($voiceOver, equals: .keepUsing)
-                Button(state.progress.isEmpty && state.testCopy ? "Cancel Copy and Quit" : "Cancel Backup and Quit", role: .destructive) { choose(.cancelAndQuit) }.fixedSize().modifier(reported(.cancelAndQuit))
+                // Destructive, drawn in the danger colour with its outline, and never the default button: Return
+                // presses Wait, and Escape presses Keep Using.
+                Button(state.progress.isEmpty && state.testCopy ? "Cancel Copy and Quit" : "Cancel Backup and Quit", role: .destructive) { choose(.cancelAndQuit) }.buttonStyle(.themedDanger)
+                    .fixedSize().modifier(reported(.cancelAndQuit)).modifier(measured(.cancelAndQuit))
                 if state.waiting {
-                    Button("Wait, Then Quit") {}.fixedSize().hidden().disabled(true).accessibilityHidden(true).modifier(reported(.waitSpace))
+                    Button("Wait, Then Quit") {}.buttonStyle(.themedPrimary).fixedSize().hidden().disabled(true).accessibilityHidden(true).modifier(reported(.waitSpace)).modifier(measured(.waitSpace))
                 } else {
-                    Button("Wait, Then Quit") { choose(.wait) }.keyboardShortcut(.defaultAction).fixedSize().modifier(reported(.wait))
+                    Button("Wait, Then Quit") { choose(.wait) }.buttonStyle(.themedPrimary).keyboardShortcut(.defaultAction).fixedSize().modifier(reported(.wait)).modifier(measured(.wait))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -102,12 +110,21 @@ struct QuitDuringBackupView: View {
                 if waiting { focus = .keepUsing; voiceOver = .keepUsing }
             }
         }
-        .padding(20)
-        .frame(width: Theme.sheet(480))
+        .padding(QuitPanelPlacement.padding)
+        .frame(width: QuitPanelPlacement.width(sheet: Theme.sheet(480), widestButton: buttonWidths.values.max() ?? 0))
         // The buttons keep their place when the words above get shorter: the content sits at the bottom of the
         // window until the window is fitted to it, which keeps its bottom edge (K860 review).
         .frame(maxHeight: .infinity, alignment: .bottom)
         .background(Theme.background)
+        .typeRoot()
+    }
+}
+
+/// Reports a button's width as drawn.
+private struct WidthReport: ViewModifier {
+    let report: (CGFloat) -> Void
+    func body(content: Content) -> some View {
+        content.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { report($0) }
     }
 }
 
@@ -201,6 +218,8 @@ private final class QuitPanel: NSPanel {
         panel.center()
         NSApp.activate()
         panel.makeKeyAndOrderFront(nil)
+        // Once the buttons have been measured, the panel fits them, on the screen.
+        DispatchQueue.main.async { [weak self] in self?.fit() }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -214,12 +233,24 @@ private final class QuitPanel: NSPanel {
         if TrialCopies.waitIsOver(backupsRunning: state.progress.count) { finish(.wait) } else { fit() }
     }
 
-    /// Fits the panel to its content, keeping its bottom edge, so the buttons stay where they are (K860 review).
+    /// Fits the panel to its content, keeping its bottom edge, so the buttons stay where they are (K860 review). It
+    /// moves only as far as it must to stay on the screen's usable area (K903): grown taller or wider by larger text,
+    /// it never runs off the top or the side.
     private func fit() {
         guard let panel, let host = panel.contentView else { return }
         var frame = panel.frameRect(forContentRect: NSRect(origin: .zero, size: host.fittingSize))
         frame.origin = panel.frame.origin
+        frame = QuitPanelPlacement.fitted(frame, to: frame.size, visible: visibleArea)
         if frame != panel.frame { panel.setFrame(frame, display: true) }
+    }
+
+    /// The usable area of the screen the panel is on, clear of the menu bar and the Dock. None for the snapshot's
+    /// made-up question, which sits off every screen on purpose.
+    private var visibleArea: CGRect? {
+        #if DEBUG
+        if previewOrigin != nil { return nil }
+        #endif
+        return (panel?.screen ?? NSScreen.main)?.visibleFrame
     }
 
     /// Answers a button. Says whether the press counted: a press of Cancel Backup and Quit in the moment after Wait

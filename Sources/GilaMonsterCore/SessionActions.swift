@@ -137,7 +137,11 @@ public struct SessionApproval: Identifiable, Equatable, Sendable {
     public var extensions = 0
 
     /// "Head of Games wants to stop Made-up Server". The caller's name is their own claim.
-    public var sentence: String { "\(caller) wants to \(action.verb(recipe: recipe)) \(server)" }
+    public var sentence: String { words.sentence }
+
+    /// The same sentence in its two pieces, built apart, so the prompt sets the server's name on lines of its own
+    /// (K903).
+    public var words: AskWords { AskWords(caller: caller, action: action, recipe: recipe, server: server) }
 
     /// Whether the prompt offers Allow for today.
     public var canAllowForToday: Bool { action.todayFamily != nil }
@@ -491,4 +495,26 @@ extension SessionAccessService {
             return refuse(error.localizedDescription)
         }
     }
+}
+
+/// The Allow prompt's sentence as two pieces of text: who wants what, then the server's name. The prompt shows the
+/// name on lines of its own, whole and never cut short, because this is a security prompt. The pieces are kept apart
+/// from the start (K903), so where the name begins is known from how the sentence was built. Before, the finished
+/// sentence was searched for the name, which a name with odd spacing or one that starts with an accent mark could
+/// throw off, and any change to the sentence's wording could have too.
+public struct AskWords: Equatable, Sendable {
+    /// "Head of Games wants to stop". The caller's name is their own claim, and may hold any text.
+    public let lead: String
+    /// The server's name, exactly as the owner named it.
+    public let server: String
+
+    public init(lead: String, server: String) { self.lead = lead; self.server = server }
+
+    /// "<caller> wants to <verb>", then the server's name, as a request's prompt says it.
+    public init(caller: String, action: SessionAction, recipe: String?, server: String) {
+        self.init(lead: "\(caller) wants to \(action.verb(recipe: recipe))", server: server)
+    }
+
+    /// The whole sentence, for VoiceOver, notifications and the log.
+    public var sentence: String { lead.isEmpty ? server : "\(lead) \(server)" }
 }

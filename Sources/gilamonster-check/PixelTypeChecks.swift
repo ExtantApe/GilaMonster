@@ -1,3 +1,4 @@
+import CoreText
 import CryptoKit
 import Foundation
 import GilaMonsterCore
@@ -250,13 +251,14 @@ import GilaMonsterCore
     let quit = source("QuitDuringBackup.swift")
     // K860 review: once Wait is clicked, its place is kept, the buttons stay at the bottom, and a pointer click on Cancel
     // Backup and Quit straight after Wait is ignored. --snapshot drives the real panel and measures it.
-    check(quit.contains("Button(\"Wait, Then Quit\") {}.fixedSize().hidden().disabled(true).accessibilityHidden(true)") && quit.contains(".frame(maxHeight: .infinity, alignment: .bottom)")
+    check(quit.contains("Button(\"Wait, Then Quit\") {}.buttonStyle(.themedPrimary).fixedSize().hidden().disabled(true).accessibilityHidden(true)") && quit.contains(".frame(maxHeight: .infinity, alignment: .bottom)")
           && quit.contains("frame.origin = panel.frame.origin"), "after Wait, its place stays empty and the buttons don't move")
     check(quit.contains("guard SessionAskPlacement.acceptsAnyPress(sinceChange: ProcessInfo.processInfo.systemUptime - waitChosen) else {") && quit.contains("if !state.waiting { waitChosen = ProcessInfo.processInfo.systemUptime }")
           && !quit.contains("pointerEvent()") && !quit.contains("accepts(pointer:"), "every press of Cancel Backup and Quit straight after Wait waits out the guard, on the uptime clock, whatever it came from")
     check(!SessionAskPlacement.acceptsAnyPress(sinceChange: 0) && !SessionAskPlacement.acceptsAnyPress(sinceChange: 0.5) && !SessionAskPlacement.acceptsAnyPress(sinceChange: .nan)
           && SessionAskPlacement.acceptsAnyPress(sinceChange: 1.0) && SessionAskPlacement.acceptsAnyPress(sinceChange: .infinity), "a press of Cancel within 0.8 seconds of Wait, or at an unknown time, is refused; later, or with no Wait, it counts")
     check(quit.contains("if waiting { focus = .keepUsing; voiceOver = .keepUsing }") && quit.contains(".focused($focus, equals: .keepUsing).accessibilityFocused($voiceOver, equals: .keepUsing)"), "after Wait, the keyboard focus and VoiceOver move to Keep Using")
+    quitButtonsGrow(quit)
     check(quit.contains("if Self.current === self { Self.current = nil }") && !quit.contains("        Self.current = nil\n"), "a made-up question's answer leaves the real current question alone")
     let stale = folder("stale-reports")
     for name in snapshotReports { write("checked the quit question\n", stale.appendingPathComponent(name)) }
@@ -282,27 +284,38 @@ import GilaMonsterCore
     }
     check(fixedWidths.isEmpty, "no sheet has a fixed width that larger text can't grow: \(fixedWidths.joined(separator: ", "))")
     check(type.contains("font(token.font).tracking(CGFloat(token.resolved.tracking)).textCase(.uppercase)") && type.components(separatedBy: ".tracking(").count == 2, "extra spacing is applied in one place, for headings only")
-    let cut = PixelType.split("helper wants to stop A Long Made-up Name", around: "A Long Made-up Name")
-    check(cut?.before == "helper wants to stop" && cut?.after == "", "a long name is cut out whole, for a line to itself")
-    check(PixelType.split("helper wants to stop it", around: "Made-up Server") == nil, "a sentence without the name isn't cut")
-    // K860 review: the name is the sentence's last words. Earlier copies of the same text are never the ones set apart.
-    let twice = PixelType.split("Hilltop helper wants to stop Hilltop", around: "Hilltop")
-    check(twice?.before == "Hilltop helper wants to stop" && twice?.after == "", "a name that is also in the caller's name is cut out at the end")
-    let inVerb = PixelType.split("helper wants to restart art", around: "art")
-    check(inVerb?.before == "helper wants to restart" && inVerb?.after == "", "a name that is also part of the verb is cut out at the end")
-    let inWord = PixelType.split("backstop wants to stop stop", around: "stop")
-    check(inWord?.before == "backstop wants to stop" && inWord?.after == "", "a name that is also inside a word and the verb is cut out at the end")
-    check(PixelType.split("helper wants to stop Bigtown", around: "town") == nil, "a name found only inside the last word isn't cut")
-    check(PixelType.split("helper wants to stop Made-up Server now", around: "Made-up Server") == nil, "a name that isn't at the end isn't cut")
-    check(PixelType.split("Made-up Server", around: "Made-up Server").map { $0.before == "" && $0.after == "" } == true, "a sentence that is only the name gives it a line to itself")
-    check(prompts.contains("Text(server).type(.prompt).fixedSize(horizontal: false, vertical: true)") && !prompts.contains(".truncationMode(.middle)") && !prompts.contains(".lineLimit(1).truncationMode")
-          && prompts.contains(".accessibilityLabel(sentence)") && prompts.contains("AskSentence(sentence: ask.sentence, server: ask.server)"), "the prompt wraps the name, never cuts it, and VoiceOver gets the plain sentence")
+    // K903: the sentence is built as two pieces, who wants what and then the server's name, and the prompt sets the
+    // name apart by those pieces. Nothing searches the finished sentence for the name.
+    func askWords(_ caller: String, _ action: SessionAction, _ server: String, recipe: String? = nil) -> AskWords {
+        AskWords(caller: caller, action: action, recipe: recipe, server: server)
+    }
+    let plain = askWords("Made-up Session", .stop, "Made-up Server")
+    check(plain == AskWords(lead: "Made-up Session wants to stop", server: "Made-up Server") && plain.sentence == "Made-up Session wants to stop Made-up Server", "the sentence is who wants what, then the server's name")
+    let long = askWords("helper", .stop, "A Very Long Made-up Realm Name Here")
+    check(long.lead == "helper wants to stop" && long.server == "A Very Long Made-up Realm Name Here", "a long name is kept whole, for lines of its own")
+    // A session's name is its own claim, so it can hold the server's name, or the whole of what follows it.
+    let named = askWords("Hilltop helper", .stop, "Hilltop")
+    check(named.lead == "Hilltop helper wants to stop" && named.server == "Hilltop", "a session name that holds the server's name still sets the server's name apart")
+    let echo = askWords("Bot wants to stop Hilltop", .stop, "Hilltop")
+    check(echo.lead == "Bot wants to stop Hilltop wants to stop" && echo.server == "Hilltop" && echo.sentence == "Bot wants to stop Hilltop wants to stop Hilltop", "a session name that copies the whole sentence still splits where the server's name was put")
+    let inVerb = askWords("helper", .restart, "art"), inWord = askWords("backstop", .stop, "stop")
+    check(inVerb.lead == "helper wants to restart" && inVerb.server == "art" && inWord.lead == "backstop wants to stop" && inWord.server == "stop", "a name that is also part of the verb or inside a word is set apart where it was put")
+    let inRecipe = askWords("helper", .publish, "Hilltop", recipe: "Hilltop")
+    check(inRecipe.lead == "helper wants to publish the newest Hilltop build for" && inRecipe.server == "Hilltop", "a name that is also the recipe's name is set apart where it was put")
+    // Names the old search of the finished sentence got wrong: it found no place to cut, so the name ran on in the
+    // sentence with no lines of its own.
+    let accent = askWords("helper", .stop, "\u{301}Hilltop"), spaces = askWords("helper", .stop, "  ")
+    check(accent.server == "\u{301}Hilltop" && accent.lead == "helper wants to stop" && spaces.server == "  " && spaces.lead == "helper wants to stop", "a name that starts with an accent mark, or is only spaces, still gets lines of its own")
+    check(AskWords(lead: "", server: "Made-up Server").sentence == "Made-up Server", "a sentence that is only the name has no leading space")
+    let core = (try? String(contentsOf: repo.appendingPathComponent("Sources/GilaMonsterCore/PixelType.swift"), encoding: .utf8)) ?? ""
+    check(!core.isEmpty && !core.contains("func split(_ sentence") && !prompts.contains("PixelType.split(") && !prompts.contains(".range(of: server"), "the prompt never searches the finished sentence for the server's name")
+    check(prompts.contains("Text(words.server).type(.prompt).fixedSize(horizontal: false, vertical: true)") && prompts.contains("Text(words.lead).type(.prompt).fixedSize(horizontal: false, vertical: true)")
+          && !prompts.contains(".truncationMode(.middle)") && !prompts.contains(".lineLimit(1).truncationMode")
+          && prompts.contains(".accessibilityLabel(words.sentence)") && prompts.contains("AskSentence(words: ask.words)"), "the prompt wraps the name, never cuts it, and VoiceOver gets the plain sentence")
     check(prompts.contains("AskRow {") && prompts.contains("maxWidth: widest ?? AskPanelSize.shared.widest") && prompts.contains("SessionAskPlacement.contentWidth(ideal: fresh.view.fittingSize.width + Self.gutter, visible: visible)"), "the window is never wider than the screen, and the buttons move under the words when it is narrow")
     equal(SessionAskPlacement.contentWidth(ideal: 900, visible: 700), 700, "the window's content is capped to the usable screen")
     equal(SessionAskPlacement.contentWidth(ideal: 580, visible: 1400), 580, "and keeps its own width when the screen has room")
     check(SessionAskPlacement.sideBySide(width: 600, wordsAtLeast: 200, buttons: 150, gap: 12) && !SessionAskPlacement.sideBySide(width: 300, wordsAtLeast: 200, buttons: 150, gap: 12), "buttons sit beside the words only when both fit")
-    let split1 = PixelType.split("helper wants to stop A Very Long Made-up Realm Name Here", around: "A Very Long Made-up Realm Name Here")
-    check(split1?.after == "" && split1?.before == "helper wants to stop", "the name is cut out whole, for lines of its own")
     check(!PixelType.settingHint.isEmpty && PixelType.settingHint.hasSuffix("or the Mac has no Retina screen."), "the hint keeps its last sentence, about when it starts off")
 
     section("Pixel type: controls grow with the text")
@@ -373,4 +386,62 @@ struct PixelLabelScan {
         for sign in text where PixelType.symbols.contains(sign) && !missing.contains(sign) { missing.append(sign) }
         return (true, missing)
     }
+}
+
+/// K903: the quit-during-backup question's buttons grow with the text and are never cut, Cancel Backup and Quit stays
+/// destructive and never the default, and the panel stays on the screen. The panel itself needs a window server, so it
+/// is measured in `--snapshot`; here the source, the sizing and placing rules, and the labels' real text widths are.
+@MainActor private func quitButtonsGrow(_ quit: String) {
+    section("Quit question: buttons grow with the text and the panel stays on screen")
+    let lines = quit.split(separator: "\n").map(String.init)
+    let cancel = lines.first { $0.contains("\"Cancel Backup and Quit\", role: .destructive)") } ?? ""
+    check(cancel.contains(".buttonStyle(.themedDanger)") && !cancel.contains("keyboardShortcut"), "Cancel Backup and Quit is marked destructive, drawn as the danger button, and has no key of its own")
+    check(!quit.contains(".keyboardShortcut(.defaultAction).fixedSize().modifier(reported(.cancelAndQuit))") && quit.contains("Button(\"Wait, Then Quit\") { choose(.wait) }.buttonStyle(.themedPrimary).keyboardShortcut(.defaultAction)"), "Return presses Wait, never Cancel Backup and Quit")
+    check(quit.contains("Button(\"Keep Using GilaMonster\") { choose(.keepUsing) }.buttonStyle(.themed)\n                    .keyboardShortcut(.cancelAction)"), "Escape presses Keep Using")
+    // Every button is GilaMonster's own, which grows with the text; the system's kept one height at every size.
+    let buttons = lines.filter { $0.contains("Button(") }
+    check(buttons.count == 4 && buttons.allSatisfy { $0.contains(".buttonStyle(.themed") }, "all four buttons, Wait's kept place included, grow with the text (\(buttons.count) found)")
+    check(!quit.contains(".frame(height:") && !quit.contains(".frame(width: Theme.sheet(480))") && !quit.contains("lineLimit(")
+          && quit.contains(".frame(width: QuitPanelPlacement.width(sheet: Theme.sheet(480), widestButton: buttonWidths.values.max() ?? 0))"), "no fixed height, and the panel is never narrower than its widest button")
+    check(quit.contains(".background(Theme.background)\n        .typeRoot()"), "the panel follows the app's text size and Bold Text")
+    check(quit.contains("frame = QuitPanelPlacement.fitted(frame, to: frame.size, visible: visibleArea)") && quit.contains("return (panel?.screen ?? NSScreen.main)?.visibleFrame")
+          && quit.contains("DispatchQueue.main.async { [weak self] in self?.fit() }\n        timer ="), "every resize keeps the panel on the screen's usable area, starting once the buttons are measured")
+
+    // Sizing: the sheet's width, or wider for the widest button and the padding.
+    equal(QuitPanelPlacement.width(sheet: 480, widestButton: 200), 480, "buttons narrower than the sheet leave its width alone")
+    equal(QuitPanelPlacement.width(sheet: 320, widestButton: 356), 396, "a button wider than the sheet widens the panel to hold it and the padding")
+    equal(QuitPanelPlacement.width(sheet: 480, widestButton: .infinity), 480, "a width that can't be measured is ignored")
+    // The labels' real widths at larger text: the system font measured with CoreText, and the pixel face at 7 pt a
+    // letter at 11 pt, each with the button's 12 pt padding a side, all growing with the text.
+    func systemWidth(_ text: String, grow: CGFloat) -> CGFloat {
+        let font = CTFontCreateUIFontForLanguage(.emphasizedSystem, 13 * grow, nil)!
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font]))
+        return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) + 24 * grow
+    }
+    let labels = ["Keep Using GilaMonster", "Cancel Backup and Quit", "Cancel Copy and Quit", "Wait, Then Quit"]
+    var held = true, oldClipped = false, grew = true
+    for grow in [1.0, 1.5, 2.0, 2.5] as [CGFloat] {
+        let widest = labels.map { max(systemWidth($0, grow: grow), CGFloat($0.count) * 7 * grow + 24 * grow) }.max() ?? 0
+        if grow > 1 { grew = grew && widest > labels.map { systemWidth($0, grow: grow - 0.5) }.max()! }
+        for screen in [360.0, 800.0, 1280.0] as [CGFloat] {
+            let sheet = min(480 * grow, max(320, screen - 40))   // Theme.sheet(480)
+            let content = QuitPanelPlacement.width(sheet: sheet, widestButton: widest) - 2 * QuitPanelPlacement.padding
+            held = held && content + 0.5 >= widest
+            if sheet - 40 < widest { oldClipped = true }
+        }
+    }
+    check(grew, "the measured buttons get wider as the text grows")
+    check(held, "at text up to 2.5 times the default, on screens 360 to 1280 pt wide, the widest button fits inside the panel")
+    check(oldClipped, "and the old fixed sheet width would have cut it, on a narrow screen at large text")
+
+    // Placing: the same bottom-left corner, moved only as far as needed to stay inside the usable area.
+    let area = CGRect(x: 0, y: 80, width: 1440, height: 800)   // below the menu bar, above the Dock
+    let inside = CGRect(x: 400, y: 300, width: 520, height: 300)
+    equal(QuitPanelPlacement.fitted(inside, to: CGSize(width: 520, height: 360), visible: area), CGRect(x: 400, y: 300, width: 520, height: 360), "a panel that grows and still fits keeps its bottom edge, so the buttons don't move")
+    equal(QuitPanelPlacement.fitted(CGRect(x: 400, y: 500, width: 520, height: 300), to: CGSize(width: 520, height: 420), visible: area).maxY, area.maxY, "one that would grow past the top moves down to stay under the menu bar")
+    equal(QuitPanelPlacement.fitted(CGRect(x: 1100, y: 300, width: 300, height: 300), to: CGSize(width: 600, height: 300), visible: area).maxX, area.maxX, "one that would grow past the side moves back onto the screen")
+    let tall = QuitPanelPlacement.fitted(inside, to: CGSize(width: 520, height: 1000), visible: area)
+    equal(tall.minY, area.minY, "one taller than the screen keeps its bottom, with the buttons, in view")
+    equal(QuitPanelPlacement.fitted(CGRect(x: -50, y: 20, width: 300, height: 300), to: CGSize(width: 300, height: 300), visible: area).origin, CGPoint(x: 0, y: 80), "one left below or beside the usable area is brought back onto it")
+    equal(QuitPanelPlacement.fitted(CGRect(x: -9000, y: -9000, width: 300, height: 300), to: CGSize(width: 300, height: 340), visible: nil).origin, CGPoint(x: -9000, y: -9000), "with no usable area (the snapshot's off-screen question) it stays where it was put")
 }

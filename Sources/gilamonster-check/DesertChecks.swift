@@ -141,7 +141,7 @@ import GilaMonsterCore
         // sentence is drawn by AskSentence so the server's name stays whole, the words' column grows for a long name,
         // and the divider grows with the text.
         let layout = [".fixedSize()", ".frame(idealWidth: AskSentence.column, alignment: .leading)"]
-        let k820 = [("AskSentence(sentence: ask.sentence, server: ask.server)", "Text(ask.sentence).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)"),
+        let k820 = [("AskSentence(words: ask.words)", "Text(ask.sentence).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)"),
                     ("Button(\"Allow for Today\")", "Divider().frame(height: 18).padding(.horizontal, 6)\n                                Button(\"Allow for Today\")"),
                     ("\n                                    .padding(.leading, 20 * Theme.grow)   // kept apart from Allow", ""),
                     // The K820 recheck: the guard also covers the window's own layout, a row running out of time resets
