@@ -515,6 +515,17 @@ public struct AskWords: Equatable, Sendable {
         self.init(lead: "\(caller) wants to \(action.verb(recipe: recipe))", server: server)
     }
 
-    /// The whole sentence, for VoiceOver, notifications and the log.
-    public var sentence: String { lead.isEmpty ? server : "\(lead) \(server)" }
+    /// The server's name as shown and spoken. A name that is empty or only spaces would show nothing and be heard as
+    /// nothing, so it is called what it is (K903 review).
+    public var shownServer: String {
+        server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Self.unnamed : server
+    }
+    public static let unnamed = "unnamed server"
+
+    /// The whole sentence, for notifications and the log.
+    public var sentence: String { lead.isEmpty ? shownServer : "\(lead) \(shownServer)" }
+
+    /// What VoiceOver hears: the lead, a stop, then "Server:" and the name as a part of its own, so a session name
+    /// that copies the sentence ("Bot wants to stop Hilltop") can't run into the real name (K903 review).
+    public var spoken: String { lead.isEmpty ? "Server: \(shownServer)" : "\(lead). Server: \(shownServer)" }
 }

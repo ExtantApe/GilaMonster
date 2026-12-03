@@ -251,9 +251,9 @@ import GilaMonsterCore
     let quit = source("QuitDuringBackup.swift")
     // K860 review: once Wait is clicked, its place is kept, the buttons stay at the bottom, and a pointer click on Cancel
     // Backup and Quit straight after Wait is ignored. --snapshot drives the real panel and measures it.
-    check(quit.contains("Button(\"Wait, Then Quit\") {}.buttonStyle(.themedPrimary).fixedSize().hidden().disabled(true).accessibilityHidden(true)") && quit.contains(".frame(maxHeight: .infinity, alignment: .bottom)")
+    check(quit.contains("Button(QuitButtons.wait.label) {}.buttonStyle(.themedPrimary).fixedSize().hidden().disabled(true).accessibilityHidden(true)") && quit.contains(".frame(maxHeight: .infinity, alignment: .bottom)")
           && quit.contains("frame.origin = panel.frame.origin"), "after Wait, its place stays empty and the buttons don't move")
-    check(quit.contains("guard SessionAskPlacement.acceptsAnyPress(sinceChange: ProcessInfo.processInfo.systemUptime - waitChosen) else {") && quit.contains("if !state.waiting { waitChosen = ProcessInfo.processInfo.systemUptime }")
+    check(quit.contains("guard SessionAskPlacement.acceptsAnyPress(sinceChange: ProcessInfo.processInfo.systemUptime - waitChosen) else {") && quit.contains("if !state.waiting {\n                waitChosen = ProcessInfo.processInfo.systemUptime\n")
           && !quit.contains("pointerEvent()") && !quit.contains("accepts(pointer:"), "every press of Cancel Backup and Quit straight after Wait waits out the guard, on the uptime clock, whatever it came from")
     check(!SessionAskPlacement.acceptsAnyPress(sinceChange: 0) && !SessionAskPlacement.acceptsAnyPress(sinceChange: 0.5) && !SessionAskPlacement.acceptsAnyPress(sinceChange: .nan)
           && SessionAskPlacement.acceptsAnyPress(sinceChange: 1.0) && SessionAskPlacement.acceptsAnyPress(sinceChange: .infinity), "a press of Cancel within 0.8 seconds of Wait, or at an unknown time, is refused; later, or with no Wait, it counts")
@@ -307,11 +307,33 @@ import GilaMonsterCore
     let accent = askWords("helper", .stop, "\u{301}Hilltop"), spaces = askWords("helper", .stop, "  ")
     check(accent.server == "\u{301}Hilltop" && accent.lead == "helper wants to stop" && spaces.server == "  " && spaces.lead == "helper wants to stop", "a name that starts with an accent mark, or is only spaces, still gets lines of its own")
     check(AskWords(lead: "", server: "Made-up Server").sentence == "Made-up Server", "a sentence that is only the name has no leading space")
+    // K903 review: VoiceOver hears the server's name as a part of its own, after a stop and "Server:", and a name of
+    // only spaces is shown and heard as "unnamed server".
+    // Put together piece by piece: a separator search would treat a leading accent mark as part of the space before it.
+    func namePart(_ w: AskWords) -> String? { w.spoken == w.lead + ". Server: " + w.shownServer ? w.shownServer : nil }
+    equal(plain.spoken, "Made-up Session wants to stop. Server: Made-up Server", "VoiceOver hears who wants what, a stop, then Server: and the name")
+    equal(echo.spoken, "Bot wants to stop Hilltop wants to stop. Server: Hilltop", "a session name that copies the whole sentence is heard apart from the real name")
+    check(namePart(echo) == "Hilltop" && namePart(named) == "Hilltop" && namePart(inRecipe) == "Hilltop" && namePart(long) == long.server && namePart(accent) == "\u{301}Hilltop"
+          && echo.spoken.unicodeScalars.split(separator: ".").last.map { String(String.UnicodeScalarView($0)) } == " Server: Hilltop",
+          "the name after Server: is exactly the server's name, whatever the session called itself")
+    check(echo.spoken.hasPrefix(echo.lead + ".") && !echo.spoken.hasPrefix(echo.lead + " Hilltop"), "the session's own words end with a stop before the real name")
+    check(spaces.shownServer == "unnamed server" && spaces.spoken == "helper wants to stop. Server: unnamed server" && spaces.sentence == "helper wants to stop unnamed server"
+          && askWords("helper", .stop, "").shownServer == "unnamed server" && askWords("helper", .stop, "\t\n").shownServer == "unnamed server",
+          "a name that is empty or only spaces is shown and heard as unnamed server")
+    check(plain.shownServer == "Made-up Server" && askWords("helper", .stop, " Made-up Server ").shownServer == " Made-up Server ", "any other name is shown exactly as written")
+    equal(AskWords(lead: "", server: "Made-up Server").spoken, "Server: Made-up Server", "with no lead, VoiceOver still hears Server: before the name")
     let core = (try? String(contentsOf: repo.appendingPathComponent("Sources/GilaMonsterCore/PixelType.swift"), encoding: .utf8)) ?? ""
     check(!core.isEmpty && !core.contains("func split(_ sentence") && !prompts.contains("PixelType.split(") && !prompts.contains(".range(of: server"), "the prompt never searches the finished sentence for the server's name")
-    check(prompts.contains("Text(words.server).type(.prompt).fixedSize(horizontal: false, vertical: true)") && prompts.contains("Text(words.lead).type(.prompt).fixedSize(horizontal: false, vertical: true)")
-          && !prompts.contains(".truncationMode(.middle)") && !prompts.contains(".lineLimit(1).truncationMode")
-          && prompts.contains(".accessibilityLabel(words.sentence)") && prompts.contains("AskSentence(words: ask.words)"), "the prompt wraps the name, never cuts it, and VoiceOver gets the plain sentence")
+    check(prompts.contains("(Text(\"Server: \").foregroundStyle(Theme.muted) + Text(words.shownServer)).type(.prompt).fixedSize(horizontal: false, vertical: true)") && prompts.contains("Text(words.lead).type(.prompt).fixedSize(horizontal: false, vertical: true)")
+          && !prompts.contains(".truncationMode(.middle)") && !prompts.contains(".lineLimit(1).truncationMode") && prompts.contains("AskSentence(words: ask.words)"), "the prompt wraps the name, never cuts it, and shows it on a line of its own after a muted Server:")
+    check(prompts.contains("VStack(alignment: .leading, spacing: 6 * Theme.grow) {\n            if !words.lead.isEmpty"), "the name's line has more space above it than the lead's lines, growing with the text")
+    check(prompts.contains(".accessibilityElement(children: .ignore)\n        .accessibilityLabel(words.spoken)") && !prompts.contains(".accessibilityLabel(words.sentence)"), "VoiceOver reads the prompt as one element, with the name as a part of its own")
+    // Every place VoiceOver hears the ask: each button's label, the announcement when it arrives, and the outcome.
+    for said in ["Announcer.say(\"\\(approval.words.spoken). Press Option-Command-R", "Announcer.say(\"\\(word): \\(ask.words.spoken)\"", ".accessibilityLabel(\"Deny: \\(ask.words.spoken)\")",
+                 ".accessibilityLabel(\"Allow: \\(ask.words.spoken)\")", ".accessibilityLabel(\"Allow for today: \\(ask.words.spoken).", ".accessibilityLabel(\"Need more time for: \\(ask.words.spoken).", "content.title = approval.words.spoken"] {
+        check(prompts.contains(said), "VoiceOver hears the name apart in: \(said.prefix(48))")
+    }
+    check(!prompts.contains("ask.sentence") && !prompts.contains("approval.sentence"), "no spoken label, announcement or notification uses the run-on sentence")
     check(prompts.contains("AskRow {") && prompts.contains("maxWidth: widest ?? AskPanelSize.shared.widest") && prompts.contains("SessionAskPlacement.contentWidth(ideal: fresh.view.fittingSize.width + Self.gutter, visible: visible)"), "the window is never wider than the screen, and the buttons move under the words when it is narrow")
     equal(SessionAskPlacement.contentWidth(ideal: 900, visible: 700), 700, "the window's content is capped to the usable screen")
     equal(SessionAskPlacement.contentWidth(ideal: 580, visible: 1400), 580, "and keeps its own width when the screen has room")
@@ -394,13 +416,48 @@ struct PixelLabelScan {
 @MainActor private func quitButtonsGrow(_ quit: String) {
     section("Quit question: buttons grow with the text and the panel stays on screen")
     let lines = quit.split(separator: "\n").map(String.init)
-    let cancel = lines.first { $0.contains("\"Cancel Backup and Quit\", role: .destructive)") } ?? ""
-    check(cancel.contains(".buttonStyle(.themedDanger)") && !cancel.contains("keyboardShortcut"), "Cancel Backup and Quit is marked destructive, drawn as the danger button, and has no key of its own")
-    check(!quit.contains(".keyboardShortcut(.defaultAction).fixedSize().modifier(reported(.cancelAndQuit))") && quit.contains("Button(\"Wait, Then Quit\") { choose(.wait) }.buttonStyle(.themedPrimary).keyboardShortcut(.defaultAction)"), "Return presses Wait, never Cancel Backup and Quit")
-    check(quit.contains("Button(\"Keep Using GilaMonster\") { choose(.keepUsing) }.buttonStyle(.themed)\n                    .keyboardShortcut(.cancelAction)"), "Escape presses Keep Using")
+    // K903 review: the kinds and keys are values in GilaMonsterCore, held here without a window. Cancel and Quit is
+    // destructive with no key in both wordings, Return presses only Wait, and Escape presses only Keep Using.
+    for copyOnly in [false, true] {
+        let all = QuitButtons.all(testCopyOnly: copyOnly), cancel = QuitButtons.cancel(testCopyOnly: copyOnly)
+        check(cancel.role == .destructive && cancel.key == .none && all.contains(cancel), "\(cancel.label) is destructive and has no key, so it is never the default")
+        check(all.filter { $0.key == .returnKey } == [QuitButtons.wait] && all.filter { $0.key == .escape } == [QuitButtons.keepUsing] && all.filter { $0.role == .destructive } == [cancel],
+              "Return presses only Wait, Escape only Keep Using, and only \(cancel.label) is destructive (\(copyOnly ? "test copy" : "backup"))")
+    }
+    check(QuitButtons.cancel(testCopyOnly: true).label == "Cancel Copy and Quit" && QuitButtons.cancel(testCopyOnly: false).label == "Cancel Backup and Quit"
+          && QuitButtons.wait.role == .primary && QuitButtons.keepUsing.role == .plain, "the buttons' words and kinds")
+    // The view draws every live button through one function, from those values, and maps them in one place each.
+    check(quit.contains("Button(spec.label, role: spec.role == .destructive ? .destructive : nil) { choose(choice) }\n            .buttonStyle(ThemeButtonStyle(kind: spec.role.kind)).keyboardShortcut(spec.key.shortcut).fixedSize()"),
+          "each button takes its role, drawing and key from its QuitButtonSpec")
+    check(quit.contains("case .none: nil\n        case .escape: .cancelAction\n        case .returnKey: .defaultAction") && quit.contains("case .plain: .secondary\n        case .primary: .primary\n        case .destructive: .danger"),
+          "no key maps to no shortcut, Escape to the cancel key, Return to the default key; destructive to the danger drawing")
+    check(quit.components(separatedBy: ".defaultAction").count == 2 && quit.components(separatedBy: ".keyboardShortcut(").count == 2 && !quit.contains("role: .destructive)"),
+          "the default key and any key at all are set in exactly one place each, and no button is made destructive by hand")
+    // Cancel's whole button block, from its line to the next button, has no key and no default anywhere in its chain.
+    if let from = quit.range(of: "quitButton(QuitButtons.cancel(testCopyOnly: testCopyOnly), .cancelAndQuit)"), let to = quit.range(of: "if state.waiting {", range: from.upperBound..<quit.endIndex) {
+        let block = String(quit[from.lowerBound..<to.lowerBound])
+        check(!block.contains("keyboardShortcut") && !block.contains("defaultAction") && !block.contains("cancelAction") && !block.contains(".prominent"), "Cancel's button block adds no key and no default to its chain")
+    } else { check(false, "Cancel and Quit is drawn from QuitButtons.cancel") }
+    check(quit.contains("quitButton(QuitButtons.keepUsing, .keepUsing)") && quit.contains("quitButton(QuitButtons.wait, .wait)"), "Keep Using and Wait are drawn from their QuitButtonSpecs")
     // Every button is GilaMonster's own, which grows with the text; the system's kept one height at every size.
-    let buttons = lines.filter { $0.contains("Button(") }
-    check(buttons.count == 4 && buttons.allSatisfy { $0.contains(".buttonStyle(.themed") }, "all four buttons, Wait's kept place included, grow with the text (\(buttons.count) found)")
+    // The one drawn Button besides quitButton's own is Wait's kept place, in the accent drawing.
+    let buttons = lines.filter { $0.contains("Button(") && !$0.contains("quitButton(") && !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+    check(quit.components(separatedBy: "quitButton(QuitButtons.").count == 4 && buttons.count == 2
+          && buttons.allSatisfy { $0.contains("Button(spec.label, role:") || $0.contains("Button(QuitButtons.wait.label) {}.buttonStyle(.themedPrimary)") },
+          "all four buttons, Wait's kept place included, grow with the text (\(buttons.count) button lines found)")
+    // Pressing Wait says what it did, and a press of Keep Using or Cancel too soon after it is refused out loud.
+    check(quit.contains("Announcer.say(QuitButtons.waitChosen(backups: !state.progress.isEmpty, testCopy: state.testCopy), force: true)"), "choosing Wait is announced")
+    check(quit.components(separatedBy: "guard SessionAskPlacement.acceptsAnyPress(sinceChange: ProcessInfo.processInfo.systemUptime - waitChosen) else {").count == 3
+          && quit.contains("Announcer.say(QuitButtons.keepUsingIgnored(backups: !state.progress.isEmpty, testCopy: state.testCopy), urgent: true, force: true)\n                return false\n            }\n            finish(.keepUsing)"),
+          "Keep Using waits out the same 0.8 second guard after Wait as Cancel does, and says the press was ignored")
+    check(quit.contains("Announcer.say(QuitButtons.cancelIgnored(testCopyOnly: state.progress.isEmpty && state.testCopy), urgent: true, force: true)") && !quit.contains("Press Cancel Backup and Quit again"), "a refused Cancel press names the button by its real label")
+    equal(QuitButtons.cancelIgnored(testCopyOnly: true), "Wait was just pressed, so that press was ignored. Press Cancel Copy and Quit again to cancel the test copy.", "with only a test copy running, the refusal names Cancel Copy and Quit")
+    equal(QuitButtons.cancelIgnored(testCopyOnly: false), "Wait was just pressed, so that press was ignored. Press Cancel Backup and Quit again to cancel the backup.", "with a backup running, it names Cancel Backup and Quit")
+    equal(QuitButtons.waitChosen(backups: true, testCopy: false), "Wait, Then Quit chosen. GilaMonster quits as soon as the backup is done. Running servers are stopped with a save first.", "Wait's announcement says what happens next")
+    check(QuitButtons.waitChosen(backups: false, testCopy: true).contains("as soon as the test copy is done") && QuitButtons.waitChosen(backups: true, testCopy: true).contains("as soon as the backup and the test copy are done"), "and names what it waits for")
+    check(QuitButtons.keepUsingIgnored(backups: true, testCopy: false).contains("still quits as soon as the backup is done") && QuitButtons.keepUsingIgnored(backups: true, testCopy: false).hasSuffix("Press Keep Using GilaMonster again to stay open."),
+          "a refused Keep Using press says the quit still goes ahead and how to stay open")
+    check(!quit.contains("different shape") && quit.contains("the same shape and size as the others"), "the comments say the danger button differs only in colour")
     check(!quit.contains(".frame(height:") && !quit.contains(".frame(width: Theme.sheet(480))") && !quit.contains("lineLimit(")
           && quit.contains(".frame(width: QuitPanelPlacement.width(sheet: Theme.sheet(480), widestButton: buttonWidths.values.max() ?? 0))"), "no fixed height, and the panel is never narrower than its widest button")
     check(quit.contains(".background(Theme.background)\n        .typeRoot()"), "the panel follows the app's text size and Bold Text")

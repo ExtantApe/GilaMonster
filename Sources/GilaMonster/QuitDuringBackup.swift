@@ -53,9 +53,19 @@ struct QuitDuringBackupView: View {
     private func reported(_ button: QuitButton) -> some ViewModifier { FrameReport(button: button, report: buttonFrames) }
     private func measured(_ button: QuitButton) -> some ViewModifier { WidthReport { [button] width in buttonWidths[button] = width } }
 
+    /// Only a test copy is running, no backup (K935).
+    private var testCopyOnly: Bool { state.progress.isEmpty && state.testCopy }
+
     /// The sentence at the top: a test copy says so when no backup is running (K935).
     private var heading: String {
-        state.progress.isEmpty && state.testCopy ? state.reason.testCopyHeading : state.reason.backupHeading
+        testCopyOnly ? state.reason.testCopyHeading : state.reason.backupHeading
+    }
+
+    /// One of the three buttons, drawn and keyed as its QuitButtonSpec says. A destructive one is drawn in the danger
+    /// colour and outline colour, the same shape and size as the others.
+    private func quitButton(_ spec: QuitButtonSpec, _ choice: QuitChoice) -> some View {
+        Button(spec.label, role: spec.role == .destructive ? .destructive : nil) { choose(choice) }
+            .buttonStyle(ThemeButtonStyle(kind: spec.role.kind)).keyboardShortcut(spec.key.shortcut).fixedSize()
     }
 
     var body: some View {
@@ -91,18 +101,17 @@ struct QuitDuringBackupView: View {
             // Once Wait is clicked its place stays, empty and the same size (K860 review). The row hugs the trailing
             // edge, so without it Cancel Backup and Quit slid into Wait's spot, and a second click on the same place
             // cancelled the backup and quit. The empty place can't be pressed, focused or read out.
+            // The words, kinds and keys come from QuitButtons in GilaMonsterCore, where the check holds them (K903
+            // review): Cancel and Quit is destructive and has no key, so it is never the default; Return presses Wait,
+            // and Escape presses Keep Using.
             WrapRow(trailing: true) {
-                Button("Keep Using GilaMonster") { choose(.keepUsing) }.buttonStyle(.themed)
-                    .keyboardShortcut(.cancelAction).fixedSize().modifier(reported(.keepUsing)).modifier(measured(.keepUsing))
+                quitButton(QuitButtons.keepUsing, .keepUsing).modifier(reported(.keepUsing)).modifier(measured(.keepUsing))
                     .focused($focus, equals: .keepUsing).accessibilityFocused($voiceOver, equals: .keepUsing)
-                // Destructive, drawn in the danger colour with its outline, and never the default button: Return
-                // presses Wait, and Escape presses Keep Using.
-                Button(state.progress.isEmpty && state.testCopy ? "Cancel Copy and Quit" : "Cancel Backup and Quit", role: .destructive) { choose(.cancelAndQuit) }.buttonStyle(.themedDanger)
-                    .fixedSize().modifier(reported(.cancelAndQuit)).modifier(measured(.cancelAndQuit))
+                quitButton(QuitButtons.cancel(testCopyOnly: testCopyOnly), .cancelAndQuit).modifier(reported(.cancelAndQuit)).modifier(measured(.cancelAndQuit))
                 if state.waiting {
-                    Button("Wait, Then Quit") {}.buttonStyle(.themedPrimary).fixedSize().hidden().disabled(true).accessibilityHidden(true).modifier(reported(.waitSpace)).modifier(measured(.waitSpace))
+                    Button(QuitButtons.wait.label) {}.buttonStyle(.themedPrimary).fixedSize().hidden().disabled(true).accessibilityHidden(true).modifier(reported(.waitSpace)).modifier(measured(.waitSpace))
                 } else {
-                    Button("Wait, Then Quit") { choose(.wait) }.buttonStyle(.themedPrimary).keyboardShortcut(.defaultAction).fixedSize().modifier(reported(.wait)).modifier(measured(.wait))
+                    quitButton(QuitButtons.wait, .wait).modifier(reported(.wait)).modifier(measured(.wait))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -117,6 +126,28 @@ struct QuitDuringBackupView: View {
         .frame(maxHeight: .infinity, alignment: .bottom)
         .background(Theme.background)
         .typeRoot()
+    }
+}
+
+extension QuitRole {
+    /// The app's button drawing for each kind.
+    var kind: ThemeButtonStyle.Kind {
+        switch self {
+        case .plain: .secondary
+        case .primary: .primary
+        case .destructive: .danger
+        }
+    }
+}
+
+extension QuitKey {
+    /// The key that presses the button, or none.
+    var shortcut: KeyboardShortcut? {
+        switch self {
+        case .none: nil
+        case .escape: .cancelAction
+        case .returnKey: .defaultAction
+        }
     }
 }
 
@@ -253,24 +284,36 @@ private final class QuitPanel: NSPanel {
         return (panel?.screen ?? NSScreen.main)?.visibleFrame
     }
 
-    /// Answers a button. Says whether the press counted: a press of Cancel Backup and Quit in the moment after Wait
-    /// was clicked is ignored, so a double click, a second key press or a second VoiceOver press on Wait can never
-    /// cancel the backup. Every press is held to the Allow prompt's 0.8 second guard, whatever it came from.
+    /// Answers a button. Says whether the press counted: a press of Cancel Backup and Quit or Keep Using in the moment
+    /// after Wait was clicked is ignored, so a double click, a second key press or a second VoiceOver press on Wait can
+    /// never cancel the backup or drop the quit. Every press is held to the Allow prompt's 0.8 second guard, whatever it
+    /// came from, and an ignored one is said out loud.
     @discardableResult
     func chose(_ choice: QuitChoice) -> Bool {
         switch choice {
         case .wait:
-            if !state.waiting { waitChosen = ProcessInfo.processInfo.systemUptime }
+            if !state.waiting {
+                waitChosen = ProcessInfo.processInfo.systemUptime
+                // Said, as Cancel's refusal is, so a VoiceOver user hears what Wait did (K903 review).
+                Announcer.say(QuitButtons.waitChosen(backups: !state.progress.isEmpty, testCopy: state.testCopy), force: true)
+            }
             state.waiting = true
             DispatchQueue.main.async { [weak self] in self?.fit() }   // after this layout pass, not during it
         case .cancelAndQuit:
             guard SessionAskPlacement.acceptsAnyPress(sinceChange: ProcessInfo.processInfo.systemUptime - waitChosen) else {
-                Announcer.say("Wait was just pressed, so that press was ignored. Press Cancel Backup and Quit again to cancel the backup.", urgent: true, force: true)
+                Announcer.say(QuitButtons.cancelIgnored(testCopyOnly: state.progress.isEmpty && state.testCopy), urgent: true, force: true)
                 return false
             }
             cancelBackups()
             finish(.cancelAndQuit)
-        case .keepUsing: finish(.keepUsing)
+        case .keepUsing:
+            // Focus moves to Keep Using after Wait, so a quick second press of Wait would land here and silently drop
+            // the quit. It waits out the same guard, and says so (K903 review).
+            guard SessionAskPlacement.acceptsAnyPress(sinceChange: ProcessInfo.processInfo.systemUptime - waitChosen) else {
+                Announcer.say(QuitButtons.keepUsingIgnored(backups: !state.progress.isEmpty, testCopy: state.testCopy), urgent: true, force: true)
+                return false
+            }
+            finish(.keepUsing)
         }
         return true
     }
