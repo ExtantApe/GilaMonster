@@ -129,6 +129,7 @@ import Foundation
     await installGuardServerChecks()
     await pluginMoveRollbackChecks()
     await trialCopyOutwardChecks()
+    await culpritSearchOutwardChecks()
 }
 
 /// A made-up stopped server: the guards hold against the real folder, and refusals write and delete nothing.

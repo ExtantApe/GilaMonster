@@ -546,6 +546,12 @@ public final class ServerController: Identifiable {
         blockers = await preflight()
         guard blockers.isEmpty else { return }
         await applyPendingHoldingBusy()
+        // A copy of a server never starts with a plugin that reaches outside or shares the real server's database,
+        // however it was started (K1009). This runs after the waiting changes, so nothing can turn one on after it.
+        if let refused = await copyStartBlocker() {
+            blockers = [refused]
+            return
+        }
         startPackHostIfWanted()
         launch()
     }
