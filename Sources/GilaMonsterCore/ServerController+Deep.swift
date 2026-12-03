@@ -182,7 +182,8 @@ extension ServerController {
         // Said once, even when the copy is checked again after the change.
         func note(_ text: String) { if !report.notes.contains(text) { report.notes.append(text) } }
         let keys = Self.outwardKeys(in: copyPaths)
-        for plugin in try await Self.listedPlugins(in: copyPaths.plugins, what: "plugins folder") where plugin.enabled {
+        let pluginsFolder = try Self.pluginsFolder(copyPaths)
+        for plugin in try await Self.listedPlugins(in: pluginsFolder, what: "plugins folder") where plugin.enabled {
             if plugin.descriptor == nil {
                 try switchOff(plugin, in: copyPaths.plugins, shown: plugin.fileName)
                 note("\(plugin.fileName) couldn't be read, so GilaMonster can't tell whether it reaches outside. It's off in the copy.")
@@ -232,7 +233,14 @@ extension ServerController {
         return await PluginScanner.scan(folder: folder)
     }
 
-    private static let updateFolderSetting = regex(#"^\s*update-folder\s*:(.*)$"#, [.anchorsMatchLines])
+    /// The copy's plugins folder. One that leads outside the copy through a link refuses the start: switching a
+    /// plugin off there would rename the real server's files (K1009 re-review).
+    static func pluginsFolder(_ copyPaths: ServerPaths) throws -> URL {
+        guard resolvesInside(copyPaths.plugins, root: copyPaths.root) else {
+            throw AppError("The plugins folder in the test copy leads outside the copy, so GilaMonster could change another server's plugins, and the test copy was stopped before it started.")
+        }
+        return copyPaths.plugins
+    }
 
     /// The folder Paper takes plugin updates from as it starts: `plugins/update`, or what the bukkit settings name.
     /// A setting that leaves the plugins folder, or settings that can't be read, stop the copy (K1009 review).
@@ -243,24 +251,28 @@ extension ServerController {
             guard let text = try? String(contentsOf: settings, encoding: .utf8) else {
                 throw AppError("\(settings.lastPathComponent) in the test copy couldn't be read, so GilaMonster can't tell where Paper looks for plugin updates, and the test copy was stopped before it started.")
             }
-            if let raw = updateFolderSetting.firstGroup(in: text) {
-                var value = raw.trimmingCharacters(in: .whitespaces)
-                if let hash = value.range(of: " #") { value = String(value[..<hash.lowerBound]).trimmingCharacters(in: .whitespaces) }
-                if let q = value.first, q == "\"" || q == "'", value.count >= 2, value.last == q { value = String(value.dropFirst().dropLast()) }
-                name = value
+            do {
+                if let value = try BukkitSettings.value(of: "update-folder", in: text) { name = value }
+            } catch let e as BukkitSettings.Ambiguous {
+                throw AppError("\(settings.lastPathComponent) in the test copy can't be read for its plugin update folder, because \(e.why), so GilaMonster can't tell where Paper looks for plugin updates, and the test copy was stopped before it started.")
             }
         }
         guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\"), !name.hasPrefix("~") else {
             throw AppError("\(settings.lastPathComponent) in the test copy sets the plugin update folder to \"\(name)\", outside the plugins folder, so GilaMonster can't check what Paper would put in place, and the test copy was stopped before it started.")
         }
-        return copyPaths.plugins.appendingPathComponent(name, isDirectory: true)
+        let folder = try pluginsFolder(copyPaths).appendingPathComponent(name, isDirectory: true)
+        // A link there could lead to another server's plugins, which the switch-off would then rename (K1009 re-review).
+        guard resolvesInside(folder, root: copyPaths.root) else {
+            throw AppError("The plugin update folder in the test copy leads outside the copy, so GilaMonster could change another server's plugins, and the test copy was stopped before it started.")
+        }
+        return folder
     }
 
     /// The plugins in a copy that are on and reach outside, share the real server's database, or can't be read,
     /// including any waiting in the plugin update folder. A folder that can't be read throws.
     func outwardPluginsOn(in copyPaths: ServerPaths, launch: LaunchConfig? = nil) async throws -> [InstalledPlugin] {
         let keys = Self.outwardKeys(in: copyPaths)
-        var still = try await Self.listedPlugins(in: copyPaths.plugins, what: "plugins folder").filter { $0.enabled && Self.isOutward($0, keys: keys) }
+        var still = try await Self.listedPlugins(in: try Self.pluginsFolder(copyPaths), what: "plugins folder").filter { $0.enabled && Self.isOutward($0, keys: keys) }
         let update = try Self.updateFolder(copyPaths, launch: launch)
         for p in try await Self.listedPlugins(in: update, what: "plugin update folder") where p.enabled && Self.isOutward(p, keys: keys) {
             still.append(InstalledPlugin(fileName: "\(update.lastPathComponent)/\(p.fileName)", enabled: true, descriptor: p.descriptor, digests: nil, size: p.size))
@@ -317,8 +329,11 @@ extension ServerController {
         }
         let unsafe = CopyLaunchGuard.clean(profile.launch, root: paths.root).removed
         if !unsafe.isEmpty { return refuse(Self.launchRefusal(unsafe)) }
+        if let problem = Self.copyJavaProblem(resolvedJava()?.path) { return refuse(problem) }
+        if let problem = Self.copyWorldsProblem(paths, launch: profile.launch) { return refuse(problem) }
         var report = TrialReport()
         do {
+            try Self.pinCopyAddress(paths)
             try await switchOffOutwardPlugins(in: paths, launch: profile.launch, report: &report)
             for line in report.notes { appendWrapper("Before starting: \(line)", level: .info) }
             let still = try await outwardPluginsOn(in: paths, launch: profile.launch)
@@ -345,6 +360,8 @@ extension ServerController {
         doc.set("management-server-enabled", "false")
         doc.set("motd", "Test copy of \(displayName)")
         try FileOps.writeAtomic(doc.text, to: copyPaths.properties)
+        // Only ever on this Mac, whatever address the real server listens on (K1009 re-review).
+        try Self.pinCopyAddress(copyPaths)
         // The server's start command can name another plugins folder, worlds elsewhere or its own port. A copy keeps
         // only what stays inside it, and the report names what was left out (K1009 review).
         let (launch, leftOut) = CopyLaunchGuard.clean(profile.launch, root: copy)

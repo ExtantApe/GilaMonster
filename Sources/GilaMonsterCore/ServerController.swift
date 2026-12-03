@@ -565,7 +565,7 @@ public final class ServerController: Identifiable {
         let arguments = LaunchCommand.arguments(profile.launch, software: profile.software, javaMajor: java.major)
         try? FileOps.ensureDir(paths.meta)
         gcReadOffset = 0
-        let child = ServerProcess(java: java.path, arguments: arguments, directory: paths.root)
+        let child = ServerProcess(java: java.path, arguments: arguments, directory: paths.root, copy: isTrialCopy && !isLab)
         child.onLine = { [weak self] line in
             Task { @MainActor in self?.bufferLine(line) }
         }

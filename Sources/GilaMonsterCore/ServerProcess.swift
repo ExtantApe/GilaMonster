@@ -20,7 +20,19 @@ public final class ServerProcess: @unchecked Sendable {
     nonisolated(unsafe) public static var launchObserver: ((_ java: String, _ arguments: [String], _ directory: URL) -> Void)?
     private let launchRecord: (java: String, arguments: [String], directory: URL)
 
-    public init(java: String, arguments: [String], directory: URL) {
+    /// Settings Java reads from the environment as extra options or code. A copy of a server starts without them,
+    /// since its options are checked and these never are (K1009 re-review).
+    static let copyDroppedEnvironment = ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH"]
+
+    /// The environment Java starts with.
+    static func environment(_ base: [String: String], copy: Bool) -> [String: String] {
+        var env = base
+        env["TERM"] = "dumb"
+        if copy { for name in copyDroppedEnvironment { env[name] = nil } }
+        return env
+    }
+
+    public init(java: String, arguments: [String], directory: URL, copy: Bool = false) {
         launchRecord = (java, arguments, directory)
         process.executableURL = URL(fileURLWithPath: java)
         process.arguments = arguments
@@ -28,9 +40,7 @@ public final class ServerProcess: @unchecked Sendable {
         process.standardInput = input
         process.standardOutput = output
         process.standardError = output
-        var env = ProcessInfo.processInfo.environment
-        env["TERM"] = "dumb"
-        process.environment = env
+        process.environment = Self.environment(ProcessInfo.processInfo.environment, copy: copy)
     }
 
     public func start() throws {

@@ -81,10 +81,20 @@ public enum CopyLaunchGuard {
                     name = body; inline = nil
                 }
             } else {
+                // One dash and more than one letter (`-world-dir=/x`, `-p25565`, `-W=../x`): Paper's option reader can
+                // take `-key=value` as a long option when the key is a known name or the start of one, so this could
+                // be any option at all. Only a known short option with its value as the next argument is read (K1009
+                // re-review).
                 let body = arg.dropFirst()
-                name = String(body.prefix(1))
-                let rest = body.dropFirst()
-                inline = rest.isEmpty ? nil : String(rest.hasPrefix("=") ? rest.dropFirst() : rest)
+                guard body.count == 1 else {
+                    // Without `=`, whatever follows that isn't an option may be its value, so that goes too.
+                    var text = [arg]
+                    if !arg.contains("="), i < args.count, !args[i].hasPrefix("-"), args[i] != "nogui" { text.append(args[i]); i += 1 }
+                    removed.append(Removed(text: join(text), reason: "with one dash and more than one letter, Paper may read it as any of its long options, so it could point the copy anywhere"))
+                    continue
+                }
+                name = String(body)
+                inline = nil
             }
             guard let kind = serverOptions[name] else {
                 // Unknown: whatever follows it that isn't an option may be its value, so that goes too.
@@ -120,30 +130,44 @@ public enum CopyLaunchGuard {
     // MARK: Java's own options
 
     /// Java options that take the next argument as their value and are safe in a copy.
-    static let jvmKeptWithValue: Set<String> = ["--add-opens", "--add-exports", "--add-reads", "--add-modules", "--enable-native-access", "--limit-modules"]
-    /// Java options that take the next argument as their value and are never allowed in a copy.
+    static let jvmKeptWithValue: Set<String> = ["--add-opens", "--add-exports", "--add-reads", "--add-modules", "--enable-native-access"]
+    /// Java options that take the next argument as their value and are never allowed in a copy. Their value goes too.
     static let jvmRefusedWithValue: [String: String] = [
         "-cp": "it adds code from elsewhere", "-classpath": "it adds code from elsewhere", "--class-path": "it adds code from elsewhere",
         "-p": "it adds code from elsewhere", "--module-path": "it adds code from elsewhere", "--upgrade-module-path": "it adds code from elsewhere",
-        "--patch-module": "it adds code from elsewhere",
+        "--patch-module": "it adds code from elsewhere", "--limit-modules": "it changes which code Java loads",
         "-jar": "it would start a different jar from the copy's server", "-m": "it would start something other than the copy's server",
         "--module": "it would start something other than the copy's server",
     ]
-    /// Java options never allowed in a copy, by how they start.
-    static let jvmRefusedPrefixes: [(String, String)] = [
-        ("-javaagent", "a Java agent runs code the copy checks never look at"),
-        ("-agentlib", "a native agent can run code or open a debugging port"),
-        ("-agentpath", "a native agent can run code or open a debugging port"),
-        ("-Xrunjdwp", "it opens a debugging port"),
-        ("-Xbootclasspath", "it adds code from elsewhere"),
-        ("-XX:Flags=", "it reads more options from a file GilaMonster doesn't check"),
-        ("-XX:VMOptionsFile=", "it reads more options from a file GilaMonster doesn't check"),
-        ("--class-path=", "it adds code from elsewhere"), ("--module-path=", "it adds code from elsewhere"),
-        ("--upgrade-module-path=", "it adds code from elsewhere"), ("--patch-module=", "it adds code from elsewhere"),
-        ("--module=", "it would start something other than the copy's server"),
-        ("-splash:", "it reads a file from elsewhere"),
+    /// Java options that take no value and are safe in a copy.
+    static let jvmKeptPlain: Set<String> = ["-server", "--enable-preview", "-Xshare:auto", "-Xshare:off"]
+    /// `-XX:+Name` and `-XX:-Name` switches known to be safe in a copy: garbage collection, memory and compiler
+    /// tuning, as in Aikar's flags and the common ZGC and Shenandoah setups. None of them names a file or a command.
+    static let jvmSwitches: Set<String> = [
+        "UseG1GC", "UseZGC", "ZGenerational", "UseShenandoahGC", "UseParallelGC", "UseSerialGC", "ParallelRefProcEnabled",
+        "UnlockExperimentalVMOptions", "UnlockDiagnosticVMOptions", "DisableExplicitGC", "AlwaysPreTouch", "PerfDisableSharedMem",
+        "UsePerfData", "UseStringDeduplication", "UseCompactObjectHeaders", "UseLargePages", "UseTransparentHugePages", "UseNUMA",
+        "OptimizeStringConcat", "UseFastUnorderedTimeStamps", "UseCriticalJavaThreadPriority", "UseCompressedOops",
+        "UseCompressedClassPointers", "AlwaysActAsServerClassMachine", "ExitOnOutOfMemoryError", "UseVectorCmov", "UseFMA",
+        "UseAES", "UseAESIntrinsics", "EliminateLocks", "UseLoopPredicate", "RangeCheckElimination", "SegmentedCodeCache",
+        "UseCountedLoopSafepoints", "UseThreadPriorities", "UseAdaptiveSizePolicy", "G1UseAdaptiveIHOP", "ZUncommit",
+        "ShenandoahUncommit", "UseDynamicNumberOfGCThreads", "UseCodeCacheFlushing", "TieredCompilation",
     ]
-    /// System properties known to be safe whatever their name suggests. Lower case.
+    /// `-XX:Name=value` settings known to be safe in a copy, when the value is a number, a size such as `8M`, or a
+    /// percentage. None of them names a file or a command.
+    static let jvmNumbers: Set<String> = [
+        "MaxGCPauseMillis", "G1NewSizePercent", "G1MaxNewSizePercent", "G1HeapRegionSize", "G1ReservePercent",
+        "G1HeapWastePercent", "G1MixedGCCountTarget", "InitiatingHeapOccupancyPercent", "G1MixedGCLiveThresholdPercent",
+        "G1RSetUpdatingPauseTimePercent", "G1ConcRefinementThreads", "G1PeriodicGCInterval", "SurvivorRatio",
+        "TargetSurvivorRatio", "MaxTenuringThreshold", "MaxMetaspaceSize", "MetaspaceSize", "ReservedCodeCacheSize",
+        "ParallelGCThreads", "ConcGCThreads", "ActiveProcessorCount", "SoftMaxHeapSize", "LargePageSizeInBytes",
+        "MaxRAMPercentage", "InitialRAMPercentage", "MinRAMPercentage", "MaxDirectMemorySize", "NewSize", "MaxNewSize",
+        "NewRatio", "ThreadStackSize", "MaxInlineLevel", "FreqInlineSize", "InlineSmallCode", "CICompilerCount",
+        "AutoBoxCacheMax", "GCTimeRatio", "MaxHeapFreeRatio", "MinHeapFreeRatio", "ZUncommitDelay", "ZCollectionInterval",
+        "ZAllocationSpikeTolerance", "UseAVX", "NonNMethodCodeHeapSize", "ProfiledCodeHeapSize", "NonProfiledCodeHeapSize",
+    ]
+    /// System properties a copy may set, in lower case: text encodings, the terminal, the language, the EULA and
+    /// Aikar's markers. None of them names a file, a folder, a port or a connection.
     static let safeProperties: Set<String> = [
         "file.encoding", "sun.jnu.encoding", "stdout.encoding", "stderr.encoding", "using.aikars.flags", "aikars.new.flags",
         "log4j2.formatmsgnolookups", "log4j.formatmsgnolookups", "com.mojang.eula.agree", "ireallyknowwhatiamdoingiswear",
@@ -152,14 +176,19 @@ public enum CopyLaunchGuard {
     ]
     /// Aikar's flags mark themselves with a web address that nothing reads.
     static let markerProperties: Set<String> = ["using.aikars.flags", "aikars.new.flags"]
-    /// A property whose name has one of these could move a file, a folder, a port or a connection. Lower case.
-    static let riskyPropertyWords = [
-        "port", "host", "addr", "jmx", "rmi", "proxy", "url", "uri", "dsn", "endpoint", "remote", "socket", "bind", "debug",
-        "dir", "path", "file", "folder", "home", "config", "log4j", "logging", "logback", "plugin", "world", "universe",
-        "database", "jdbc", "agent", "classpath", "library", "loader", "server",
-    ]
+    static let javaUnknown = "it isn't a Java option GilaMonster knows is safe in a copy, so it could run code or reach outside"
 
-    /// The Java arguments a copy keeps, and the ones left out.
+    private static func isSize(_ value: Substring) -> Bool {
+        guard let first = value.first, first.isASCII, first.isNumber else { return false }
+        var body = value
+        if let last = body.last, "kKmMgGtT%".contains(last) { body = body.dropLast() }
+        let parts = body.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count <= 2 && parts.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }
+    }
+
+    /// The Java arguments a copy keeps, and the ones left out. It's an allow-list: heap sizes, the `-XX` switches and
+    /// numbers named above, the system properties named above with a value that stays inside the copy, the module
+    /// options named above, and `-Xlog` writing inside the copy. Everything else is left out (K1009 re-review).
     public static func jvm(_ args: [String], root: URL) -> (kept: [String], removed: [Removed]) {
         var kept: [String] = [], removed: [Removed] = []
         var i = 0
@@ -180,21 +209,33 @@ public enum CopyLaunchGuard {
                 removed.append(Removed(text: join(text), reason: reason))
                 continue
             }
-            if jvmKeptWithValue.contains(arg) {
-                kept.append(arg)
-                if i < args.count { kept.append(args[i]); i += 1 }
+            if jvmKeptWithValue.contains(arg), i < args.count, !args[i].hasPrefix("-") {
+                kept += [arg, args[i]]
+                i += 1
                 continue
             }
-            if let (_, reason) = jvmRefusedPrefixes.first(where: { arg.hasPrefix($0.0) }) {
-                removed.append(Removed(text: arg, reason: reason))
+            if let eq = arg.firstIndex(of: "="), jvmKeptWithValue.contains(String(arg[..<eq])) { kept.append(arg); continue }
+            if jvmKeptPlain.contains(arg) { kept.append(arg); continue }
+            if ["-Xms", "-Xmx", "-Xss", "-Xmn"].contains(where: { arg.hasPrefix($0) && isSize(arg.dropFirst($0.count)) }) {
+                kept.append(arg)
+                continue
+            }
+            if arg.hasPrefix("-XX:") {
+                let body = arg.dropFirst(4)
+                if let sign = body.first, sign == "+" || sign == "-", jvmSwitches.contains(String(body.dropFirst())) { kept.append(arg); continue }
+                if let eq = body.firstIndex(of: "="), jvmNumbers.contains(String(body[..<eq])), isSize(body[body.index(after: eq)...]) {
+                    kept.append(arg)
+                    continue
+                }
+                removed.append(Removed(text: arg, reason: javaUnknown))
                 continue
             }
             if arg.hasPrefix("-D") {
                 let body = String(arg.dropFirst(2))
                 let name = String(body.prefix { $0 != "=" }).lowercased()
                 let value = body.contains("=") ? String(body[body.index(after: body.firstIndex(of: "=")!)...]) : ""
-                if !safeProperties.contains(name), riskyPropertyWords.contains(where: { name.contains($0) }) {
-                    removed.append(Removed(text: arg, reason: "a setting by that name could move a file, a folder, a port or a connection"))
+                if !safeProperties.contains(name) {
+                    removed.append(Removed(text: arg, reason: "it sets a system property GilaMonster doesn't know is safe in a copy, and one could move a file, a folder, a port or a connection"))
                 } else if !markerProperties.contains(name), let why = outsideReason(value) {
                     removed.append(Removed(text: arg, reason: why))
                 } else {
@@ -202,18 +243,18 @@ public enum CopyLaunchGuard {
                 }
                 continue
             }
+            if arg.hasPrefix("-Xlog:") || arg == "-Xlog" {
+                // A log file must stay inside the copy.
+                if let why = outsideReason(arg, embedded: true) { removed.append(Removed(text: arg, reason: why)) } else { kept.append(arg) }
+                continue
+            }
             if arg.hasPrefix("--"), !arg.contains("="), i < args.count, !args[i].hasPrefix("-") {
                 // An option GilaMonster doesn't know, followed by what may be its value: both go.
-                removed.append(Removed(text: join([arg, args[i]]), reason: "it isn't an option GilaMonster knows, so it could point the copy anywhere"))
+                removed.append(Removed(text: join([arg, args[i]]), reason: javaUnknown))
                 i += 1
                 continue
             }
-            // -X, -XX and the rest: a file they write must stay inside the copy.
-            if let why = outsideReason(arg, embedded: true) {
-                removed.append(Removed(text: arg, reason: why))
-            } else {
-                kept.append(arg)
-            }
+            removed.append(Removed(text: arg, reason: javaUnknown))
         }
         return (kept, removed)
     }
@@ -253,16 +294,29 @@ public enum CopyLaunchGuard {
         return (out, s.removed + j.removed)
     }
 
-    /// The bukkit settings file a copy reads: `bukkit.yml`, or the one its arguments name inside the copy.
-    static func bukkitSettings(_ launch: LaunchConfig?, root: URL) -> URL {
+    /// The value a copy's arguments give one of `names` (long or one-letter, without dashes), the last one winning,
+    /// or nil. The arguments have been through `server(_:root:)`, so only `--name value`, `--name=value` and
+    /// `-n value` are left.
+    static func optionValue(_ names: Set<String>, in launch: LaunchConfig?) -> String? {
         let args = ArgumentString.split(launch?.serverArgs ?? "")
         var found: String?
-        for (index, arg) in args.enumerated() {
-            if arg == "-b" || arg == "--bukkit-settings", index + 1 < args.count { found = args[index + 1] }
-            else if arg.hasPrefix("--bukkit-settings=") { found = String(arg.dropFirst("--bukkit-settings=".count)) }
-            else if arg.hasPrefix("-b"), arg.count > 2 { found = String(arg.dropFirst(2).drop { $0 == "=" }) }
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            i += 1
+            if arg.hasPrefix("--"), let eq = arg.firstIndex(of: "="), names.contains(String(arg.dropFirst(2).prefix { $0 != "=" })) {
+                found = String(arg[arg.index(after: eq)...])
+            } else if arg.hasPrefix("-"), !arg.contains("="), names.contains(String(arg.drop { $0 == "-" })), i < args.count {
+                found = args[i]
+                i += 1
+            }
         }
-        if let found, staysInside(found, root: root) { return root.appendingPathComponent(found) }
+        return found
+    }
+
+    /// The bukkit settings file a copy reads: `bukkit.yml`, or the one its arguments name inside the copy.
+    static func bukkitSettings(_ launch: LaunchConfig?, root: URL) -> URL {
+        if let found = optionValue(["b", "bukkit-settings"], in: launch), staysInside(found, root: root) { return root.appendingPathComponent(found) }
         return root.appendingPathComponent("bukkit.yml")
     }
 }
