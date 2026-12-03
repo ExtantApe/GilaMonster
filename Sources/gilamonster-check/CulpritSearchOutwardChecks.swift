@@ -19,7 +19,7 @@ import Foundation
 
     // The stand-in "Java": one "Enabling" line per enabled jar, except MadeUpBroken, which never enables, and
     // MadeUpMill, which doesn't enable alongside MadeUpFarm. Those are the made-up problems the search looks for.
-    let java = temp.appendingPathComponent("stand-in-java")
+    let java = temp.appendingPathComponent("stand-in/java")
     write("""
     #!/bin/sh
     for f in plugins/*.jar; do
