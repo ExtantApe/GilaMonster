@@ -16,11 +16,12 @@ extension ServerController {
     /// `rebuild` works the plan out again once the server has stopped, because plugins save their files
     /// on the way down and the previewed text could be out of date. Choices made in the preview carry over.
     public func applyRename(_ previewed: RenamePlan, rebuild: (@MainActor () -> RenamePlan)? = nil, restart: Bool = true, afterwards: (@MainActor () throws -> Void)? = nil) async throws {
-        let wasRunning = state == .running
         if !isTrialCopy, hasWorld, let why = backupPlaceRefusal(Backups.destination(profile)) { throw AppError(why + " Nothing was renamed, and the server wasn't stopped.") }
         // The restore point is only put back after a step fails, so its restore's refusals must come now, before the
         // stop: later they'd leave the rename part-way (K1023 eighth review).
         if !isTrialCopy, hasWorld, let why = await restorePlaceRefusal(.everything, archive: nil, from: nil, lead: "The rename wasn't started", after: " Nothing was renamed, and the server wasn't stopped.") { throw AppError(why) }
+        // Read after the wait for the place check, which can take a while over a big server (K1023 ninth review).
+        let wasRunning = state == .running
         try beginBusy("Renaming")
         defer { endBusy() }
         try await stopAndWait("to rename a player or world")

@@ -92,8 +92,15 @@ import Foundation
     unchanged8("merge")
     said = nil
     if let any = whole8 {
+        // MF2 (ninth review): the restore is busy while the place check runs, so Start can't slip in.
+        var busyDuring: String?, startableDuring = true
+        c.placeCheckStandIn = { busyDuring = $0.busyWith; startableDuring = $0.canStartNow }
         do { try await c.restoreBackup(any) } catch { said = error.localizedDescription }
+        c.placeCheckStandIn = nil
         check(mirrorRefusal(said, lead: "The restore wasn't started", tail: "No safety backup was made."), "a restore refuses before its safety backup: \(said ?? "it didn't fail")")
+        equal(busyDuring, "Restoring a backup", "the restore holds the busy mark while its place check runs")
+        check(!startableDuring, "so Start can't be pressed during the check")
+        check(c.busyWith == nil, "and the refusal lets the busy mark go")
         unchanged8("restore")
     } else {
         failures.append("no whole-folder backup to try the restore refusal with")
@@ -293,7 +300,7 @@ import Foundation
     section("Restore (K1023 eighth review): a storage folder or fallback folder inside a server item refuses, naming which")
     for (label, item, liveItem, kindName, advice) in [
         ("storage", "data", "data", "the storage folder", "Remove that folder from Storage"),
-        ("fallback, archive in other letter case", "Extras", "extras", "the fallback backup folder", "Turn off Back up only to the drive"),
+        ("fallback, archive in other letter case", "Extras", "extras", "the fallback backup folder", "Turn off Back up only to \(DriveCheck.name(URL(fileURLWithPath: NSTemporaryDirectory())))"),
     ] {
         let server = folder("restore-\(label.prefix(8))-server")
         let outside = folder("restore-\(label.prefix(8))-outside")
@@ -353,6 +360,161 @@ import Foundation
         check(noWork(left), "the work folder is gone")
     } else {
         failures.append("the made-up backup for the folders-left-behind check couldn't be made")
+    }
+
+    section("Restore (K1023 ninth review): storage, mirror and backup folders laid out as the app makes them are kept after the settings change")
+    // The app puts a storage target's folder at <picked>/<server name>, claimed, and the mirror at
+    // <picked>/<server folder name>, unclaimed. Picked inside the server folder and then dropped from the settings,
+    // the top-level folder holds them one level down.
+    let lay = folder("restore-layout-server")
+    let layAway = folder("restore-layout-outside")
+    defer { try? FileManager.default.removeItem(at: lay); try? FileManager.default.removeItem(at: layAway) }
+    write("old world", lay.appendingPathComponent("world/level.dat"))
+    var layProfile = ServerProfile(); layProfile.name = "Made-up Layout"; layProfile.backup.destination = layAway.path
+    if let point = try? await Backups.create(layProfile, root: lay, trigger: "manual") {
+        // A storage target at server/Storage, then removed from Storage.
+        layProfile.backup.smart.targets = [lay.appendingPathComponent("Storage").path]
+        let storageFolder = Backups.targetFolder(layProfile.backup.smart.targets[0], for: layProfile)
+        try? Backups.claim(storageFolder, for: layProfile.id)
+        write("a storage copy", storageFolder.appendingPathComponent("2026-03-01_00-00-00_manual.tar.gz"))
+        layProfile.backup.smart.targets = []
+        // A backup folder chosen as server/Copies/Inner, then another one chosen outside.
+        let inner = lay.appendingPathComponent("Copies/Inner", isDirectory: true)
+        try? Backups.claim(inner, for: layProfile.id)
+        write("an inner backup", inner.appendingPathComponent("2026-03-02_00-00-00_manual.tar.gz"))
+        // The mirror under a picked folder, server/Mirror, filled by the app's own copy, then Stop.
+        let mirrorAt = lay.appendingPathComponent("Mirror", isDirectory: true).appendingPathComponent(lay.lastPathComponent, isDirectory: true)
+        try? FileOps.ensureDir(mirrorAt)
+        layProfile.backup.mirror = mirrorAt.path
+        try? await Backups.mirror(point, profile: layProfile, to: mirrorAt)
+        // The server folder itself picked for Also copy to, which makes server/<server folder name>, then Stop.
+        let selfMirror = lay.appendingPathComponent(lay.lastPathComponent, isDirectory: true)
+        try? FileOps.ensureDir(selfMirror)
+        try? await Backups.mirror(point, profile: layProfile, to: selfMirror)
+        layProfile.backup.mirror = nil
+        check(FileOps.exists(mirrorAt.appendingPathComponent(point.fileName)) && FileOps.exists(selfMirror.appendingPathComponent(point.fileName)), "the app's mirror copy made both layouts")
+        write("changed world", lay.appendingPathComponent("world/level.dat"))
+        said = nil
+        do { try await Backups.restore(point, profile: layProfile, root: lay, from: layAway) } catch { said = error.localizedDescription }
+        check(said == nil, "a whole-folder restore without them in the archive works: \(said ?? "")")
+        equal(text(lay.appendingPathComponent("world/level.dat")), "old world", "the world is back")
+        equal(text(storageFolder.appendingPathComponent("2026-03-01_00-00-00_manual.tar.gz")), "a storage copy", "the removed storage target's folder keeps its backup")
+        equal(text(inner.appendingPathComponent("2026-03-02_00-00-00_manual.tar.gz")), "an inner backup", "server/Copies/Inner keeps its backup")
+        check(FileOps.exists(mirrorAt.appendingPathComponent(point.fileName)), "the stopped mirror under server/Mirror keeps its copy")
+        check(FileOps.exists(selfMirror.appendingPathComponent(point.fileName)), "the stopped mirror at server/<server folder name> keeps its copy")
+        check(noWork(lay), "the work folder is gone")
+    } else {
+        failures.append("the made-up backup for the layout check couldn't be made")
+    }
+
+    section("Restore (K1023 ninth review): an archive's older copy of a folder holding a stopped mirror, or of a world holding backups, refuses")
+    let nest = folder("restore-nested-server")
+    let nestAway = folder("restore-nested-outside")
+    defer { try? FileManager.default.removeItem(at: nest); try? FileManager.default.removeItem(at: nestAway) }
+    write("old world", nest.appendingPathComponent("world/level.dat"))
+    write("an old note", nest.appendingPathComponent("Copies/old-note.txt"))
+    var nestProfile = ServerProfile(); nestProfile.backup.destination = nestAway.path
+    let nestWorlds = try? await Backups.create(nestProfile, root: nest, trigger: "manual", scope: .worlds)
+    if let point = try? await Backups.create(nestProfile, root: nest, trigger: "manual") {
+        try? FileManager.default.removeItem(at: nest.appendingPathComponent("Copies/old-note.txt"))
+        let copiesAt = nest.appendingPathComponent("Copies", isDirectory: true).appendingPathComponent(nest.lastPathComponent, isDirectory: true)
+        try? FileOps.ensureDir(copiesAt)
+        nestProfile.backup.mirror = copiesAt.path
+        try? await Backups.mirror(point, profile: nestProfile, to: copiesAt)
+        nestProfile.backup.mirror = nil
+        let topNest = Set(FileOps.children(nest).map(\.lastPathComponent))
+        said = nil
+        do { try await Backups.restore(point, profile: nestProfile, root: nest, from: nestAway) } catch { said = error.localizedDescription }
+        check(said?.contains("own copy of Copies") == true && said?.contains("now holds GilaMonster backups next to other files") == true && said?.contains("Move those backups") == true, "a stopped mirror one level down, unclaimed, refuses a restore that would replace it: \(said ?? "it didn't fail")")
+        check(FileOps.exists(copiesAt.appendingPathComponent(point.fileName)), "the mirror's copy is still there")
+        equal(Set(FileOps.children(nest).map(\.lastPathComponent)), topNest, "nothing at the top moved")
+        check(noWork(nest), "no work folder is left")
+        said = nil
+        do { try await Backups.checkRestore(scope: .everything, profile: nestProfile, root: nest, archive: nestAway.appendingPathComponent(point.fileName), from: nestAway) } catch { said = error.localizedDescription }
+        check(said?.contains("own copy of Copies") == true, "the check before the stop finds the same: \(said ?? "it didn't fail")")
+        // L1: a world with a GilaMonster archive in it is never replaced, and the advice doesn't say to move the world.
+        try? FileManager.default.removeItem(at: nest.appendingPathComponent("Copies"))
+        write("an archive in the world", nest.appendingPathComponent("world/2026-03-03_00-00-00_manual.tar.gz"))
+        said = nil
+        do { try await Backups.restore(point, profile: nestProfile, root: nest, from: nestAway) } catch { said = error.localizedDescription }
+        check(said?.contains("own copy of world") == true && said?.contains("Move those backups") == true && said?.contains("Move that folder out") == false, "a world holding a backup refuses, telling the owner to move the backups: \(said ?? "it didn't fail")")
+        equal(text(nest.appendingPathComponent("world/2026-03-03_00-00-00_manual.tar.gz")), "an archive in the world", "the archive in the world is still there")
+        // A worlds-only restore replaces worlds by design and doesn't scan the top level (ninth review SF1), so the
+        // same world is put back. Through the app, the safety backup made first holds the world as it was.
+        if let nestWorlds {
+            write("changed world", nest.appendingPathComponent("world/level.dat"))
+            said = nil
+            do { try await Backups.restore(nestWorlds, profile: nestProfile, root: nest, from: nestAway) } catch { said = error.localizedDescription }
+            check(said == nil, "a worlds-only restore doesn't scan the top level, so the world is put back: \(said ?? "")")
+            equal(text(nest.appendingPathComponent("world/level.dat")), "old world", "the world is the archive's copy")
+        } else {
+            failures.append("the made-up worlds backup for the nested check couldn't be made")
+        }
+    } else {
+        failures.append("the made-up backup for the nested-mirror check couldn't be made")
+    }
+
+    section("Restore and resume (K1023 ninth review): a refusal for the Shelf names the Shelf")
+    var shelfProfile = ServerProfile(); shelfProfile.backup.destination = folder("restore-shelf-parent").path
+    let shelfAsServer = Backups.shelf(shelfProfile)
+    defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: shelfProfile.backup.destination ?? "/nonexistent")) }
+    try? FileOps.ensureDir(shelfAsServer)
+    write("a world", shelfAsServer.appendingPathComponent("world/level.dat"))
+    equal(Backups.restorePlaces(shelfProfile, archiveFolder: shelfAsServer, from: shelfAsServer).first?.kind, .shelf, "reading from the Shelf, the first place is the Shelf")
+    said = nil
+    do { try await Backups.checkRestore(scope: .everything, profile: shelfProfile, root: shelfAsServer, archive: nil, from: shelfAsServer) } catch { said = error.localizedDescription }
+    check(said?.contains("the Shelf \(shelfAsServer.path) is the server folder itself") == true && said?.contains("restore it from the Backups list") == false, "a Shelf that is the server folder is named as the Shelf, without the read folder's advice: \(said ?? "it didn't fail")")
+
+    section("Restore and rename (K1023 ninth review): a top-level folder that can't be read")
+    if getuid() == 0 {
+        print("  note: the unreadable-folder check was skipped, since root can read a locked folder")
+    } else {
+        let locked = folder("restore-locked-server")
+        let lockedAway = folder("restore-locked-outside")
+        let shut = locked.appendingPathComponent("shut", isDirectory: true)
+        defer {
+            chmod(shut.path, 0o755)
+            try? FileManager.default.removeItem(at: locked); try? FileManager.default.removeItem(at: lockedAway)
+        }
+        write("level-name=world\n", locked.appendingPathComponent("server.properties"))
+        write("old world", locked.appendingPathComponent("world/level.dat"))
+        var lockedProfile = ServerProfile(); lockedProfile.backup.destination = lockedAway.path
+        let worldsPoint = try? await Backups.create(lockedProfile, root: locked, trigger: "manual", scope: .worlds)
+        let standardPoint = try? await Backups.create(lockedProfile, root: locked, trigger: "manual", scope: .standard)
+        let wholePoint = try? await Backups.create(lockedProfile, root: locked, trigger: "manual", scope: .everything)
+        // A folder left unreadable after the backups were made, like one a sudo run left behind.
+        write("unknown", shut.appendingPathComponent("inside.txt"))
+        chmod(shut.path, 0o000)
+        write("changed world", locked.appendingPathComponent("world/level.dat"))
+        if let worldsPoint, let standardPoint, let wholePoint {
+            said = nil
+            do { try await Backups.restore(worldsPoint, profile: lockedProfile, root: locked, from: lockedAway) } catch { said = error.localizedDescription }
+            check(said == nil, "a worlds-only restore doesn't look at it: \(said ?? "")")
+            equal(text(locked.appendingPathComponent("world/level.dat")), "old world", "and puts the world back")
+            write("changed world", locked.appendingPathComponent("world/level.dat"))
+            said = nil
+            do { try await Backups.restore(standardPoint, profile: lockedProfile, root: locked, from: lockedAway) } catch { said = error.localizedDescription }
+            check(said == nil, "a worlds, settings and plugins restore without it in the archive goes ahead: \(said ?? "")")
+            said = nil
+            do { try await Backups.restore(wholePoint, profile: lockedProfile, root: locked, from: lockedAway) } catch { said = error.localizedDescription }
+            check(said?.contains("couldn't read \(shut.path)") == true && said?.contains("Make it readable") == true, "a whole-folder restore, which would move it, refuses: \(said ?? "it didn't fail")")
+            check(FileOps.exists(shut), "and it's still there")
+        } else {
+            failures.append("the made-up backups for the unreadable-folder check couldn't be made")
+        }
+        // A rename's restore point is a whole-folder backup, which can't read it either, and putting it back would move
+        // it, so a rename refuses before the stop with nothing written.
+        if let lc = try? await ServerController.adopt(root: locked, name: "Made-up Locked") {
+            lc.profile.backup.destination = lockedAway.path
+            let made = Backups.list(lc.profile).count
+            said = nil
+            do { try await lc.applyRename(RenamePlan(title: "Made-up rename")) } catch { said = error.localizedDescription }
+            check(said?.hasPrefix("The rename wasn't started:") == true && said?.contains("couldn't read") == true && said?.hasSuffix("Nothing was renamed, and the server wasn't stopped.") == true, "a rename refuses before the stop: \(said ?? "it didn't fail")")
+            equal(Backups.list(lc.profile).count, made, "and no restore point was made")
+            lc.stopTicker()
+        } else {
+            failures.append("the made-up server for the unreadable-folder rename couldn't be adopted")
+        }
     }
 
     section("Rename and merge (K1023 sixth review): a restore point that can't be put back says so, and where")

@@ -2615,11 +2615,13 @@ public final class ServerController: Identifiable {
 
     public func restoreBackup(_ record: BackupRecord) async throws {
         guard state.canStart else { throw AppError("Stop the server before restoring a backup.") }
+        // Busy before the first wait, so Start can't slip in while the place check lists the archive (K1023 ninth
+        // review); the defer releases it on every way out, a refusal included.
+        try beginBusy("Restoring a backup")
+        defer { endBusy() }
         // Before the safety backup, so a refused restore writes nothing (K1023 eighth review).
         let archive = Backups.folder(of: record, profile: profile).appendingPathComponent(record.fileName)
         if let why = await restorePlaceRefusal(record.scope, archive: archive, from: nil, lead: "The restore wasn't started", after: " No safety backup was made.") { throw AppError(why) }
-        try beginBusy("Restoring a backup")
-        defer { endBusy() }
         // Making the safety copy runs retention, which could otherwise remove the very backup being restored.
         let wasPinned = record.pinned
         if !wasPinned { try? Backups.setPinned(record, pinned: true, profile: profile) }
@@ -2704,6 +2706,7 @@ public final class ServerController: Identifiable {
     /// over every folder backups go to, the Shelf and the folder read from (K1023 eighth review). `archive` is nil for
     /// a restore point that isn't made yet.
     func restorePlaceRefusal(_ scope: BackupScope, archive: URL?, from folder: URL?, lead: String, after: String) async -> String? {
+        placeCheckStandIn?(self)
         do {
             try await Backups.checkRestore(scope: scope, profile: profile, root: paths.root, archive: archive, from: folder)
             return nil
@@ -2713,6 +2716,9 @@ public final class ServerController: Identifiable {
             return (said.hasPrefix(start) ? lead + said.dropFirst(start.count) : "\(lead): \(said)") + after
         }
     }
+
+    /// For the checks only: called as the place check starts, so a check can see what's held while it runs.
+    var placeCheckStandIn: ((ServerController) -> Void)?
 
     /// Sets the backup folder the owner picked. A folder inside the server folder that a backup would refuse, or
     /// that holds server files it would leave out, isn't taken, and nothing is written to it (K1023 third review).
