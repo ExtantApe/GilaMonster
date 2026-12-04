@@ -2683,8 +2683,25 @@ public final class ServerController: Identifiable {
     /// Stops the server if it's running, for actions that need it down.
     /// Why a backup of the whole server into `folder` would be refused for where the folder sits, or nil. Asked before
     /// the server is stopped for work that makes such a backup, so a refusal leaves it running (K1023 review).
-    func backupPlaceRefusal(_ folder: URL) -> String? {
-        Backups.nestedDestinationRefusal(Backups.items(paths.root, scope: .everything), root: paths.root, destination: folder)
+    func backupPlaceRefusal(_ folder: URL, lead: String = "The backup wasn't started") -> String? {
+        Backups.nestedDestinationRefusal(Backups.items(paths.root, scope: .everything), root: paths.root, destination: folder, lead: lead)
+    }
+
+    /// Sets the backup folder the owner picked. A folder inside the server folder that a backup would refuse, or
+    /// that holds server files it would leave out, isn't taken, and nothing is written to it (K1023 third review).
+    public func chooseBackupFolder(_ url: URL) throws {
+        if let why = backupPlaceRefusal(url, lead: "That folder wasn't chosen, and nothing was changed") { throw AppError(why) }
+        try? Backups.claim(url, for: profile.id)
+        profile.backup.destination = url.path
+        refreshBackups()
+    }
+
+    /// Runs a step that comes after the server was stopped, and if it fails, says the server is stopped. Those flows
+    /// start the server again only when they finish, so a failure leaves it down (K1023 third review).
+    func afterStop<T>(_ lead: String, _ body: () async throws -> T) async throws -> T {
+        do { return try await body() } catch {
+            throw AppError("\(lead) The server is stopped; start it again when you're ready. \(error.localizedDescription)")
+        }
     }
 
     func stopAndWait(_ what: String) async throws {
@@ -2733,7 +2750,9 @@ public final class ServerController: Identifiable {
 
         setActivity("Restoring the server from before the upgrade…")
         let current = profile.software
-        try await Backups.restore(record, profile: profile, root: paths.root, from: folder)
+        try await afterStop("Nothing was rolled back: the restore point couldn't be put back. A copy of the upgraded server is in the Shelf folder as \(shelfRecord.fileName).") {
+            try await Backups.restore(record, profile: profile, root: paths.root, from: folder)
+        }
         if current.jarName != upgrade.from.jarName, let jar = FileOps.child(current.jarName, of: paths.root) {
             try? FileManager.default.removeItem(at: jar)
         }
@@ -2764,10 +2783,12 @@ public final class ServerController: Identifiable {
         try await stopAndWait("to bring back a shelved upgrade")
         let before = profile.software
         let worlds = Backups.worldFolders(paths.root)
-        let point = try await makeRestorePoint()
+        let point = try await afterStop("Nothing was changed: the restore point couldn't be made.") { try await makeRestorePoint() }
         setActivity("Bringing back \(entry.label)…")
         defer { setActivity(nil) }
-        try await Backups.restore(record, profile: profile, root: paths.root, from: folder)
+        try await afterStop("The shelved upgrade wasn't brought back.") {
+            try await Backups.restore(record, profile: profile, root: paths.root, from: folder)
+        }
         if before.jarName != entry.software.jarName, let jar = FileOps.child(before.jarName, of: paths.root) {
             try? FileManager.default.removeItem(at: jar)
         }

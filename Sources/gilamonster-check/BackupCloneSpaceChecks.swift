@@ -78,7 +78,7 @@ import Foundation
     write("made up", root.appendingPathComponent("world/level.dat"))
     write("made up", root.appendingPathComponent("world/region/r.0.0.mca"))
     write("made up", root.appendingPathComponent("plugins/MadeUp.jar"))
-    write("an old archive", root.appendingPathComponent("old-backups/old.tar.gz"))
+    write("an old archive", root.appendingPathComponent("old-backups/2025-11-01_00-00-00_manual.tar.gz"))
     let items = ["world", "plugins", "old-backups"]
 
     let top = root.appendingPathComponent("old-backups", isDirectory: true)
@@ -199,6 +199,57 @@ import Foundation
     check(Backups.nestedDestinationRefusal(items, root: root, destination: sneaky) != nil, "old-backups/../world/backups is inside the world, and is refused")
     let fresh = root.appendingPathComponent("not-there-yet/../world/backups", isDirectory: true)
     check(Backups.nestedDestinationRefusal(items, root: root, destination: fresh) != nil, "the same through a folder that doesn't exist yet")
+
+    section("Backup folder inside the server folder (K1023 third review): what the backup folder itself holds is looked at too")
+    let pluginsSaid = Backups.nestedDestinationRefusal(items, root: root, destination: root.appendingPathComponent("plugins", isDirectory: true)) ?? ""
+    check(pluginsSaid.contains("(MadeUp.jar)") && pluginsSaid.contains("holds things"), "the plugins folder chosen as the backup folder is refused, naming what's in it: \(pluginsSaid)")
+    equal(Backups.withoutDestination(items, root: root, destination: root.appendingPathComponent("plugins", isDirectory: true)), items, "and plugins stays in")
+    let containerAsDest = Backups.nestedDestinationRefusal(withWorlds, root: root, destination: worlds) ?? ""
+    check(containerAsDest.contains("arena"), "a world container chosen as the backup folder is refused, naming the world: \(containerAsDest)")
+    equal(Backups.withoutDestination(withWorlds, root: root, destination: worlds), withWorlds, "and its worlds stay in")
+    write("made up", root.appendingPathComponent("made-up-a/b/arena/level.dat"))
+    let deeper = items + ["made-up-a"]
+    check(Backups.nestedDestinationRefusal(deeper, root: root, destination: root.appendingPathComponent("made-up-a/b", isDirectory: true)) != nil, "a deeper backup folder holding a world is refused")
+    equal(Backups.withoutDestination(deeper, root: root, destination: root.appendingPathComponent("made-up-a/b", isDirectory: true)), deeper, "and the folder holding it stays in")
+    // A top-level backup folder holding only what GilaMonster puts there is still left out.
+    let clean = root.appendingPathComponent("clean-backups", isDirectory: true)
+    try? Backups.claim(clean, for: UUID())
+    write("an archive", clean.appendingPathComponent("2026-01-01_00-00-00_manual.tar.gz"))
+    write("{}", clean.appendingPathComponent("2026-01-01_00-00-00_manual.json"))
+    write("a shelved archive", clean.appendingPathComponent("Shelf/2026-01-02_00-00-00_shelved.tar.gz"))
+    write("made up", clean.appendingPathComponent("MergedPlayers/2026-01-03_00-00-00/made-up.dat"))
+    let withClean = items + ["clean-backups"]
+    check(Backups.nestedDestinationRefusal(withClean, root: root, destination: clean) == nil, "a clean top-level backup folder isn't refused")
+    equal(Backups.withoutDestination(withClean, root: root, destination: clean), items, "and is left out")
+    chmod(clean.path, 0o311)
+    let cleanLocked = Backups.nestedDestinationRefusal(withClean, root: root, destination: clean)
+    chmod(clean.path, 0o755)
+    check(cleanLocked?.contains("couldn't read") == true, "a backup folder that can't be read is refused: \(cleanLocked ?? "not refused")")
+
+    section("Backup folder inside the server folder (K1023 third review): only archives with GilaMonster's names count as backups")
+    for name in ["2026-01-01_00-00-00_manual.tar.gz", "2026-01-01_00-00-00_before-upgrade-2.tar.gz", "2026-01-01_00-00-00_manual.partial", "2026-01-01_00-00-00_manual.tar.gz.part"] {
+        check(Backups.isStampedArchive(name), "\(name) is a GilaMonster archive name")
+    }
+    for name in ["SkyBlock.tar.gz", "2026-01-01_manual.tar.gz", "2026-01-01_00-00-00_manual.zip", "x2026-01-01_00-00-00_manual.tar.gz", "2026-01-01_00-00-00_.tar.gz"] {
+        check(!Backups.isStampedArchive(name), "\(name) isn't")
+    }
+    write("a downloaded map", clean.appendingPathComponent("SkyBlock.tar.gz"))
+    let downloadSaid = Backups.nestedDestinationRefusal(withClean, root: root, destination: clean) ?? ""
+    check(downloadSaid.contains("(SkyBlock.tar.gz)"), "a downloaded archive in the backup folder is refused, naming it: \(downloadSaid)")
+    equal(Backups.withoutDestination(withClean, root: root, destination: clean), withClean, "and the folder stays in")
+    try? FileManager.default.removeItem(at: clean.appendingPathComponent("SkyBlock.tar.gz"))
+    let downloads = root.appendingPathComponent("made-up-downloads", isDirectory: true)
+    write("a hand-made export", downloads.appendingPathComponent("world-export.tar.gz"))
+    let withDownloads = items + ["made-up-downloads"]
+    let besideSaid = Backups.nestedDestinationRefusal(withDownloads, root: root, destination: downloads.appendingPathComponent("made-up-server")) ?? ""
+    check(besideSaid.contains("(world-export.tar.gz)"), "a hand-made archive next to the backup folder in an unclaimed folder is refused: \(besideSaid)")
+    equal(Backups.withoutDestination(withDownloads, root: root, destination: downloads.appendingPathComponent("made-up-server")), withDownloads, "and the folder stays in")
+    write("{}", downloads.appendingPathComponent("world-export.json"))
+    try? FileManager.default.removeItem(at: downloads.appendingPathComponent("world-export.tar.gz"))
+    write("an old backup", downloads.appendingPathComponent("2025-10-01_00-00-00_manual.tar.gz"))
+    check(Backups.nestedDestinationRefusal(withDownloads, root: root, destination: downloads.appendingPathComponent("made-up-server"))?.contains("world-export.json") == true, "a sidecar for an archive without GilaMonster's name is refused")
+    try? FileManager.default.removeItem(at: downloads.appendingPathComponent("world-export.json"))
+    check(Backups.nestedDestinationRefusal(withDownloads, root: root, destination: downloads.appendingPathComponent("made-up-server")) == nil, "an old archive with GilaMonster's name is still accepted")
     try? FileManager.default.removeItem(at: base)
 
     await backupShelfPlaceChecks()
@@ -244,6 +295,60 @@ import Foundation
     check(c.activeUpgrade == before && c.activeUpgrade != nil, "the upgrade is still waiting for a decision")
     equal((try? String(contentsOf: root.appendingPathComponent("world/level.dat"), encoding: .utf8)) ?? "", "upgraded world", "and the world is unchanged")
     equal(c.shelved.count, 0, "nothing went on the Shelf")
+
+    section("Backup folder (K1023 third review): rename, merge and resume refuse before the server is stopped")
+    // The server here is stopped, so these show the check runs first and that nothing was made or changed; with the
+    // check gone, the same calls fail later, saying the server is stopped.
+    let made = Backups.list(c.profile).count
+    said = nil
+    do { try await c.applyRename(RenamePlan(title: "Made-up rename")) } catch { said = error.localizedDescription }
+    check(said?.contains("Nothing was renamed, and the server wasn't stopped") == true && said?.contains("(notes.txt)") == true, "a rename refuses first: \(said ?? "it didn't fail")")
+    said = nil
+    let made_up = MergePlan(from: PlayerRef(uuid: "00000000-0000-0000-0000-00000000000a", name: nil), to: PlayerRef(uuid: "00000000-0000-0000-0000-00000000000b", name: nil))
+    do { try await c.mergePlayers(made_up) } catch { said = error.localizedDescription }
+    check(said?.contains("Nothing was merged, and the server wasn't stopped") == true, "a merge refuses first: \(said ?? "it didn't fail")")
+    equal(Backups.list(c.profile).count, made, "neither made a backup")
+    try? FileManager.default.removeItem(at: top.appendingPathComponent("notes.txt"))
+    said = nil
+    do { try await c.rollBackUpgrade() } catch { said = error.localizedDescription }
+    check(said == nil && c.shelved.count == 1, "with the note gone, rolling back works again: \(said ?? "")")
+    write("a made-up note", top.appendingPathComponent("notes.txt"))
+    let madeAfter = Backups.list(c.profile).count
+    said = nil
+    if !c.shelved.isEmpty { do { try await c.resumeShelved(c.shelved[0]) } catch { said = error.localizedDescription } }
+    check(said?.contains("Nothing was changed, and the server wasn't stopped") == true, "bringing back a shelved upgrade refuses first: \(said ?? "it didn't fail")")
+    equal(c.shelved.count, 1, "and it's still on the Shelf")
+    equal(Backups.list(c.profile).count, madeAfter, "and no backup was made")
+    try? FileManager.default.removeItem(at: top.appendingPathComponent("notes.txt"))
+
+    section("Backup folder (K1023 third review): a step failing after the stop says the server is stopped")
+    let worldNow = (try? String(contentsOf: root.appendingPathComponent("world/level.dat"), encoding: .utf8)) ?? ""
+    DiskGuard.standIn = { _ in (1 << 30, 1 << 40) }
+    said = nil
+    if !c.shelved.isEmpty { do { try await c.resumeShelved(c.shelved[0]) } catch { said = error.localizedDescription } }
+    check(said?.contains("restore point couldn't be made") == true && said?.contains("The server is stopped") == true, "bringing back a shelved upgrade with no room for its restore point says the server is stopped: \(said ?? "it didn't fail")")
+    said = nil
+    do { try await c.applyRename(RenamePlan(title: "Made-up rename")) } catch { said = error.localizedDescription }
+    check(said?.contains("Nothing was renamed") == true && said?.contains("The server is stopped") == true, "a rename with no room for its restore point says the same: \(said ?? "it didn't fail")")
+    DiskGuard.standIn = nil
+    equal(c.shelved.count, 1, "the shelved upgrade is still there")
+    equal((try? String(contentsOf: root.appendingPathComponent("world/level.dat"), encoding: .utf8)) ?? "", worldNow, "and the world is unchanged")
+
+    section("Choosing a backup folder (K1023 third review): a folder of server files isn't taken, and nothing is written to it")
+    let destBefore = c.profile.backup.destination
+    let pluginsFolder = root.appendingPathComponent("plugins", isDirectory: true)
+    write("made up", pluginsFolder.appendingPathComponent("MadeUp.jar"))
+    said = nil
+    do { try c.chooseBackupFolder(pluginsFolder) } catch { said = error.localizedDescription }
+    check(said?.contains("wasn't chosen") == true && said?.contains("MadeUp.jar") == true, "the plugins folder is refused: \(said ?? "it was taken")")
+    equal(c.profile.backup.destination, destBefore, "the backup folder didn't change")
+    check(!FileOps.exists(pluginsFolder.appendingPathComponent(".gilamonster-server")), "and no claim file was written there")
+    let fine = root.appendingPathComponent("made-up-new-backups", isDirectory: true)
+    said = nil
+    do { try c.chooseBackupFolder(fine) } catch { said = error.localizedDescription }
+    check(said == nil && c.profile.backup.destination == fine.path, "a new folder at the top is taken: \(said ?? "")")
+    check(FileOps.exists(fine.appendingPathComponent(".gilamonster-server")), "and claimed")
+    c.profile.backup.destination = destBefore
 }
 
 /// Live, on the stand-in server from `backupPauseLifecycle`, with saving and clones working as they do in the app.
@@ -325,7 +430,7 @@ import Foundation
 
     section("Backup order (K1023): a backup folder inside the server folder stays out of the clone")
     let inside = root.appendingPathComponent("made-up-backups", isDirectory: true)
-    write("an old archive", inside.appendingPathComponent("old.tar.gz"))
+    write("an old archive", inside.appendingPathComponent("2025-11-01_00-00-00_manual.tar.gz"))
     let prepared = await c.prepareClone(scope: .everything, destination: inside)
     if let plan = prepared.clone {
         check(!(plan.plan.held + plan.plan.after).contains { $0 == "made-up-backups" || $0.hasPrefix("made-up-backups/") }, "the backup folder isn't copied: \(plan.plan.held + plan.plan.after)")
@@ -379,8 +484,8 @@ import Foundation
     let smart = root.deletingLastPathComponent().appendingPathComponent("made-up-smart", isDirectory: true)
     try? FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
     try? FileManager.default.createDirectory(at: smart, withIntermediateDirectories: true)
-    FileManager.default.createFile(atPath: own.appendingPathComponent("sparse.tar.gz").path, contents: nil)
-    if let h = FileHandle(forWritingAtPath: own.appendingPathComponent("sparse.tar.gz").path) { try? h.truncate(atOffset: 256 << 20); try? h.close() }
+    FileManager.default.createFile(atPath: own.appendingPathComponent("2025-11-01_00-00-00_manual.tar.gz").path, contents: nil)
+    if let h = FileHandle(forWritingAtPath: own.appendingPathComponent("2025-11-01_00-00-00_manual.tar.gz").path) { try? h.truncate(atOffset: 256 << 20); try? h.close() }
     let targetsBefore = c.profile.backup.smart.targets
     c.profile.backup.destination = own.path
     c.profile.backup.smart.targets = [smart.path]

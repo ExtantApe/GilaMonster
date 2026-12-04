@@ -2510,7 +2510,7 @@ do {
     // A backup must never swallow itself, if the servers folder is itself a server.
     let selfRoot = folder("self-contained")
     write("x", selfRoot.appendingPathComponent("world/level.dat"))
-    write("old", selfRoot.appendingPathComponent("GilaMonster/backups/s/old.tar.gz"))
+    write("old", selfRoot.appendingPathComponent("GilaMonster/backups/s/2025-11-01_00-00-00_manual.tar.gz"))
     var p = ServerProfile(); p.backup.destination = selfRoot.appendingPathComponent("GilaMonster/backups/s").path
     let inside = try await Backups.create(p, root: selfRoot, trigger: "manual")
     let selfListing = try await Tool.run("/usr/bin/tar", ["-tzf", Backups.destination(p).appendingPathComponent(inside.fileName).path])

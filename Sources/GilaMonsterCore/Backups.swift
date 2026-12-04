@@ -76,6 +76,8 @@ public enum Backups {
         case others([String])
         /// The backup folder is itself a world.
         case world
+        /// The backup folder itself holds things that aren't backups, named here.
+        case holds([String])
         /// A folder on the way couldn't be read or its real path couldn't be found, so what it holds is unknown.
         case unreadable(String)
     }
@@ -125,21 +127,23 @@ public enum Backups {
     /// Why a backup into `destination` must not start, or nil. It refuses when the folder sits inside a server item
     /// next to anything that isn't a backup, is itself a world, or can't be read or resolved. Fails closed: the item
     /// is neither dropped nor copied into itself.
-    static func nestedDestinationRefusal(_ items: [String], root: URL, destination: URL) -> String? {
+    static func nestedDestinationRefusal(_ items: [String], root: URL, destination: URL, lead: String = "The backup wasn't started") -> String? {
         let place = destinationPlace(items, root: root, destination: destination)
-        let advice = "Choose a backup folder outside the server folder, or a folder of its own at the top of it."
+        let advice = "Choose a backup folder outside the server folder, or an empty folder of its own at the top of it."
+        func shown(_ names: [String]) -> String { names.prefix(3).joined(separator: ", ") + (names.count > 3 ? " and \(names.count - 3) more" : "") }
         if let path = place.unresolved {
-            return "The backup wasn't started: GilaMonster couldn't find where \(path) really is, so it can't tell whether the backup folder \(destination.path) is inside the server's files. \(advice)"
+            return "\(lead): GilaMonster couldn't find where \(path) really is, so it can't tell whether the backup folder \(destination.path) is inside the server's files. \(advice)"
         }
         guard let item = place.holding.first else { return nil }
         switch place.why[item] ?? .others([]) {
         case .world:
-            return "The backup wasn't started: its folder \(destination.path) is a world in the server folder (it holds level.dat or a region folder). \(advice)"
+            return "\(lead): the backup folder \(destination.path) is a world in the server folder (it holds level.dat or a region folder). \(advice)"
         case .unreadable(let path):
-            return "The backup wasn't started: its folder \(destination.path) is inside \(item) in the server folder, and GilaMonster couldn't read \(path) to check it holds only backups. \(advice)"
+            return "\(lead): the backup folder \(destination.path) is in the server folder, and GilaMonster couldn't read \(path) to check it holds only backups. \(advice)"
+        case .holds(let names):
+            return "\(lead): the backup folder \(destination.path) is in the server folder and holds things that aren't GilaMonster backups (\(shown(names))). A backup would leave them out. \(advice)"
         case .others(let names):
-            let shown = names.prefix(3).joined(separator: ", ") + (names.count > 3 ? " and \(names.count - 3) more" : "")
-            return "The backup wasn't started: its folder \(destination.path) is inside \(item) in the server folder, next to things that aren't backups (\(shown)). A backup would have to leave them out or copy the backup folder into itself. \(advice)"
+            return "\(lead): the backup folder \(destination.path) is inside \(item) in the server folder, next to things that aren't backups (\(shown(names))). A backup would have to leave them out or copy the backup folder into itself. \(advice)"
         }
     }
 
@@ -190,13 +194,31 @@ public enum Backups {
             if !others.isEmpty { return .others(others.sorted()) }
             depth += 1
         }
-        return nil
+        // The backup folder's own contents are left out with it, so they must be backups too: a folder of worlds or
+        // plugins picked as the backup folder refuses (K1023 third review). A folder not made yet holds nothing.
+        guard let inside = try? FileOps.listing(destination) else { return .unreadable(destination.path) }
+        var held: [String] = []
+        for child in inside {
+            switch backupMaterial(child, inClaimed: true) {
+            case .yes: continue
+            case .unreadable(let path): return .unreadable(path)
+            case .no(let name): held.append(name)
+            }
+        }
+        return held.isEmpty ? nil : .holds(held.sorted())
+    }
+
+    /// A name GilaMonster gives its archives: `yyyy-MM-dd_HH-mm-ss_<trigger>`, maybe with `-<n>`, then `.tar.gz`,
+    /// `.partial` or `.tar.gz.part`. A downloaded or hand-made archive has another name, so it isn't taken for a
+    /// backup and left out (K1023 third review).
+    static func isStampedArchive(_ name: String) -> Bool {
+        name.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_[A-Za-z0-9-]+\.(tar\.gz|partial|tar\.gz\.part)$"#, options: .regularExpression) != nil
     }
 
     private enum Material: Equatable { case yes, no(String), unreadable(String) }
 
-    /// Is this something GilaMonster's backups put there? Archives, partial archives, sidecars next to their
-    /// archive, the claim file, .DS_Store, and folders that are claimed backup folders, or a claimed folder's Shelf
+    /// Is this something GilaMonster's backups put there? Archives and partial archives with GilaMonster's names,
+    /// sidecars next to their archive, the claim file, .DS_Store, and folders that are claimed backup folders, or a claimed folder's Shelf
     /// or MergedPlayers, holding only the same. Links count as other things, and anything holding level.dat or a
     /// region folder is never backup material.
     private static func backupMaterial(_ item: URL, inClaimed: Bool) -> Material {
@@ -207,12 +229,11 @@ public enum Backups {
         let kind = info.st_mode & S_IFMT
         if kind == S_IFLNK { return .no(name) }
         if kind == S_IFREG {
-            if name == ".gilamonster-server" || name.hasSuffix(".tar.gz") || name.hasSuffix(".partial") { return .yes }
+            if name == ".gilamonster-server" || isStampedArchive(name) { return .yes }
             if name.hasSuffix(".json") {
-                let base = item.deletingPathExtension()
+                let base = item.deletingPathExtension().lastPathComponent
                 let parent = item.deletingLastPathComponent()
-                if FileOps.exists(parent.appendingPathComponent(base.lastPathComponent + ".tar.gz"))
-                    || FileOps.exists(parent.appendingPathComponent(base.lastPathComponent + ".partial")) { return .yes }
+                for archive in [base + ".tar.gz", base + ".partial"] where isStampedArchive(archive) && FileOps.exists(parent.appendingPathComponent(archive)) { return .yes }
             }
             return .no(name)
         }

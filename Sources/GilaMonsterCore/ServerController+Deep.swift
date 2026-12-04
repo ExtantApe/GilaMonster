@@ -24,7 +24,7 @@ extension ServerController {
         var plan = rebuild?() ?? previewed
         let unchosen = Set(previewed.items.filter { !$0.selected }.map(\.location))
         for i in plan.items.indices where unchosen.contains(plan.items[i].location) { plan.items[i].selected = false }
-        let point: BackupRecord? = isTrialCopy || !hasWorld ? nil : try await makeRestorePoint()
+        let point: BackupRecord? = isTrialCopy || !hasWorld ? nil : try await afterStop("Nothing was renamed: the restore point couldn't be made.") { try await makeRestorePoint() }
         setActivity(plan.title + "…")
         defer { setActivity(nil) }
         let before = profile.software
@@ -866,7 +866,7 @@ extension ServerController {
         try beginBusy("Merging players")
         defer { endBusy() }
         try await stopAndWait("to merge two players")
-        let point: BackupRecord? = hasWorld ? try await makeRestorePoint() : nil
+        let point: BackupRecord? = hasWorld ? try await afterStop("Nothing was merged: the restore point couldn't be made.") { try await makeRestorePoint() } : nil
         setActivity("Merging \(plan.from.title) into \(plan.to.title)…")
         defer { setActivity(nil) }
         let f = DateFormatter()
