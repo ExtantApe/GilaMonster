@@ -2683,8 +2683,8 @@ public final class ServerController: Identifiable {
     /// Stops the server if it's running, for actions that need it down.
     /// Why a backup of the whole server into `folder` would be refused for where the folder sits, or nil. Asked before
     /// the server is stopped for work that makes such a backup, so a refusal leaves it running (K1023 review).
-    func backupPlaceRefusal(_ folder: URL, lead: String = "The backup wasn't started") -> String? {
-        Backups.nestedDestinationRefusal(Backups.items(paths.root, scope: .everything), root: paths.root, destination: folder, lead: lead)
+    func backupPlaceRefusal(_ folder: URL, lead: String = "The backup wasn't started", advice: String? = nil) -> String? {
+        Backups.nestedDestinationRefusal(Backups.items(paths.root, scope: .everything), root: paths.root, destination: folder, lead: lead, advice: advice)
     }
 
     /// Sets the backup folder the owner picked. A folder inside the server folder that a backup would refuse, or
@@ -2735,8 +2735,14 @@ public final class ServerController: Identifiable {
         }
         try await Backups.verify(record, in: folder, expectingWorlds: upgrade.worlds)
         // The restore point's own folder is checked too: as the server folder itself (an old setup), restoring from it
-        // would move the archives and the Shelf aside and delete them (K1023 fifth review).
-        if let why = backupPlaceRefusal(folder, lead: "The rollback wasn't started") { throw AppError(why + " Nothing was rolled back, and the server wasn't stopped.") }
+        // would move the archives and the Shelf aside and delete them (K1023 fifth review). The rollback always reads
+        // from that folder, so the advice is the way that does work: move the restore point out and restore it from
+        // the Backups list (K1023 sixth review).
+        let rollbackAdvice = "The rollback reads the restore point from that folder, so choosing another backup folder won't help it. To go back anyway, move \(record.fileName) and its .json file to a folder outside the server folder, choose that folder as the backup folder, and restore it from the Backups list."
+        if let why = backupPlaceRefusal(folder, lead: "The rollback wasn't started", advice: rollbackAdvice) { throw AppError(why + " Nothing was rolled back, and the server wasn't stopped.") }
+        // The restore itself checks the backup folder as well, so a refusal there must come before the stop too
+        // (K1023 sixth review).
+        if let why = backupPlaceRefusal(Backups.destination(profile), lead: "The rollback wasn't started") { throw AppError(why + " Nothing was rolled back, and the server wasn't stopped.") }
         let shelfFolder = Backups.shelf(profile)
         // Checked before the stop, so a Shelf that can't be used leaves the server as it was (K1023 review).
         if let why = backupPlaceRefusal(shelfFolder) { throw AppError(why + " Nothing was rolled back, and the server wasn't stopped.") }
