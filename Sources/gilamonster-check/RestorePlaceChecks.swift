@@ -54,6 +54,66 @@ import Foundation
     check(FileOps.exists(Backups.shelf(c.profile).appendingPathComponent(shelfFile)), "and its archive, the only copy of the upgraded server, is still in the Shelf")
     check(noWork(root), "the restore's work folder is gone")
 
+    section("Rollback, resume, rename, merge and restore (K1023 eighth review): the second location as the server folder refuses before the stop")
+    // The server here is stopped, so these show the check runs first and that nothing was made or changed; with the
+    // check gone, each call goes on to stop, write and fail later, with other words.
+    // A whole-folder backup to try the restore with, made before the second location is set.
+    let whole8 = try? await c.backupNow(trigger: "manual", scope: .everything)
+    check(whole8 != nil, "a whole-folder backup is made for the restore case")
+    c.profile.backup.mirror = root.path
+    let shelf8 = Backups.shelf(c.profile)
+    let shelfFiles8 = Set(FileOps.children(shelf8).map(\.lastPathComponent))
+    let made8 = Backups.list(c.profile).count
+    let top8 = Set(FileOps.children(root).map(\.lastPathComponent))
+    func mirrorRefusal(_ said: String?, lead: String, tail: String) -> Bool {
+        guard let said else { return false }
+        return said.hasPrefix(lead + ":") && said.contains("the second location (Also copy to) \(root.path) is the server folder itself")
+            && said.contains("choose Stop next to Also copy to") && said.hasSuffix(tail)
+    }
+    func unchanged8(_ what: String) {
+        equal(Set(FileOps.children(root).map(\.lastPathComponent)), top8, "\(what): nothing at the top of the server folder moved")
+        equal(Backups.list(c.profile).count, made8, "\(what): no backup or restore point was made")
+        equal(Set(FileOps.children(shelf8).map(\.lastPathComponent)), shelfFiles8, "\(what): nothing was written to the Shelf")
+        check(noWork(root), "\(what): no restore work folder was made")
+    }
+    said = nil
+    if !c.shelved.isEmpty { do { try await c.resumeShelved(c.shelved[0]) } catch { said = error.localizedDescription } }
+    check(mirrorRefusal(said, lead: "The shelved upgrade wasn't brought back", tail: "Nothing was changed, and the server wasn't stopped."), "bringing back a shelved upgrade refuses first, naming the second location: \(said ?? "it didn't fail")")
+    equal(c.shelved.count, 1, "and it's still on the Shelf")
+    unchanged8("resume")
+    said = nil
+    do { try await c.applyRename(RenamePlan(title: "Made-up rename")) } catch { said = error.localizedDescription }
+    check(mirrorRefusal(said, lead: "The rename wasn't started", tail: "Nothing was renamed, and the server wasn't stopped."), "a rename refuses first: \(said ?? "it didn't fail")")
+    unchanged8("rename")
+    said = nil
+    let merge8 = MergePlan(from: PlayerRef(uuid: "00000000-0000-0000-0000-00000000000c", name: nil), to: PlayerRef(uuid: "00000000-0000-0000-0000-00000000000d", name: nil))
+    do { try await c.mergePlayers(merge8) } catch { said = error.localizedDescription }
+    check(mirrorRefusal(said, lead: "The merge wasn't started", tail: "Nothing was merged, and the server wasn't stopped."), "a merge refuses first: \(said ?? "it didn't fail")")
+    unchanged8("merge")
+    said = nil
+    if let any = whole8 {
+        do { try await c.restoreBackup(any) } catch { said = error.localizedDescription }
+        check(mirrorRefusal(said, lead: "The restore wasn't started", tail: "No safety backup was made."), "a restore refuses before its safety backup: \(said ?? "it didn't fail")")
+        unchanged8("restore")
+    } else {
+        failures.append("no whole-folder backup to try the restore refusal with")
+    }
+    c.profile.backup.mirror = nil
+    said = nil
+    if !c.shelved.isEmpty { do { try await c.resumeShelved(c.shelved[0]) } catch { said = error.localizedDescription } }
+    check(said == nil && c.activeUpgrade != nil, "with the second location stopped, bringing it back works: \(said ?? "")")
+    let waiting8 = c.activeUpgrade
+    let shelfAfter8 = Set(FileOps.children(shelf8).map(\.lastPathComponent))
+    let topAfter8 = Set(FileOps.children(root).map(\.lastPathComponent))
+    c.profile.backup.mirror = root.path
+    said = nil
+    do { try await c.rollBackUpgrade() } catch { said = error.localizedDescription }
+    check(mirrorRefusal(said, lead: "The rollback wasn't started", tail: "Nothing was rolled back, and the server wasn't stopped."), "a rollback refuses before the stop and the Shelf archive: \(said ?? "it didn't fail")")
+    check(c.activeUpgrade == waiting8 && c.shelved.isEmpty, "the upgrade is still waiting, and nothing went on the Shelf list")
+    equal(Set(FileOps.children(shelf8).map(\.lastPathComponent)), shelfAfter8, "no Shelf archive was written")
+    equal(Set(FileOps.children(root).map(\.lastPathComponent)), topAfter8, "and nothing at the top moved")
+    c.profile.backup.mirror = nil
+
     section("Restore (K1023 sixth review): an old archive's copy of a folder that now holds backups doesn't replace it")
     let old = folder("restore-named-server")
     let oldAway = folder("restore-named-outside")
@@ -228,6 +288,71 @@ import Foundation
         check(said?.contains("was undone") == true && said?.contains("l00-added") == true, "the first item by name is the one that fails: \(said ?? "it didn't fail")")
     } else {
         failures.append("the made-up backup for the order check couldn't be made")
+    }
+
+    section("Restore (K1023 eighth review): a storage folder or fallback folder inside a server item refuses, naming which")
+    for (label, item, liveItem, kindName, advice) in [
+        ("storage", "data", "data", "the storage folder", "Remove that folder from Storage"),
+        ("fallback, archive in other letter case", "Extras", "extras", "the fallback backup folder", "Turn off Back up only to the drive"),
+    ] {
+        let server = folder("restore-\(label.prefix(8))-server")
+        let outside = folder("restore-\(label.prefix(8))-outside")
+        defer { try? FileManager.default.removeItem(at: server); try? FileManager.default.removeItem(at: outside) }
+        write("old world", server.appendingPathComponent("world/level.dat"))
+        write("old settings", server.appendingPathComponent("\(item)/settings.txt"))
+        var p = ServerProfile(); p.name = "Made-up Kinds"; p.backup.destination = outside.path
+        guard let point = try? await Backups.create(p, root: server, trigger: "manual") else { failures.append("the made-up backup for the \(label) check couldn't be made"); continue }
+        if item != liveItem {
+            try? FileOps.move(server.appendingPathComponent(item), to: server.appendingPathComponent("renaming"))
+            try? FileOps.move(server.appendingPathComponent("renaming"), to: server.appendingPathComponent(liveItem))
+        }
+        let holder = server.appendingPathComponent(liveItem, isDirectory: true)
+        if label == "storage" { p.backup.smart.targets = [holder.path] } else { p.backup.fallback = BackupFallback(path: holder.path) }
+        let kept = label == "storage" ? Backups.targetFolder(holder.path, for: p) : Backups.fallbackFolders(p)[0]
+        write("a kept backup", kept.appendingPathComponent("2026-03-06_00-00-00_manual.tar.gz"))
+        write("new settings", holder.appendingPathComponent("settings.txt"))
+        let before = Set(FileOps.children(server).map(\.lastPathComponent))
+        said = nil
+        do { try await Backups.restore(point, profile: p, root: server, from: outside) } catch { said = error.localizedDescription }
+        check(said?.contains("own copy of \(item)") == true && said?.contains("now holds \(kindName) next to other files") == true && said?.contains(advice) == true, "\(label): the restore refuses, naming the kind of folder: \(said ?? "it didn't fail")")
+        equal(text(kept.appendingPathComponent("2026-03-06_00-00-00_manual.tar.gz")), "a kept backup", "\(label): its backup is still there")
+        equal(text(holder.appendingPathComponent("settings.txt")), "new settings", "\(label): and the file beside it is unchanged")
+        equal(Set(FileOps.children(server).map(\.lastPathComponent)), before, "\(label): nothing at the top moved")
+        check(noWork(server), "\(label): no work folder is left")
+        said = nil
+        do { try await Backups.checkRestore(scope: point.scope, profile: p, root: server, archive: outside.appendingPathComponent(point.fileName), from: outside) } catch { said = error.localizedDescription }
+        check(said?.contains("own copy of \(item)") == true, "\(label): the check before the stop finds the same, from the archive's listing: \(said ?? "it didn't fail")")
+    }
+
+    section("Restore (K1023 eighth review): folders of backups the settings no longer name are kept")
+    let left = folder("restore-left-server")
+    let leftAway = folder("restore-left-outside")
+    defer { try? FileManager.default.removeItem(at: left); try? FileManager.default.removeItem(at: leftAway) }
+    write("old world", left.appendingPathComponent("world/level.dat"))
+    write("an old note", left.appendingPathComponent("mirror/old-note.txt"))
+    var leftProfile = ServerProfile(); leftProfile.backup.destination = leftAway.path
+    if let point = try? await Backups.create(leftProfile, root: left, trigger: "manual") {
+        // An old backup folder in the server, claimed, from before the owner chose the outside one; it isn't in the archive.
+        let oldFolder = left.appendingPathComponent("backups", isDirectory: true)
+        try? Backups.claim(oldFolder, for: leftProfile.id)
+        write("an old in-server backup", oldFolder.appendingPathComponent("2026-02-01_00-00-00_manual.tar.gz"))
+        // A mirror stopped since (the setting is nil now), holding its copies; the archive has an older `mirror`.
+        let oldMirror = left.appendingPathComponent("mirror", isDirectory: true)
+        try? FileManager.default.removeItem(at: oldMirror)
+        write("a stopped mirror's copy", oldMirror.appendingPathComponent("2026-02-02_00-00-00_manual.tar.gz"))
+        write("changed world", left.appendingPathComponent("world/level.dat"))
+        said = nil
+        var kept: [String] = []
+        do { kept = try await Backups.restore(point, profile: leftProfile, root: left, from: leftAway) } catch { said = error.localizedDescription }
+        check(said == nil, "the restore works: \(said ?? "")")
+        equal(text(left.appendingPathComponent("world/level.dat")), "old world", "the world is back")
+        equal(text(oldFolder.appendingPathComponent("2026-02-01_00-00-00_manual.tar.gz")), "an old in-server backup", "the old backup folder wasn't moved aside and deleted with the work folder")
+        equal(text(oldMirror.appendingPathComponent("2026-02-02_00-00-00_manual.tar.gz")), "a stopped mirror's copy", "the stopped mirror keeps its copy")
+        check(!FileOps.exists(oldMirror.appendingPathComponent("old-note.txt")), "and the archive's older mirror wasn't put in its place")
+        equal(kept, ["mirror"], "the kept folder is reported")
+        check(noWork(left), "the work folder is gone")
+    } else {
+        failures.append("the made-up backup for the folders-left-behind check couldn't be made")
     }
 
     section("Rename and merge (K1023 sixth review): a restore point that can't be put back says so, and where")

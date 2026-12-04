@@ -18,6 +18,9 @@ extension ServerController {
     public func applyRename(_ previewed: RenamePlan, rebuild: (@MainActor () -> RenamePlan)? = nil, restart: Bool = true, afterwards: (@MainActor () throws -> Void)? = nil) async throws {
         let wasRunning = state == .running
         if !isTrialCopy, hasWorld, let why = backupPlaceRefusal(Backups.destination(profile)) { throw AppError(why + " Nothing was renamed, and the server wasn't stopped.") }
+        // The restore point is only put back after a step fails, so its restore's refusals must come now, before the
+        // stop: later they'd leave the rename part-way (K1023 eighth review).
+        if !isTrialCopy, hasWorld, let why = await restorePlaceRefusal(.everything, archive: nil, from: nil, lead: "The rename wasn't started", after: " Nothing was renamed, and the server wasn't stopped.") { throw AppError(why) }
         try beginBusy("Renaming")
         defer { endBusy() }
         try await stopAndWait("to rename a player or world")
@@ -35,9 +38,11 @@ extension ServerController {
             try afterwards?()
         } catch {
             if let point {
+                var kept: [String] = []
                 let said = await Self.partWay("rename", error: error, point: point.fileName) {
-                    try await Backups.restore(point, profile: self.profile, root: self.paths.root)
+                    kept = try await Backups.restore(point, profile: self.profile, root: self.paths.root)
                 }
+                noteKeptLive(kept)
                 refreshConfigs()
                 throw said
             }
@@ -879,6 +884,7 @@ extension ServerController {
         // Before the server is stopped or anything is made, so a refused merge costs nothing.
         if let why = PlayerMerge.refusal(plan, paths: paths) { throw AppError(why) }
         if hasWorld, let why = backupPlaceRefusal(Backups.destination(profile)) { throw AppError(why + " Nothing was merged, and the server wasn't stopped.") }
+        if hasWorld, let why = await restorePlaceRefusal(.everything, archive: nil, from: nil, lead: "The merge wasn't started", after: " Nothing was merged, and the server wasn't stopped.") { throw AppError(why) }
         let wasRunning = state == .running
         try beginBusy("Merging players")
         defer { endBusy() }
@@ -894,9 +900,12 @@ extension ServerController {
             try PlayerMerge.apply(plan, paths: paths, archive: archive)
         } catch {
             guard let point else { throw AppError("The merge stopped part-way. \(error.localizedDescription)") }
-            throw await Self.partWay("merge", error: error, point: point.fileName) {
-                try await Backups.restore(point, profile: self.profile, root: self.paths.root)
+            var kept: [String] = []
+            let said = await Self.partWay("merge", error: error, point: point.fileName) {
+                kept = try await Backups.restore(point, profile: self.profile, root: self.paths.root)
             }
+            noteKeptLive(kept)
+            throw said
         }
         if let point {
             setActiveUpgrade(UpgradeRecord(

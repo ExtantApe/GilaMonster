@@ -2615,6 +2615,9 @@ public final class ServerController: Identifiable {
 
     public func restoreBackup(_ record: BackupRecord) async throws {
         guard state.canStart else { throw AppError("Stop the server before restoring a backup.") }
+        // Before the safety backup, so a refused restore writes nothing (K1023 eighth review).
+        let archive = Backups.folder(of: record, profile: profile).appendingPathComponent(record.fileName)
+        if let why = await restorePlaceRefusal(record.scope, archive: archive, from: nil, lead: "The restore wasn't started", after: " No safety backup was made.") { throw AppError(why) }
         try beginBusy("Restoring a backup")
         defer { endBusy() }
         // Making the safety copy runs retention, which could otherwise remove the very backup being restored.
@@ -2696,6 +2699,21 @@ public final class ServerController: Identifiable {
         Backups.nestedDestinationRefusal(Backups.items(paths.root, scope: .everything), root: paths.root, destination: folder, lead: lead, advice: advice)
     }
 
+    /// The refusal the restore would give for where its folders sit, or nil, asked before the server is stopped or
+    /// anything is written, so a refusal leaves it running. Runs the restore's own checks (`Backups.checkRestore`),
+    /// over every folder backups go to, the Shelf and the folder read from (K1023 eighth review). `archive` is nil for
+    /// a restore point that isn't made yet.
+    func restorePlaceRefusal(_ scope: BackupScope, archive: URL?, from folder: URL?, lead: String, after: String) async -> String? {
+        do {
+            try await Backups.checkRestore(scope: scope, profile: profile, root: paths.root, archive: archive, from: folder)
+            return nil
+        } catch {
+            let said = error.localizedDescription
+            let start = "The restore wasn't started"
+            return (said.hasPrefix(start) ? lead + said.dropFirst(start.count) : "\(lead): \(said)") + after
+        }
+    }
+
     /// Sets the backup folder the owner picked. A folder inside the server folder that a backup would refuse, or
     /// that holds server files it would leave out, isn't taken, and nothing is written to it (K1023 third review).
     public func chooseBackupFolder(_ url: URL) throws {
@@ -2755,6 +2773,9 @@ public final class ServerController: Identifiable {
         let shelfFolder = Backups.shelf(profile)
         // Checked before the stop, so a Shelf that can't be used leaves the server as it was (K1023 review).
         if let why = backupPlaceRefusal(shelfFolder) { throw AppError(why + " Nothing was rolled back, and the server wasn't stopped.") }
+        // Every other folder the restore protects (storage, fallback, the second location and folders of backups the
+        // settings no longer name) refuses here too, before the stop and the Shelf archive (K1023 eighth review).
+        if let why = await restorePlaceRefusal(record.scope, archive: folder.appendingPathComponent(record.fileName), from: folder, lead: "The rollback wasn't started", after: " Nothing was rolled back, and the server wasn't stopped.") { throw AppError(why) }
         try await stopAndWait("to roll back an upgrade")
         setActivity("Moving the upgraded server to the Shelf…")
         defer { setActivity(nil) }
@@ -2799,6 +2820,7 @@ public final class ServerController: Identifiable {
         }
         try await Backups.verify(record, in: folder, expectingWorlds: [])
         if let why = backupPlaceRefusal(Backups.destination(profile)) { throw AppError(why + " Nothing was changed, and the server wasn't stopped.") }
+        if let why = await restorePlaceRefusal(record.scope, archive: folder.appendingPathComponent(record.fileName), from: folder, lead: "The shelved upgrade wasn't brought back", after: " Nothing was changed, and the server wasn't stopped.") { throw AppError(why) }
         try await stopAndWait("to bring back a shelved upgrade")
         let before = profile.software
         let worlds = Backups.worldFolders(paths.root)
