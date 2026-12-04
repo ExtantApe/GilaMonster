@@ -867,7 +867,10 @@ extension ServerController {
             try await putBack()
             return AppError("The \(what) stopped part-way, so everything was put back. \(error.localizedDescription)")
         } catch let undo {
-            return AppError("The \(what) stopped part-way, and putting things back from the restore point \(point) didn't work either: \(undo.localizedDescription) What stopped the \(what): \(error.localizedDescription)")
+            // The restore's own refusals end by saying the server's files weren't touched, which is true for the
+            // restore but not here: the \(what) already changed some (K1023 seventh review).
+            let said = undo.localizedDescription.replacingOccurrences(of: " " + Backups.untouchedNote, with: "").replacingOccurrences(of: Backups.untouchedNote, with: "")
+            return AppError("The \(what) stopped part-way, and putting things back from the restore point \(point) didn't work either: \(said) What stopped the \(what): \(error.localizedDescription) The server's files are as the \(what) left them, part-way, and the server is stopped.")
         }
     }
 

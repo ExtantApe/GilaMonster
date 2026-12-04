@@ -2446,11 +2446,19 @@ public final class ServerController: Identifiable {
         backupDriveWarning = warning
     }
 
+    /// What a restore says when it kept a live folder holding only backups in place of the archive's older copy
+    /// (K1023 seventh review), or nil.
+    static func keptLiveNote(_ names: [String]) -> String? {
+        names.isEmpty ? nil : "Kept \(names.sorted().joined(separator: ", ")) as it is: it now holds only backups, so the backup's older copy wasn't put back."
+    }
+
+    func noteKeptLive(_ names: [String]) {
+        if let note = Self.keptLiveNote(names) { appendWrapper(note, level: .info) }
+    }
+
     /// Every folder this server keeps backups in.
     public var backupFolders: [URL] {
-        var out = [Backups.destination(profile)] + profile.backup.smart.targets.map { Backups.targetFolder($0, for: profile) } + Backups.fallbackFolders(profile)
-        if let m = profile.backup.mirror, !m.isEmpty { out.append(URL(fileURLWithPath: m, isDirectory: true)) }
-        return out
+        Backups.allFolders(profile)
     }
 
     /// The cap for the drive holding `folder`, this server's folders on that drive, and its backups there.
@@ -2619,8 +2627,9 @@ public final class ServerController: Identifiable {
         Backups.trimSafetyCopies(profile)
         setActivity("Restoring backup…")
         defer { setActivity(nil) }
-        try await Backups.restore(record, profile: profile, root: paths.root)
-        recordEvent(.restore, "Restored the backup from \(record.date.formatted(date: .abbreviated, time: .shortened))")
+        let keptLive = try await Backups.restore(record, profile: profile, root: paths.root)
+        noteKeptLive(keptLive)
+        recordEvent(.restore, "Restored the backup from \(record.date.formatted(date: .abbreviated, time: .shortened))", detail: Self.keptLiveNote(keptLive))
         // A whole-folder backup knows exactly what it ran, so it can start straight away.
         if record.scope == .everything, let software = record.softwareState,
            FileOps.exists(paths.root.appendingPathComponent(software.jarName)) {
@@ -2738,7 +2747,7 @@ public final class ServerController: Identifiable {
         // would move the archives and the Shelf aside and delete them (K1023 fifth review). The rollback always reads
         // from that folder, so the advice is the way that does work: move the restore point out and restore it from
         // the Backups list (K1023 sixth review).
-        let rollbackAdvice = "The rollback reads the restore point from that folder, so choosing another backup folder won't help it. To go back anyway, move \(record.fileName) and its .json file to a folder outside the server folder, choose that folder as the backup folder, and restore it from the Backups list."
+        let rollbackAdvice = "The rollback reads the restore point from that folder, so choosing another backup folder won't help it. To go back anyway, move \(record.fileName) and its .json file to a folder outside the server folder, choose that folder as the backup folder, and restore it from the Backups list. The upgrade still waits for a decision after that restore; choose Keep to close it."
         if let why = backupPlaceRefusal(folder, lead: "The rollback wasn't started", advice: rollbackAdvice) { throw AppError(why + " Nothing was rolled back, and the server wasn't stopped.") }
         // The restore itself checks the backup folder as well, so a refusal there must come before the stop too
         // (K1023 sixth review).
@@ -2759,9 +2768,10 @@ public final class ServerController: Identifiable {
 
         setActivity("Restoring the server from before the upgrade…")
         let current = profile.software
-        try await afterStop("The rollback didn't finish: the restore point couldn't be put back. A copy of the upgraded server is in the Shelf folder as \(shelfRecord.fileName).") {
+        let keptLive = try await afterStop("The rollback didn't finish: the restore point couldn't be put back. A copy of the upgraded server is in the Shelf folder as \(shelfRecord.fileName).") {
             try await Backups.restore(record, profile: profile, root: paths.root, from: folder)
         }
+        noteKeptLive(keptLive)
         if current.jarName != upgrade.from.jarName, let jar = FileOps.child(current.jarName, of: paths.root) {
             try? FileManager.default.removeItem(at: jar)
         }
@@ -2795,9 +2805,10 @@ public final class ServerController: Identifiable {
         let point = try await afterStop("Nothing was changed: the restore point couldn't be made.") { try await makeRestorePoint() }
         setActivity("Bringing back \(entry.label)…")
         defer { setActivity(nil) }
-        try await afterStop("The shelved upgrade wasn't brought back.") {
+        let keptLive = try await afterStop("The shelved upgrade wasn't brought back.") {
             try await Backups.restore(record, profile: profile, root: paths.root, from: folder)
         }
+        noteKeptLive(keptLive)
         if before.jarName != entry.software.jarName, let jar = FileOps.child(before.jarName, of: paths.root) {
             try? FileManager.default.removeItem(at: jar)
         }

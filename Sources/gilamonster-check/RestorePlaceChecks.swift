@@ -13,7 +13,7 @@ import Foundation
     defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: away) }
     write("level-name=world\nmotd=made up\n", root.appendingPathComponent("server.properties"))
     write("old world", root.appendingPathComponent("world/level.dat"))
-    write("old jar", root.appendingPathComponent("paper-1.21.4-232.jar"))
+    write("old jar", root.appendingPathComponent("paper-26.1-12.jar"))
     guard let c = try? await ServerController.adopt(root: root, name: "Made-up Moved") else { failures.append("the made-up server for the moved-folder rollback couldn't be adopted"); return }
     defer { c.stopTicker() }
     c.profile.lastPluginCheck = Date(); c.profile.software.lastCheck = Date()
@@ -70,8 +70,11 @@ import Foundation
         write("changed world", old.appendingPathComponent("world/level.dat"))
         profile.backup.destination = liveFolder.path
         said = nil
-        do { try await Backups.restore(point, profile: profile, root: old, from: oldAway) } catch { said = error.localizedDescription }
+        var kept: [String] = []
+        do { kept = try await Backups.restore(point, profile: profile, root: old, from: oldAway) } catch { said = error.localizedDescription }
         check(said == nil, "the restore works: \(said ?? "")")
+        equal(kept, ["backups"], "and it reports the folder it kept, for the log (K1023 seventh review)")
+        check(ServerController.keptLiveNote(kept)?.contains("Kept backups as it is: it now holds only backups") == true, "the log line says so")
         equal(text(old.appendingPathComponent("world/level.dat")), "old world", "the world is back")
         equal(text(liveFolder.appendingPathComponent("2026-03-01_00-00-00_manual.tar.gz")), "a newer backup", "the live backup folder is still there with its newer backup")
         check(!FileOps.exists(liveFolder.appendingPathComponent("old-note.txt")), "and the archive's old copy of that folder wasn't put in its place")
@@ -139,16 +142,83 @@ import Foundation
         failures.append("the made-up backups in the server folder couldn't be made")
     }
 
+    section("Restore (K1023 seventh review): a mirror inside the server folder is never moved aside or replaced")
+    let mirrored = folder("restore-mirror-server")
+    let mirroredAway = folder("restore-mirror-outside")
+    defer { try? FileManager.default.removeItem(at: mirrored); try? FileManager.default.removeItem(at: mirroredAway) }
+    write("old world", mirrored.appendingPathComponent("world/level.dat"))
+    write("an old note", mirrored.appendingPathComponent("mirror/old-note.txt"))
+    var mirrorProfile = ServerProfile(); mirrorProfile.backup.destination = mirroredAway.path
+    if let point = try? await Backups.create(mirrorProfile, root: mirrored, trigger: "manual") {
+        // The archive holds an old `mirror` folder; since then it became the mirror, with a newer backup in it.
+        let mirror = mirrored.appendingPathComponent("mirror", isDirectory: true)
+        try? FileManager.default.removeItem(at: mirror)
+        write("a mirrored backup", mirror.appendingPathComponent("2026-03-03_00-00-00_manual.tar.gz"))
+        mirrorProfile.backup.mirror = mirror.path
+        write("changed world", mirrored.appendingPathComponent("world/level.dat"))
+        said = nil
+        var kept: [String] = []
+        do { kept = try await Backups.restore(point, profile: mirrorProfile, root: mirrored) } catch { said = error.localizedDescription }
+        check(said == nil, "the restore works: \(said ?? "")")
+        equal(text(mirrored.appendingPathComponent("world/level.dat")), "old world", "the world is back")
+        equal(text(mirror.appendingPathComponent("2026-03-03_00-00-00_manual.tar.gz")), "a mirrored backup", "the mirror and its backup are still there")
+        check(!FileOps.exists(mirror.appendingPathComponent("old-note.txt")), "and the archive's old copy wasn't put in its place")
+        equal(kept, ["mirror"], "the kept folder is reported")
+        // Added since and not in the archive: phase 1 would move it aside, and the work folder would delete it.
+        let point2 = try? await Backups.create(mirrorProfile, root: mirrored, trigger: "manual")
+        let late = mirrored.appendingPathComponent("late-mirror", isDirectory: true)
+        write("a later mirrored backup", late.appendingPathComponent("2026-03-04_00-00-00_manual.tar.gz"))
+        mirrorProfile.backup.mirror = late.path
+        said = nil
+        if let point2 { do { try await Backups.restore(point2, profile: mirrorProfile, root: mirrored) } catch { said = error.localizedDescription } }
+        check(point2 != nil && said == nil, "a restore with a mirror added since works: \(said ?? "")")
+        equal(text(late.appendingPathComponent("2026-03-04_00-00-00_manual.tar.gz")), "a later mirrored backup", "and the mirror added since wasn't moved aside")
+        check(noWork(mirrored), "the work folder is gone")
+    } else {
+        failures.append("the made-up backup for the mirror check couldn't be made")
+    }
+
+    section("Restore (K1023 seventh review): an archive's item in other letter case doesn't replace the live backup folder")
+    let cased = folder("restore-case-server")
+    let casedAway = folder("restore-case-outside")
+    defer { try? FileManager.default.removeItem(at: cased); try? FileManager.default.removeItem(at: casedAway) }
+    write("old world", cased.appendingPathComponent("world/level.dat"))
+    write("an old note", cased.appendingPathComponent("Backups/old-note.txt"))
+    var casedProfile = ServerProfile(); casedProfile.backup.destination = casedAway.path
+    if let point = try? await Backups.create(casedProfile, root: cased, trigger: "manual") {
+        try? FileManager.default.removeItem(at: cased.appendingPathComponent("Backups"))
+        let live = cased.appendingPathComponent("backups", isDirectory: true)
+        try? Backups.claim(live, for: casedProfile.id)
+        write("a newer backup", live.appendingPathComponent("2026-03-05_00-00-00_manual.tar.gz"))
+        casedProfile.backup.destination = live.path
+        said = nil
+        var kept: [String] = []
+        do { kept = try await Backups.restore(point, profile: casedProfile, root: cased, from: casedAway) } catch { said = error.localizedDescription }
+        check(said == nil, "the restore works: \(said ?? "")")
+        equal(text(live.appendingPathComponent("2026-03-05_00-00-00_manual.tar.gz")), "a newer backup", "the live backup folder keeps its newer backup")
+        check(!FileOps.exists(live.appendingPathComponent("old-note.txt")), "and the archive's Backups wasn't put in its place")
+        equal(kept, ["Backups"], "the archive's item is reported as kept out")
+        check(noWork(cased), "the work folder is gone")
+    } else {
+        failures.append("the made-up backup for the letter-case check couldn't be made")
+    }
+
     section("Restore (K1023 sixth review): moving aside goes in name order, so a failure names the same item each time")
     let order = folder("restore-order-server")
     let orderAway = folder("restore-order-outside")
     defer {
         for n in 0..<8 { chmod(order.appendingPathComponent("l0\(n)-added").path, 0o755) }
+        // If a restore ever got past them, the locked folders sit in its work folder (D226: leave nothing behind).
+        for work in FileOps.children(ServerPaths(root: order).meta) where work.lastPathComponent.hasPrefix("restore-") {
+            for item in FileOps.children(work.appendingPathComponent("old")) { chmod(item.path, 0o755) }
+        }
         try? FileManager.default.removeItem(at: order); try? FileManager.default.removeItem(at: orderAway)
     }
     write("old world", order.appendingPathComponent("world/level.dat"))
     var orderProfile = ServerProfile(); orderProfile.backup.destination = orderAway.path
-    if let point = try? await Backups.create(orderProfile, root: order, trigger: "manual") {
+    if getuid() == 0 {
+        print("  note: the name-order check was skipped, since root can move a locked folder")
+    } else if let point = try? await Backups.create(orderProfile, root: order, trigger: "manual") {
         for n in (0..<8).reversed() {
             write("added since", order.appendingPathComponent("l0\(n)-added/x.txt"))
             chmod(order.appendingPathComponent("l0\(n)-added").path, 0o555)
@@ -169,4 +239,9 @@ import Foundation
     let failedSaid = failed.localizedDescription
     check(!failedSaid.contains("everything was put back"), "a restore that failed doesn't say everything was put back: \(failedSaid)")
     check(failedSaid.contains("/made-up/old") && failedSaid.contains("before-merge") && failedSaid.contains("made-up failure"), "it names where the server's copies are, the restore point and what stopped the merge")
+    let refused = await ServerController.partWay("rename", error: AppError("made-up failure"), point: "2026-01-01_00-00-00_before-rename.tar.gz") {
+        throw AppError("The restore wasn't started: made-up reason. \(Backups.untouchedNote)")
+    }.localizedDescription
+    check(!refused.contains("weren't touched"), "a restore refusal passed on from a rename doesn't say the server's files weren't touched (K1023 seventh review): \(refused)")
+    check(refused.contains("made-up reason") && refused.contains("as the rename left them, part-way, and the server is stopped"), "it says they're as the rename left them, and the server is stopped")
 }
