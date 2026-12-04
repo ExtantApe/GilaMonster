@@ -148,10 +148,18 @@ public enum Backups {
         case .unreadable(let path):
             return "\(lead): the backup folder \(destination.path) is in the server folder, and GilaMonster couldn't read \(path) to check it holds only backups. \(advice)"
         case .holds(let names):
-            return "\(lead): the backup folder \(destination.path) is in the server folder and holds things that aren't GilaMonster backups (\(shown(names))). A backup would leave them out. \(advice)"
+            return "\(lead): the backup folder \(destination.path) is in the server folder and holds things that aren't GilaMonster backups (\(shown(names))). A backup would leave them out. \(advice)\(leftoverDrill(names))"
         case .others(let names):
-            return "\(lead): the backup folder \(destination.path) is inside \(item) in the server folder, next to things that aren't backups (\(shown(names))). A backup would have to leave them out or copy the backup folder into itself. \(advice)"
+            return "\(lead): the backup folder \(destination.path) is inside \(item) in the server folder, next to things that aren't backups (\(shown(names))). A backup would have to leave them out or copy the backup folder into itself. \(advice)\(leftoverDrill(names))"
         }
+    }
+
+    /// A test copy left in the backup folder without its mark refuses every backup until it's gone, so say what to do
+    /// with it (K1023 fifth review). GilaMonster doesn't remove it itself: without the mark it can't tell it made it.
+    private static func leftoverDrill(_ names: [String]) -> String {
+        let prefix = DrillCopies.besideBackupsFolderName + "/"
+        guard let name = names.first(where: { $0.hasPrefix(prefix) }) else { return "" }
+        return " \(name) looks like a test copy left behind without its mark. If you don't need it, move it out of the backup folder or delete it, then try again."
     }
 
     /// The path's parts with links, letter case and `..` resolved for the deepest part that exists, and the rest
@@ -279,8 +287,9 @@ public enum Backups {
             guard lstat(child.path, &info) == 0 else { return .unreadable(child.path) }
             let kind = info.st_mode & S_IFMT
             if kind == S_IFREG, name.hasSuffix(DrillCopies.markSuffix) { continue }
-            if kind == S_IFDIR, name.hasPrefix("drill-"), names.contains(name + DrillCopies.markSuffix) { continue }
-            return .no(folder.lastPathComponent)
+            // The same name rule the sweep uses (DrillCopies.isMarkedCopy), so the two agree on what's a drill copy.
+            if kind == S_IFDIR, DrillCopies.isDrillName(name), names.contains(name + DrillCopies.markSuffix) { continue }
+            return .no("\(folder.lastPathComponent)/\(name)")
         }
         return .yes
     }
@@ -639,6 +648,15 @@ public enum Backups {
     /// Replaces the items in a backup with their saved copies. The server must be stopped.
     public static func restore(_ record: BackupRecord, profile: ServerProfile, root: URL, from folder: URL? = nil) async throws {
         let archive = (folder ?? Self.folder(of: record, profile: profile)).appendingPathComponent(record.fileName)
+        // A whole-folder restore moves aside everything at the top that isn't in the backup. With the backup folder
+        // being the server folder itself (an old setup), that's the restore point, every other archive and the Shelf,
+        // and they'd be deleted with the work folder. So it refuses before anything is read or moved (K1023 fifth review).
+        if record.scope == .everything {
+            for place in [folder ?? destination(profile), destination(profile), archive.deletingLastPathComponent()]
+            where destinationPlace([], root: root, destination: place).isServerFolder {
+                throw AppError("The restore wasn't started: the backup folder \(place.path) is the server folder itself, so restoring the whole server would move its backups and the Shelf out with the server's files. Move the backups to a folder outside the server folder, choose it as the backup folder, and restore from there. Nothing was changed.")
+            }
+        }
         let meta = ServerPaths(root: root).meta
         let work = meta.appendingPathComponent("restore-\(UUID().uuidString)", isDirectory: true)
         let extracted = work.appendingPathComponent("new", isDirectory: true)
@@ -668,8 +686,9 @@ public enum Backups {
                     moved.append((target, target, saved))
                 }
             }
-            // An old backup made before they were left out never puts them back.
-            for item in FileOps.children(extracted) where !SavePauseLock.isOwnFile(item.lastPathComponent) {
+            // An old backup made before they were left out never puts them back. In name order, so a failure part-way
+            // is the same each time.
+            for item in FileOps.children(extracted).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where !SavePauseLock.isOwnFile(item.lastPathComponent) {
                 let target = root.appendingPathComponent(item.lastPathComponent)
                 var saved: URL?
                 if FileOps.exists(target) {

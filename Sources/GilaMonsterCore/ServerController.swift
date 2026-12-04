@@ -2734,6 +2734,9 @@ public final class ServerController: Identifiable {
             throw AppError("The restore point \(upgrade.backupFile) wasn't found in \(folder.path). If it's on an external drive, check it's connected. Nothing was changed.")
         }
         try await Backups.verify(record, in: folder, expectingWorlds: upgrade.worlds)
+        // The restore point's own folder is checked too: as the server folder itself (an old setup), restoring from it
+        // would move the archives and the Shelf aside and delete them (K1023 fifth review).
+        if let why = backupPlaceRefusal(folder, lead: "The rollback wasn't started") { throw AppError(why + " Nothing was rolled back, and the server wasn't stopped.") }
         let shelfFolder = Backups.shelf(profile)
         // Checked before the stop, so a Shelf that can't be used leaves the server as it was (K1023 review).
         if let why = backupPlaceRefusal(shelfFolder) { throw AppError(why + " Nothing was rolled back, and the server wasn't stopped.") }
