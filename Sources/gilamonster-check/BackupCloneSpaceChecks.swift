@@ -254,10 +254,6 @@ import Foundation
     let straySaid = Backups.nestedDestinationRefusal(withClean, root: root, destination: clean) ?? ""
     check(straySaid.contains("(.test-copies/drill-made-up-3)") && !straySaid.contains("looks like a test copy"), "a stray file with a drill copy's name refuses without the hint too: \(straySaid)")
     try? FileManager.default.removeItem(at: clean.appendingPathComponent(".test-copies/drill-made-up-3"))
-    write("a made-up folder", clean.appendingPathComponent(".test-copies/drill-made-up-x/notes.txt"))
-    write("mark", clean.appendingPathComponent(".test-copies/drill-made-up-x" + DrillCopies.markSuffix))
-    try? FileManager.default.removeItem(at: clean.appendingPathComponent(".test-copies/drill-made-up-x"))
-    try? FileManager.default.removeItem(at: clean.appendingPathComponent(".test-copies/drill-made-up-x" + DrillCopies.markSuffix))
     check(Backups.nestedDestinationRefusal(withClean, root: root, destination: clean) == nil, "with those gone it's accepted again")
     // The same folders in a claimed folder next to the backup folder, on the way down.
     let parent = root.appendingPathComponent("made-up-backup-parent", isDirectory: true)
@@ -427,6 +423,7 @@ import Foundation
         do { try await c.rollBackUpgrade() } catch { said = error.localizedDescription }
         check(said?.contains("The rollback wasn't started") == true && said?.contains("server folder itself") == true && said?.contains("wasn't stopped") == true, "it refuses before the stop: \(said ?? "it didn't fail")")
         check(said?.contains("restore it from the Backups list") == true && said?.contains(upgrade.backupFile) == true, "saying what does work, naming the restore point (K1023 sixth review)")
+        check(said?.contains("The upgrade still waits for a decision after that restore; choose Keep to close it.") == true, "and that the upgrade still waits afterwards (K1023 seventh review)")
         check(said?.contains("Choose a backup folder outside the server folder") == false, "and not the advice for a backup, which can't lead to a rollback")
         equal(Set(FileOps.children(root).map(\.lastPathComponent)), topBefore, "nothing in the server folder moved, and no Shelf was made there")
         check(c.activeUpgrade == legacy, "the upgrade is still waiting for a decision")

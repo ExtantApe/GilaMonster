@@ -543,6 +543,25 @@ public enum Backups {
         profile.backup.fallback.map { [targetFolder($0.path, for: profile)] } ?? []
     }
 
+    /// Every folder this server keeps backups in: the backup folder, each smart target's folder, the fallback and
+    /// the mirror. A restore protects them all (K1023 seventh review).
+    public static func allFolders(_ profile: ServerProfile) -> [URL] {
+        var out = [destination(profile)] + profile.backup.smart.targets.map { targetFolder($0, for: profile) } + fallbackFolders(profile)
+        if let m = profile.backup.mirror, !m.isEmpty { out.append(URL(fileURLWithPath: m, isDirectory: true)) }
+        return out
+    }
+
+    /// The closing words of a restore refusal. True from a plain restore or a rollback, where nothing has changed
+    /// yet; a rename or merge that stopped part-way has already changed files, so `partWay` takes it out and says
+    /// what is true there (K1023 seventh review).
+    public static let untouchedNote = "The server's files weren't touched."
+
+    /// Names as APFS compares them: letter case and Unicode normalization ignored, so an archive's `Backups` is the
+    /// live `backups` (K1023 seventh review).
+    static func folded(_ name: String) -> String {
+        name.precomposedStringWithCanonicalMapping.folding(options: .caseInsensitive, locale: nil)
+    }
+
     /// Where a record's archive is: the folder it was listed from, or the server's own folder.
     public static func folder(of record: BackupRecord, profile: ServerProfile) -> URL {
         record.location.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? destination(profile)
@@ -662,37 +681,43 @@ public enum Backups {
         return doomed
     }
 
-    /// Replaces the items in a backup with their saved copies. The server must be stopped.
-    public static func restore(_ record: BackupRecord, profile: ServerProfile, root: URL, from folder: URL? = nil) async throws {
+    /// Replaces the items in a backup with their saved copies. The server must be stopped. Returns the top-level
+    /// items the archive had that were kept as they are, because they now hold only backups.
+    @discardableResult
+    public static func restore(_ record: BackupRecord, profile: ServerProfile, root: URL, from folder: URL? = nil) async throws -> [String] {
         let archive = (folder ?? Self.folder(of: record, profile: profile)).appendingPathComponent(record.fileName)
+        // Every folder this restore involves: where it was asked to read from, every backup folder the server has
+        // (smart targets, fallback and mirror included, K1023 seventh review), the Shelf and the archive's own folder.
+        let places = [folder ?? destination(profile)] + allFolders(profile) + [shelf(profile), archive.deletingLastPathComponent()]
         // A whole-folder restore moves aside everything at the top that isn't in the backup. With the backup folder
         // being the server folder itself (an old setup), that's the restore point, every other archive and the Shelf,
         // and they'd be deleted with the work folder. So it refuses before anything is read or moved (K1023 fifth review).
         // Worlds, settings and plugins refuses too: it takes the top-level .json files, which there include the
         // archives' sidecars, so an old copy would replace the current ones and unpin restore points (sixth review).
         if record.scope != .worlds {
-            for place in [folder ?? destination(profile), destination(profile), archive.deletingLastPathComponent()]
+            for place in places
             where destinationPlace([], root: root, destination: place).isServerFolder {
-                throw AppError("The restore wasn't started: the backup folder \(place.path) is the server folder itself, so this restore would move or replace its backups, their records and the Shelf along with the server's files. Move the backups to a folder outside the server folder, choose it as the backup folder, and restore from there. The server's files weren't touched.")
+                throw AppError("The restore wasn't started: the backup folder \(place.path) is the server folder itself, so this restore would move or replace its backups, their records and the Shelf along with the server's files. Move the backups to a folder outside the server folder, choose it as the backup folder, and restore from there. \(untouchedNote)")
             }
         }
-        // Every folder this restore involves: where it was asked to read from, the backup folder, the Shelf and the
-        // archive's own folder. Any of them can sit inside the server folder, and the top-level items holding them
+        // Any of the places can sit inside the server folder, and the top-level items holding them
         // must never be moved aside or replaced, or they'd be deleted with the work folder on success, newer backups
         // and a rollback's Shelf copy included (K1023 sixth review). A place that can't be resolved refuses, as a
         // backup does (fail closed).
         let topLevel = FileOps.children(root).map(\.lastPathComponent)
         var leftOut = Set<String>()
         var holding = Set<String>()
-        for place in [folder ?? destination(profile), destination(profile), shelf(profile), archive.deletingLastPathComponent()] {
+        for place in places {
             let found = destinationPlace(topLevel, root: root, destination: place)
             if let path = found.unresolved {
-                throw AppError("The restore wasn't started: GilaMonster couldn't find where \(path) really is, so it can't tell whether the backup folder \(place.path) is inside the server's files. The server's files weren't touched.")
+                throw AppError("The restore wasn't started: GilaMonster couldn't find where \(path) really is, so it can't tell what this restore would move or replace. \(untouchedNote)")
             }
             leftOut.formUnion(found.leftOut)
             holding.formUnion(found.holding)
         }
-        let protected = leftOut.union(holding)
+        let protected = Set(leftOut.union(holding).map(folded))
+        let leftOutFolded = Set(leftOut.map(folded))
+        let holdingFolded = Set(holding.map(folded))
         let meta = ServerPaths(root: root).meta
         let work = meta.appendingPathComponent("restore-\(UUID().uuidString)", isDirectory: true)
         let extracted = work.appendingPathComponent("new", isDirectory: true)
@@ -704,21 +729,22 @@ public enum Backups {
         defer { if !keepWork { try? FileManager.default.removeItem(at: work) } }
 
         let result = try await Tool.run("/usr/bin/tar", ["-xzf", archive.path, "-C", extracted.path])
-        guard result.ok else { throw AppError("Couldn't read that backup, so nothing was changed. \(result.err.prefix(200))") }
+        guard result.ok else { throw AppError("Couldn't read that backup, so the restore didn't start. \(untouchedNote) \(result.err.prefix(200))") }
         // An item that holds a backup folder next to server files can't be put back without replacing that backup
         // folder, so it refuses before anything moves.
-        if let item = FileOps.children(extracted).map(\.lastPathComponent).sorted().first(where: { holding.contains($0) }) {
-            throw AppError("The restore wasn't started: the backup has its own copy of \(item), which in the server folder now holds a backup folder or the Shelf next to other files, and putting the old copy back would replace them. Move the backups to a folder outside the server folder, choose it as the backup folder, and restore from there. The server's files weren't touched.")
+        if let item = FileOps.children(extracted).map(\.lastPathComponent).sorted().first(where: { holdingFolded.contains(folded($0)) }) {
+            throw AppError("The restore wasn't started: the backup has its own copy of \(item), which in the server folder now holds a backup folder or the Shelf next to other files, and putting the old copy back would replace them. Move the backups to a folder outside the server folder, choose it as the backup folder, and restore from there. \(untouchedNote)")
         }
 
         var moved: [(new: URL, target: URL, saved: URL?)] = []
+        var keptLive: [String] = []
         do {
             // A whole-folder restore puts things back exactly as they were, so whatever was added since has to go.
             // Never the backup's own location, if it happens to be inside the server folder.
             if record.scope == .everything {
                 let restored = Set(FileOps.children(extracted).map(\.lastPathComponent))
                 // In name order, so a failure part-way is the same each time (K1023 sixth review).
-                let kept = FileOps.children(root).map(\.lastPathComponent).filter { !protected.contains($0) }.sorted()
+                let kept = FileOps.children(root).map(\.lastPathComponent).filter { !protected.contains(folded($0)) }.sorted()
                 // The shared save-pause files (K943) stay: another tool may hold the lock through its open file.
                 for name in kept where !restored.contains(name) && !skippedTopLevel.contains(name) && !SavePauseLock.isOwnFile(name) {
                     let target = root.appendingPathComponent(name)
@@ -729,9 +755,10 @@ public enum Backups {
             }
             // An old backup made before they were left out never puts them back. In name order, so a failure part-way
             // is the same each time.
-            // An old archive's copy of a folder that now holds only backups stays out: the live backups win.
+                // An old archive's copy of a folder that now holds only backups stays out: the live backups win.
             for item in FileOps.children(extracted).sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
-            where !SavePauseLock.isOwnFile(item.lastPathComponent) && !leftOut.contains(item.lastPathComponent) {
+            where !SavePauseLock.isOwnFile(item.lastPathComponent) {
+                if leftOutFolded.contains(folded(item.lastPathComponent)) { keptLive.append(item.lastPathComponent); continue }
                 let target = root.appendingPathComponent(item.lastPathComponent)
                 var saved: URL?
                 if FileOps.exists(target) {
@@ -762,5 +789,6 @@ public enum Backups {
             }
             throw AppError("The restore failed and was undone. \(error.localizedDescription)")
         }
+        return keptLive
     }
 }
