@@ -95,6 +95,9 @@ public enum Backups {
         var why: [String: Holding] = [:]
         /// A path whose real location couldn't be found. Nothing can be said about the place, so a backup refuses.
         var unresolved: String?
+        /// The backup folder is the server folder itself, links and letter case resolved. Its archives would land
+        /// among the server's files and every whole-folder backup would hold the ones before it, so it refuses.
+        var isServerFolder = false
     }
 
     /// Compares real paths, links resolved on both sides, so a top-level link to the backup folder, or a backup
@@ -104,6 +107,7 @@ public enum Backups {
         var out = DestinationPlace()
         let dest = realParts(destination)
         if !dest.resolved { out.unresolved = destination.path }
+        if dest.parts == realParts(root).parts { out.isServerFolder = true }
         for item in items {
             let held = realParts(root.appendingPathComponent(item))
             if !held.resolved, out.unresolved == nil { out.unresolved = root.appendingPathComponent(item).path }
@@ -133,6 +137,9 @@ public enum Backups {
         func shown(_ names: [String]) -> String { names.prefix(3).joined(separator: ", ") + (names.count > 3 ? " and \(names.count - 3) more" : "") }
         if let path = place.unresolved {
             return "\(lead): GilaMonster couldn't find where \(path) really is, so it can't tell whether the backup folder \(destination.path) is inside the server's files. \(advice)"
+        }
+        if place.isServerFolder {
+            return "\(lead): the backup folder \(destination.path) is the server folder itself, so its backups would sit among the server's files and each whole-folder backup would hold the ones before it. \(advice)"
         }
         guard let item = place.holding.first else { return nil }
         switch place.why[item] ?? .others([]) {
@@ -240,7 +247,12 @@ public enum Backups {
         guard kind == S_IFDIR else { return .no(name) }
         if name == "level.dat" || name == "region" { return .no(name) }
         let claimed = owner(of: item) != nil
-        if inClaimed, name == "MergedPlayers" { return holdsNoWorld(item) }
+        // GilaMonster's own folders in a backup folder (K1023 fourth review): MergedPlayers (mergePlayers),
+        // PlayerSnapshots (Players.folder, taken on every leave) and CleanedUp (Maintenance.holdingArea). CleanedUp
+        // holds server files the owner moved out with Clean Up on purpose, plugin jars and old configs included, so
+        // those are fine to leave out; a world moved there (an unmanaged world folder can be) refuses, like any world.
+        if inClaimed, ["MergedPlayers", "PlayerSnapshots", "CleanedUp"].contains(name) { return holdsNoWorld(item) }
+        if inClaimed, name == DrillCopies.besideBackupsFolderName { return drillCopiesOnly(item) }
         guard claimed || (inClaimed && name == "Shelf") else { return .no(name) }
         guard let children = try? FileOps.listing(item) else { return .unreadable(item.path) }
         for child in children {
@@ -253,7 +265,27 @@ public enum Backups {
         return .yes
     }
 
-    /// GilaMonster's copies of merged players' files: backup material as long as nothing in it is a world.
+    /// The folder drills unpack into beside a backup (`.test-copies`). Each copy is an unpacked backup, a world
+    /// included, and is removed when the drill ends or at the next launch, so leaving it out loses nothing. Backup
+    /// material only when everything in it is a drill copy with its mark file beside it, or a mark file; anything
+    /// else in there refuses.
+    private static func drillCopiesOnly(_ folder: URL) -> Material {
+        guard let children = try? FileOps.listing(folder) else { return .unreadable(folder.path) }
+        let names = Set(children.map(\.lastPathComponent))
+        for child in children {
+            let name = child.lastPathComponent
+            if name == ".DS_Store" { continue }
+            var info = stat()
+            guard lstat(child.path, &info) == 0 else { return .unreadable(child.path) }
+            let kind = info.st_mode & S_IFMT
+            if kind == S_IFREG, name.hasSuffix(DrillCopies.markSuffix) { continue }
+            if kind == S_IFDIR, name.hasPrefix("drill-"), names.contains(name + DrillCopies.markSuffix) { continue }
+            return .no(folder.lastPathComponent)
+        }
+        return .yes
+    }
+
+    /// GilaMonster's copies of player files, or files moved out by Clean Up: backup material as long as nothing in it is a world.
     private static func holdsNoWorld(_ folder: URL) -> Material {
         var failed: String?
         guard let walk = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil, options: [],
@@ -613,7 +645,9 @@ public enum Backups {
         let replaced = work.appendingPathComponent("old", isDirectory: true)
         try FileOps.ensureDir(extracted)
         try FileOps.ensureDir(replaced)
-        defer { try? FileManager.default.removeItem(at: work) }
+        // Kept when an undo couldn't put everything back, since what's left in `old` is the server's own files.
+        var keepWork = false
+        defer { if !keepWork { try? FileManager.default.removeItem(at: work) } }
 
         let result = try await Tool.run("/usr/bin/tar", ["-xzf", archive.path, "-C", extracted.path])
         guard result.ok else { throw AppError("Couldn't read that backup, so nothing was changed. \(result.err.prefix(200))") }
@@ -646,13 +680,23 @@ public enum Backups {
                 try FileOps.move(item, to: target)
             }
         } catch {
-            // Put back whatever already moved, so a failed restore changes nothing.
+            // Put back whatever already moved, so a failed restore changes nothing. If a step can't be undone, say so
+            // and keep the work folder, which then holds the server files that weren't put back (K1023 fourth review).
+            var notUndone: [String] = []
             for step in moved.reversed() {
-                if let saved = step.saved {
-                    try? FileOps.move(saved, to: step.target)
-                } else {
-                    try? FileManager.default.removeItem(at: step.target)
+                do {
+                    if let saved = step.saved {
+                        try FileOps.move(saved, to: step.target)
+                    } else if FileOps.exists(step.target) || (try? FileManager.default.destinationOfSymbolicLink(atPath: step.target.path)) != nil {
+                        try FileManager.default.removeItem(at: step.target)
+                    }
+                } catch {
+                    notUndone.append(step.target.lastPathComponent)
                 }
+            }
+            if !notUndone.isEmpty {
+                keepWork = true
+                throw AppError("The restore failed part-way and couldn't all be undone: \(notUndone.sorted().joined(separator: ", ")) may not be as they were. The server's own copies that weren't put back are in \(replaced.path). \(error.localizedDescription)")
             }
             throw AppError("The restore failed and was undone. \(error.localizedDescription)")
         }

@@ -218,9 +218,48 @@ import Foundation
     write("{}", clean.appendingPathComponent("2026-01-01_00-00-00_manual.json"))
     write("a shelved archive", clean.appendingPathComponent("Shelf/2026-01-02_00-00-00_shelved.tar.gz"))
     write("made up", clean.appendingPathComponent("MergedPlayers/2026-01-03_00-00-00/made-up.dat"))
+    // GilaMonster's other folders there (K1023 fourth review): player snapshots, Clean Up's holding area with a
+    // plugin jar the owner moved out, and a drill copy with its mark.
+    write("made up", clean.appendingPathComponent("PlayerSnapshots/00000000-0000-0000-0000-00000000000a/2026-01-04_00-00-00/player.dat"))
+    write("{}", clean.appendingPathComponent("PlayerSnapshots/00000000-0000-0000-0000-00000000000a/2026-01-04_00-00-00/snapshot.json"))
+    write("an old plugin", clean.appendingPathComponent("CleanedUp/2026-01-05_00-00-00/plugins/MadeUpOld.jar"))
+    write("{}", clean.appendingPathComponent("CleanedUp/2026-01-05_00-00-00/cleanup.json"))
+    write("an unpacked copy", clean.appendingPathComponent(".test-copies/drill-made-up-1/world/level.dat"))
+    write("mark", clean.appendingPathComponent(".test-copies/drill-made-up-1" + DrillCopies.markSuffix))
     let withClean = items + ["clean-backups"]
-    check(Backups.nestedDestinationRefusal(withClean, root: root, destination: clean) == nil, "a clean top-level backup folder isn't refused")
+    check(Backups.nestedDestinationRefusal(withClean, root: root, destination: clean) == nil, "a clean top-level backup folder isn't refused, with player snapshots, cleaned-up files and a marked drill copy in it: \(Backups.nestedDestinationRefusal(withClean, root: root, destination: clean) ?? "")")
     equal(Backups.withoutDestination(withClean, root: root, destination: clean), items, "and is left out")
+    write("a moved-out world", clean.appendingPathComponent("CleanedUp/2026-01-05_00-00-00/old_world/level.dat"))
+    let cleanedWorld = Backups.nestedDestinationRefusal(withClean, root: root, destination: clean) ?? ""
+    check(cleanedWorld.contains("(CleanedUp)"), "a world in the Clean Up holding area refuses: \(cleanedWorld)")
+    try? FileManager.default.removeItem(at: clean.appendingPathComponent("CleanedUp/2026-01-05_00-00-00/old_world"))
+    write("made up", clean.appendingPathComponent("PlayerSnapshots/region/r.0.0.mca"))
+    check(Backups.nestedDestinationRefusal(withClean, root: root, destination: clean)?.contains("(PlayerSnapshots)") == true, "so does a region folder in the player snapshots")
+    try? FileManager.default.removeItem(at: clean.appendingPathComponent("PlayerSnapshots/region"))
+    write("an unmarked copy", clean.appendingPathComponent(".test-copies/drill-made-up-2/world/level.dat"))
+    check(Backups.nestedDestinationRefusal(withClean, root: root, destination: clean)?.contains("(.test-copies)") == true, "and a drill copy without its mark")
+    try? FileManager.default.removeItem(at: clean.appendingPathComponent(".test-copies/drill-made-up-2"))
+    check(Backups.nestedDestinationRefusal(withClean, root: root, destination: clean) == nil, "with those gone it's accepted again")
+    // The same folders in a claimed folder next to the backup folder, on the way down.
+    let parent = root.appendingPathComponent("made-up-backup-parent", isDirectory: true)
+    let olderClaimed = parent.appendingPathComponent("older", isDirectory: true)
+    try? Backups.claim(olderClaimed, for: UUID())
+    write("made up", olderClaimed.appendingPathComponent("PlayerSnapshots/00000000-0000-0000-0000-00000000000b/2026-01-04_00-00-00/player.dat"))
+    write("an old config", olderClaimed.appendingPathComponent("CleanedUp/2026-01-05_00-00-00/paper.yml"))
+    let withParent = items + ["made-up-backup-parent"]
+    check(Backups.nestedDestinationRefusal(withParent, root: root, destination: parent.appendingPathComponent("new")) == nil, "a claimed folder with player snapshots and cleaned-up files next to the backup folder is accepted")
+    write("a moved-out world", olderClaimed.appendingPathComponent("CleanedUp/2026-01-05_00-00-00/old_world/level.dat"))
+    check(Backups.nestedDestinationRefusal(withParent, root: root, destination: parent.appendingPathComponent("new")) != nil, "and refused once its Clean Up holding area has a world")
+
+    section("Backup folder (K1023 fourth review): the server folder itself is refused")
+    let rootSaid = Backups.nestedDestinationRefusal(items, root: root, destination: root) ?? ""
+    check(rootSaid.contains("is the server folder itself"), "the server folder as the backup folder is refused: \(rootSaid)")
+    check(Backups.nestedDestinationRefusal(items, root: root, destination: root.appendingPathComponent("world/..", isDirectory: true))?.contains("server folder itself") == true, "and the same written with ..")
+    var atRoot = ServerProfile(); atRoot.backup.destination = root.path
+    var created: String?
+    do { _ = try await Backups.create(atRoot, root: root, trigger: "manual"); created = "made" } catch { created = error.localizedDescription }
+    check(created?.contains("server folder itself") == true, "a saved setting pointing at the server folder makes no backup: \(created ?? "")")
+    check(!FileOps.children(root).contains { Backups.isStampedArchive($0.lastPathComponent) }, "and no archive lands in the server folder")
     chmod(clean.path, 0o311)
     let cleanLocked = Backups.nestedDestinationRefusal(withClean, root: root, destination: clean)
     chmod(clean.path, 0o755)
@@ -348,7 +387,51 @@ import Foundation
     do { try c.chooseBackupFolder(fine) } catch { said = error.localizedDescription }
     check(said == nil && c.profile.backup.destination == fine.path, "a new folder at the top is taken: \(said ?? "")")
     check(FileOps.exists(fine.appendingPathComponent(".gilamonster-server")), "and claimed")
+
+    section("Choosing a backup folder (K1023 fourth review): outside, an existing one, and the server folder itself")
+    let outside = folder("made-up-outside-backups")
+    said = nil
+    do { try c.chooseBackupFolder(outside) } catch { said = error.localizedDescription }
+    check(said == nil && c.profile.backup.destination == outside.path, "a folder outside the server is taken: \(said ?? "")")
+    let older = root.appendingPathComponent("made-up-older-backups", isDirectory: true)
+    write("an old backup", older.appendingPathComponent("2025-11-01_00-00-00_manual.tar.gz"))
+    write("{}", older.appendingPathComponent("2025-11-01_00-00-00_manual.json"))
+    write("a shelved one", older.appendingPathComponent("Shelf/2025-11-02_00-00-00_shelved.tar.gz"))
+    said = nil
+    do { try c.chooseBackupFolder(older) } catch { said = error.localizedDescription }
+    check(said == nil && c.profile.backup.destination == older.path, "an existing folder holding old backups and a Shelf is taken: \(said ?? "")")
+    let destNow = c.profile.backup.destination
+    said = nil
+    do { try c.chooseBackupFolder(root) } catch { said = error.localizedDescription }
+    check(said?.contains("wasn't chosen") == true && said?.contains("server folder itself") == true, "the server folder itself is refused: \(said ?? "it was taken")")
+    equal(c.profile.backup.destination, destNow, "the backup folder didn't change")
+    check(!FileOps.exists(root.appendingPathComponent(".gilamonster-server")), "and no claim file was written in the server folder")
+    c.profile.backup.destination = root.path
+    said = nil
+    do { _ = try await c.backupNow() } catch { said = error.localizedDescription }
+    check(said?.contains("server folder itself") == true, "a saved setting pointing at the server folder makes no backup: \(said ?? "a backup was made")")
     c.profile.backup.destination = destBefore
+
+    section("Restore (K1023 fourth review): a restore that fails part-way puts back what it moved")
+    let undoRoot = folder("restore-undo-server")
+    write("made-up world", undoRoot.appendingPathComponent("world/level.dat"))
+    write("made-up z", undoRoot.appendingPathComponent("zz-locked/two.txt"))
+    var undoProfile = ServerProfile(); undoProfile.backup.destination = folder("restore-undo-backups").path
+    if let point = try? await Backups.create(undoProfile, root: undoRoot, trigger: "manual") {
+        write("added since", undoRoot.appendingPathComponent("added-since/one.txt"))
+        write("changed world", undoRoot.appendingPathComponent("world/level.dat"))
+        chmod(undoRoot.appendingPathComponent("zz-locked").path, 0o555)
+        said = nil
+        do { try await Backups.restore(point, profile: undoProfile, root: undoRoot) } catch { said = error.localizedDescription }
+        chmod(undoRoot.appendingPathComponent("zz-locked").path, 0o755)
+        check(said?.contains("was undone") == true, "the restore fails and says it was undone: \(said ?? "it didn't fail")")
+        equal((try? String(contentsOf: undoRoot.appendingPathComponent("added-since/one.txt"), encoding: .utf8)) ?? "", "added since", "what it had moved aside is back")
+        equal((try? String(contentsOf: undoRoot.appendingPathComponent("world/level.dat"), encoding: .utf8)) ?? "", "changed world", "and the world is as it was before the restore")
+        check(FileOps.children(ServerPaths(root: undoRoot).meta).allSatisfy { !$0.lastPathComponent.hasPrefix("restore-") }, "and the restore's work folder is gone")
+    } else {
+        failures.append("the made-up backup for the restore undo check couldn't be made")
+    }
+    try? FileManager.default.removeItem(at: undoRoot)
 }
 
 /// Live, on the stand-in server from `backupPauseLifecycle`, with saving and clones working as they do in the app.
