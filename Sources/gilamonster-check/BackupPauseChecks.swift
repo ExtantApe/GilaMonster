@@ -432,6 +432,7 @@ import Foundation
         check(FileOps.children(clones).allSatisfy { !BackupClones.isCloneName($0.lastPathComponent) && !$0.lastPathComponent.hasSuffix(".gilamonster-clone") }, "the clone and its mark are gone")
 
         await backupPauseFailureChecks(c, root: root, clones: clones)
+        await backupCloneSpaceLifecycle(c, root: root, clones: clones)
         c.stop(by: .app("for a check"))
         _ = await until(30) { !c.state.isLive }
     } catch { failures.append("backup pause lifecycle: \(error)") }

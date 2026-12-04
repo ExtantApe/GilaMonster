@@ -254,6 +254,20 @@ extension ServerController {
         var followLinks = false
         /// What the copy is, for the log lines about the pause.
         var what = "a backup"
+        /// The watch on the Mac's disk holding the clone (K1023). A backup sets it; a test copy leaves it nil.
+        var spaceWatch: CloneSpaceWatch?
+
+        /// Quit, then the clone's disk watch: the `stopIf` every copy of this clone uses.
+        func stops(_ quit: @escaping @Sendable () -> String?) -> @Sendable () -> String? {
+            let watch = spaceWatch
+            return { quit() ?? watch?.check() }
+        }
+
+        /// What a copy that came back `.stopped` means: the disk watch tripped, or Quit.
+        func whyStopped() -> CloneStop {
+            if let why = spaceWatch?.tripped { return .diskLow(why) }
+            return .quitting
+        }
 
         /// Copies one item, nested or not, into the clone folder, making the folders above it first.
         func copy(_ item: String, from root: URL, lowPriority: Bool = true, stopIf: (@Sendable () -> String?)?,
@@ -272,14 +286,18 @@ extension ServerController {
         case quitting
         case serverStopped
         case failed(item: String, why: String)
+        /// The Mac's disk holding the clone fell under its floor (K1023).
+        case diskLow(String)
     }
 
     /// Before saving is paused: works out which items need the pause, and makes the marked clone folder. Gives why not
     /// when no clone is possible (another file system, a linked world, nothing to copy): then the caller archives the
     /// live files with saving paused, as before. `cp -c` falls back to a full copy where it can't clone, so a top-level
     /// item on another disk is caught here; a volume mounted deeper inside an item isn't looked for.
-    func prepareClone(scope: BackupScope) async -> (clone: ClonePlan?, whyNot: String?) {
-        let items = Backups.items(paths.root, scope: scope)
+    func prepareClone(scope: BackupScope, destination: URL? = nil) async -> (clone: ClonePlan?, whyNot: String?) {
+        // A backup folder inside the server folder stays out of the clone, as it stays out of the archive (K1023).
+        let all = Backups.items(paths.root, scope: scope)
+        let items = destination.map { Backups.withoutDestination(all, root: paths.root, destination: $0) } ?? all
         guard !items.isEmpty else { return (nil, "there's nothing to copy") }
         // The place and the name are BackupClones', so the launch sweep (K799) knows a clone left behind when it sees one.
         let clones = BackupClones.folder(besideServer: paths.root)
@@ -338,7 +356,8 @@ extension ServerController {
             _ = await ending.value
         }
         defer { limitWatch.cancel() }
-        let stopIf: @Sendable () -> String? = { quit() ?? (running.abandoned ? "the pause limit" : nil) }
+        let watched = clone.stops(quit)
+        let stopIf: @Sendable () -> String? = { (running.abandoned ? "the pause limit" : nil) ?? watched() }
         func pastLimit() async -> Bool {
             guard running.abandoned || Date() >= deadline else { return false }
             if !running.abandoned { running.abandon(grace: grace) }
@@ -348,12 +367,14 @@ extension ServerController {
         var gone: [String] = []
         for item in clone.plan.held {
             if await pastLimit() { throw CloneStop.limit }
+            // Read between items too: a quick cp can finish before its own watch first looks (K1023).
+            if let why = clone.spaceWatch?.check() { throw CloneStop.diskLow(why) }
             let result = await clone.copy(item, from: paths.root, lowPriority: false, stopIf: stopIf, onStart: { running.started($0) })
             if await pastLimit() { throw CloneStop.limit }
             guard state == .running, process === server else { throw CloneStop.serverStopped }
             switch result {
             case .copied(let lost): gone += lost
-            case .stopped: throw CloneStop.quitting
+            case .stopped: throw clone.whyStopped()
             case .failed(let why): throw CloneStop.failed(item: item, why: why)
             }
         }
@@ -365,10 +386,12 @@ extension ServerController {
     func copyAfter(_ clone: ClonePlan) async throws -> [String] {
         let quit = BackupClones.stopCheck(since: clone.stops)
         var gone: [String] = []
+        let stopIf = clone.stops(quit)
         for item in clone.plan.after {
-            switch await clone.copy(item, from: paths.root, stopIf: quit) {
+            if let why = clone.spaceWatch?.check() { throw CloneStop.diskLow(why) }
+            switch await clone.copy(item, from: paths.root, stopIf: stopIf) {
             case .copied(let lost): gone += lost
-            case .stopped: throw CloneStop.quitting
+            case .stopped: throw clone.whyStopped()
             case .failed(let why): throw CloneStop.failed(item: item, why: why)
             }
         }
@@ -398,6 +421,11 @@ extension ServerController {
             return AppError("The server stopped while its worlds were being copied, and stopping saves the worlds, so this copy may not match itself. No backup was made. Back up again now: a stopped server needs no pause.")
         case .failed(let item, let why):
             return AppError("\(item) couldn't be copied, so no backup was made. \(why)")
+        case .diskLow(let why):
+            let detail = CloneSpaceWatch.stoppedMessage(why)
+            appendWrapper(detail, level: .warn)
+            recordEvent(.backup, "Backup stopped to keep the Mac's disk from filling", detail: detail)
+            return AppError(detail)
         case nil:
             return AppError("The backup was stopped: \(error.localizedDescription)")
         }

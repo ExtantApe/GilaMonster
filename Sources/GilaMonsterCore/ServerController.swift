@@ -2200,72 +2200,15 @@ public final class ServerController: Identifiable {
             if let clone { Self.removeClone(clone) }
             if let hold, !hold.ended { Task { await self.endSavingPause(hold, after: "a backup") } }
         }
-        if state == .running, let server = process {
-            // The slow looking is done before saving is paused.
-            let prepared = await prepareClone(scope: effectiveScope)
-            clone = prepared.clone?.folder
-            let paused: (hold: SavingHold, saved: Bool)
-            do { paused = try await beginSavingPause(for: "a backup") } catch is CancellationError {
-                throw CopyWaitCalledOff(message: "The backup was called off while it waited for another backup tool. Nothing was copied.")
-            }
-            // Counted from save-off, after any wait for the other tool (K943).
-            let pausedAt = Date()
-            hold = paused.hold
-            if !paused.saved { appendWrapper("The server didn't confirm its save in time. Backing up anyway.", level: .warn) }
-            // Saving was off before this pause, so the copy was made with it off, and nothing here kept it off (K943).
-            let leftOff = paused.hold.group?.leftOffByOwner == true
-            if leftOff {
-                notes.append("Saving was already off when this backup began. GilaMonster didn't turn it off and left it as it was. GilaMonster can't tell whether something turned saving back on while the worlds were copied, so they may not match each other exactly.")
-            }
-            if !paused.hold.first, !paused.hold.ended {
-                appendWrapper("Another of GilaMonster's copies of this server already has saving paused, so this backup shares that pause. Saving goes back on when the last of them ends.", level: .info)
-            }
-            if let prepared = prepared.clone {
-                let plan = prepared.plan
-                var gone: [String]
-                do {
-                    gone = try await copyHeld(prepared, hold: paused.hold, server: server, deadline: pausedAt.addingTimeInterval(Self.backupPauseLimit))
-                } catch {
-                    await endSavingPause(paused.hold, after: "a backup that was stopped")
-                    throw heldStopError(error)
-                }
-                let reply = await endSavingPause(paused.hold, after: "copying the worlds for a backup")
-                dropIssue(Self.pauseLimitIssue)
-                let seconds = Int(Date().timeIntervalSince(pausedAt).rounded())
-                let files = plan.held.count - plan.worlds.count
-                let rest = plan.after.isEmpty ? "" : " Copying the other \(plan.after.count) item\(plan.after.count == 1 ? "" : "s") now"
-                let worldWords = "\(plan.worlds.count) world folder\(plan.worlds.count == 1 ? "" : "s") and \(files) file\(files == 1 ? "" : "s")"
-                appendWrapper(reply == .stillHeld
-                              ? "The worlds were copied in \(seconds) s (\(worldWords)). Saving stays paused until GilaMonster's other copy of this server finishes.\(rest.isEmpty ? "" : rest + ".")"
-                              : reply == .leftOff
-                              ? "Saving was already off, so GilaMonster left it off while \(worldWords) were copied, in \(seconds) s.\(rest.isEmpty ? "" : rest + ".")"
-                              : "Saving was paused for \(seconds) s while \(plan.worlds.count) world folder\(plan.worlds.count == 1 ? "" : "s") and \(files) file\(files == 1 ? "" : "s") were copied.\(rest.isEmpty ? "" : rest + ", with saving on.")", level: .info)
-                let careful = plan.why.keys.sorted().map { "\($0) (\(plan.why[$0]!))" }
-                if !careful.isEmpty { appendWrapper("Copied with saving paused, to be safe: \(careful.joined(separator: "; ")).", level: .info) }
-                if reply == .alreadyOn {
-                    notes.append("Saving was turned back on by something else while the worlds were being copied, so they may not match each other exactly.")
-                    appendWrapper("Something turned saving back on while the worlds were being copied. The backup is kept, with a note.", level: .warn)
-                }
-                do { gone += try await copyAfter(prepared) } catch {
-                    if case .failed(let item, let why)? = error as? CloneStop {
-                        throw AppError("The worlds were copied, but \(item) couldn't be, so no backup was made. \(why)")
-                    }
-                    throw heldStopError(error)
-                }
-                if !gone.isEmpty {
-                    let shown = gone.prefix(3).map { FileOps.relative(URL(fileURLWithPath: $0), to: paths.root) }.joined(separator: ", ")
-                    let line = "\(gone.count) file\(gone.count == 1 ? " was" : "s were") removed by the server while being copied, so \(gone.count == 1 ? "it isn't" : "they aren't") in this backup: \(shown)\(gone.count > 3 ? " and others" : "")."
-                    appendWrapper(line, level: .info)
-                    notes.append(line)
-                }
-            } else {
-                appendWrapper("The files can't be cloned (\(prepared.whyNot ?? "unknown")), so saving stays paused while the backup is made.", level: .info)
-            }
-        }
+        // K1023: where the backup goes, and whether it fits there, is settled before anything is cloned or paused, so a
+        // backup that would be refused costs the server nothing, and the archive starts as soon as the clone is made.
         var into: URL?
         // Drive caps (D213): each place is checked against its drive's cap, after what could be removed to make room.
         sweepLeftoverPartials()
-        let sourceBytes = Backups.items(paths.root, scope: effectiveScope).reduce(Int64(0)) { $0 + FileOps.directorySize(paths.root.appendingPathComponent($1).resolvingSymlinksInPath()) }
+        // Sized once, here, and handed to create, which no longer walks the clone again (K1023). A backup folder inside
+        // the server folder isn't counted, as it isn't archived.
+        let sourceItems = Backups.withoutDestination(Backups.items(paths.root, scope: effectiveScope), root: paths.root, destination: Backups.destination(profile))
+        let sourceBytes = sourceItems.reduce(Int64(0)) { $0 + FileOps.directorySize(paths.root.appendingPathComponent($1).resolvingSymlinksInPath()) }
         let everything = Backups.listAll(profile)
         let estimate = BackupCaps.estimate(records: everything, scope: effectiveScope, sourceBytes: sourceBytes)
         // The drive-only rule (D250, 2026-11-21): the destination's drive or nothing. No other drive, and never the Mac's disk.
@@ -2321,8 +2264,89 @@ public final class ServerController: Identifiable {
             }
         }
         let writeTo = into ?? Backups.destination(profile)
+        let chosenCap = capPlans[writeTo.path]
+        // The cheap checks create makes, made now too. What the cap's plan will remove counts as room.
+        if let why = Backups.preflight(writeTo, needed: sourceBytes, freed: chosenCap?.plan.remove.reduce(Int64(0)) { $0 + $1.size } ?? 0) {
+            throw AppError(why)
+        }
+        var cloneWatch: CloneSpaceWatch?
+        var cloneStarted: Date?
+        if state == .running, let server = process {
+            // The slow looking is done before saving is paused.
+            var prepared = await prepareClone(scope: effectiveScope, destination: writeTo)
+            clone = prepared.clone?.folder
+            // K1023: the Mac's disk holding the clone is watched from now until the archive is done. Checked once
+            // before saving is paused, so a disk already short refuses with the server untouched.
+            if let folder = prepared.clone?.folder {
+                let watch = CloneSpaceWatch(folder)
+                prepared.clone?.spaceWatch = watch
+                cloneWatch = watch
+                if let why = watch.check() { throw heldStopError(CloneStop.diskLow(why)) }
+            }
+            let paused: (hold: SavingHold, saved: Bool)
+            do { paused = try await beginSavingPause(for: "a backup") } catch is CancellationError {
+                throw CopyWaitCalledOff(message: "The backup was called off while it waited for another backup tool. Nothing was copied.")
+            }
+            // Counted from save-off, after any wait for the other tool (K943).
+            let pausedAt = Date()
+            cloneStarted = pausedAt
+            hold = paused.hold
+            if !paused.saved { appendWrapper("The server didn't confirm its save in time. Backing up anyway.", level: .warn) }
+            // Saving was off before this pause, so the copy was made with it off, and nothing here kept it off (K943).
+            let leftOff = paused.hold.group?.leftOffByOwner == true
+            if leftOff {
+                notes.append("Saving was already off when this backup began. GilaMonster didn't turn it off and left it as it was. GilaMonster can't tell whether something turned saving back on while the worlds were copied, so they may not match each other exactly.")
+            }
+            if !paused.hold.first, !paused.hold.ended {
+                appendWrapper("Another of GilaMonster's copies of this server already has saving paused, so this backup shares that pause. Saving goes back on when the last of them ends.", level: .info)
+            }
+            if let prepared = prepared.clone {
+                let plan = prepared.plan
+                var gone: [String]
+                do {
+                    gone = try await copyHeld(prepared, hold: paused.hold, server: server, deadline: pausedAt.addingTimeInterval(Self.backupPauseLimit))
+                } catch {
+                    await endSavingPause(paused.hold, after: "a backup that was stopped")
+                    throw heldStopError(error)
+                }
+                let reply = await endSavingPause(paused.hold, after: "copying the worlds for a backup")
+                dropIssue(Self.pauseLimitIssue)
+                let seconds = Int(Date().timeIntervalSince(pausedAt).rounded())
+                let files = plan.held.count - plan.worlds.count
+                let rest = plan.after.isEmpty ? "" : " Copying the other \(plan.after.count) item\(plan.after.count == 1 ? "" : "s") now"
+                let worldWords = "\(plan.worlds.count) world folder\(plan.worlds.count == 1 ? "" : "s") and \(files) file\(files == 1 ? "" : "s")"
+                appendWrapper(reply == .stillHeld
+                              ? "The worlds were copied in \(seconds) s (\(worldWords)). Saving stays paused until GilaMonster's other copy of this server finishes.\(rest.isEmpty ? "" : rest + ".")"
+                              : reply == .leftOff
+                              ? "Saving was already off, so GilaMonster left it off while \(worldWords) were copied, in \(seconds) s.\(rest.isEmpty ? "" : rest + ".")"
+                              : "Saving was paused for \(seconds) s while \(plan.worlds.count) world folder\(plan.worlds.count == 1 ? "" : "s") and \(files) file\(files == 1 ? "" : "s") were copied.\(rest.isEmpty ? "" : rest + ", with saving on.")", level: .info)
+                let careful = plan.why.keys.sorted().map { "\($0) (\(plan.why[$0]!))" }
+                if !careful.isEmpty { appendWrapper("Copied with saving paused, to be safe: \(careful.joined(separator: "; ")).", level: .info) }
+                if reply == .alreadyOn {
+                    notes.append("Saving was turned back on by something else while the worlds were being copied, so they may not match each other exactly.")
+                    appendWrapper("Something turned saving back on while the worlds were being copied. The backup is kept, with a note.", level: .warn)
+                }
+                do { gone += try await copyAfter(prepared) } catch {
+                    if case .failed(let item, let why)? = error as? CloneStop {
+                        throw AppError("The worlds were copied, but \(item) couldn't be, so no backup was made. \(why)")
+                    }
+                    throw heldStopError(error)
+                }
+                if !gone.isEmpty {
+                    let shown = gone.prefix(3).map { FileOps.relative(URL(fileURLWithPath: $0), to: paths.root) }.joined(separator: ", ")
+                    let line = "\(gone.count) file\(gone.count == 1 ? " was" : "s were") removed by the server while being copied, so \(gone.count == 1 ? "it isn't" : "they aren't") in this backup: \(shown)\(gone.count > 3 ? " and others" : "")."
+                    appendWrapper(line, level: .info)
+                    notes.append(line)
+                }
+            } else {
+                appendWrapper("The files can't be cloned (\(prepared.whyNot ?? "unknown")), so saving stays paused while the backup is made.", level: .info)
+            }
+        }
+        // And once more before the archive starts, and before any old backup is removed for the cap.
+        if let why = cloneWatch?.check() { throw heldStopError(CloneStop.diskLow(why)) }
         var capWatch: (@Sendable () -> String?)?
-        if let chosen = capPlans[writeTo.path] {
+        // Removed only once the clone is made, so a backup stopped before then leaves the old backups alone.
+        if let chosen = chosenCap {
             for doomed in chosen.plan.remove { try? Backups.delete(doomed, profile: profile) }
             if !chosen.plan.remove.isEmpty {
                 appendWrapper(chosen.plan.reason, level: .info)
@@ -2332,8 +2356,17 @@ public final class ServerController: Identifiable {
         }
         // For progress: the last backup of this kind, or half the files' size when there's none (worlds compress about that much).
         let expectedSize = everything.filter { $0.scope == effectiveScope }.max(by: BackupCaps.older)?.size ?? sourceBytes / 2
-        var record = try await Backups.create(profile, root: clone ?? paths.root, trigger: trigger, scope: scope, into: into, alsoStopIf: capWatch, expected: expectedSize,
-                                            note: notes.isEmpty ? nil : notes.joined(separator: " "))
+        let stopIf: (@Sendable () -> String?)? = cloneWatch == nil ? capWatch : { [capWatch, cloneWatch] in capWatch?() ?? cloneWatch?.check() }
+        var record: BackupRecord
+        do {
+            record = try await Backups.create(profile, root: clone ?? paths.root, trigger: trigger, scope: scope, into: into, alsoStopIf: stopIf, expected: expectedSize,
+                                              note: notes.isEmpty ? nil : notes.joined(separator: " "), needed: sourceBytes)
+        } catch {
+            // The clone's disk ran short while tar ran: said as that, and the clone goes with the defer.
+            if let why = cloneWatch?.tripped { throw heldStopError(CloneStop.diskLow(why)) }
+            throw error
+        }
+        if let clone, let cloneStarted { await logCloneDivergence(clone, since: cloneStarted, watch: cloneWatch) }
         if let hold, !hold.ended {
             // No clone: the archive was made from the live files, so a save-on by someone else during it matters (K943).
             if await endSavingPause(hold, after: "a backup") == .alreadyOn {
@@ -2360,6 +2393,16 @@ public final class ServerController: Identifiable {
         appendWrapper("Backup finished: \(Format.bytes(record.size)).", level: .info)
         recordEvent(.backup, "Backed up", detail: "\(Format.bytes(record.size)), \(trigger)")
         return record
+    }
+
+    /// K1023: how far the clone and the live server drifted apart while the archive was made, for the log. Runs off the
+    /// main thread at utility priority, within CloneDivergence's budgets, and stops at Quit.
+    func logCloneDivergence(_ clone: URL, since: Date, watch: CloneSpaceWatch?) async {
+        let live = paths.root
+        let quit = BackupClones.stopCheck(since: BackupClones.stopCount)
+        let result = await Task.detached(priority: .utility) { CloneDivergence.measure(clone: clone, live: live, since: since, stopIf: quit) }.value
+        let said = CloneDivergence.line(result, freeBefore: watch?.freeAtStart, freeAfter: watch?.freeNow())
+        appendWrapper(said.text, level: said.warn ? .warn : .info)
     }
 
     // MARK: Drive caps (D213)
