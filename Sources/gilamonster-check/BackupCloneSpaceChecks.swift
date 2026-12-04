@@ -237,8 +237,17 @@ import Foundation
     check(Backups.nestedDestinationRefusal(withClean, root: root, destination: clean)?.contains("(PlayerSnapshots)") == true, "so does a region folder in the player snapshots")
     try? FileManager.default.removeItem(at: clean.appendingPathComponent("PlayerSnapshots/region"))
     write("an unmarked copy", clean.appendingPathComponent(".test-copies/drill-made-up-2/world/level.dat"))
-    check(Backups.nestedDestinationRefusal(withClean, root: root, destination: clean)?.contains("(.test-copies)") == true, "and a drill copy without its mark")
+    let unmarkedSaid = Backups.nestedDestinationRefusal(withClean, root: root, destination: clean) ?? ""
+    check(unmarkedSaid.contains("(.test-copies/drill-made-up-2)"), "and a drill copy without its mark, naming it: \(unmarkedSaid)")
+    check(unmarkedSaid.contains("move it out of the backup folder or delete it"), "and saying what to do with it (K1023 fifth review)")
     try? FileManager.default.removeItem(at: clean.appendingPathComponent(".test-copies/drill-made-up-2"))
+    // A marked folder whose name isn't a drill copy's (no number at the end) isn't one, as the sweep sees it too.
+    write("a made-up folder", clean.appendingPathComponent(".test-copies/drill-made-up-x/notes.txt"))
+    write("mark", clean.appendingPathComponent(".test-copies/drill-made-up-x" + DrillCopies.markSuffix))
+    check(!DrillCopies.isDrillName("drill-made-up-x"), "drill-made-up-x isn't a drill copy's name")
+    check(Backups.nestedDestinationRefusal(withClean, root: root, destination: clean)?.contains("(.test-copies/drill-made-up-x)") == true, "so a marked folder with that name refuses (K1023 fifth review)")
+    try? FileManager.default.removeItem(at: clean.appendingPathComponent(".test-copies/drill-made-up-x"))
+    try? FileManager.default.removeItem(at: clean.appendingPathComponent(".test-copies/drill-made-up-x" + DrillCopies.markSuffix))
     check(Backups.nestedDestinationRefusal(withClean, root: root, destination: clean) == nil, "with those gone it's accepted again")
     // The same folders in a claimed folder next to the backup folder, on the way down.
     let parent = root.appendingPathComponent("made-up-backup-parent", isDirectory: true)
@@ -260,6 +269,17 @@ import Foundation
     do { _ = try await Backups.create(atRoot, root: root, trigger: "manual"); created = "made" } catch { created = error.localizedDescription }
     check(created?.contains("server folder itself") == true, "a saved setting pointing at the server folder makes no backup: \(created ?? "")")
     check(!FileOps.children(root).contains { Backups.isStampedArchive($0.lastPathComponent) }, "and no archive lands in the server folder")
+    // Reached through a link, and written in other letters (K1023 fifth review).
+    let linkToRoot = base.appendingPathComponent("made-up-link-to-server")
+    try? FileManager.default.createSymbolicLink(at: linkToRoot, withDestinationURL: root)
+    check(Backups.nestedDestinationRefusal(items, root: root, destination: linkToRoot)?.contains("server folder itself") == true, "the server folder through a link is refused too")
+    try? FileManager.default.removeItem(at: linkToRoot)
+    let shouted = root.deletingLastPathComponent().appendingPathComponent(root.lastPathComponent.uppercased(), isDirectory: true)
+    if shouted.lastPathComponent != root.lastPathComponent, FileOps.exists(shouted) {
+        check(Backups.nestedDestinationRefusal(items, root: root, destination: shouted)?.contains("server folder itself") == true, "and so is the server folder written in capitals, on a disk that ignores case")
+    } else {
+        print("    (the disk here tells letter case apart, so the capitals case wasn't checked)")
+    }
     chmod(clean.path, 0o311)
     let cleanLocked = Backups.nestedDestinationRefusal(withClean, root: root, destination: clean)
     chmod(clean.path, 0o755)
@@ -313,6 +333,7 @@ import Foundation
     c.enqueue(PendingChange(kind: .software(stagedFile: "jars/paper-26.3-9.jar", build: build, needsBackup: true), summary: "Up"))
     await c.applyPending()
     check(c.activeUpgrade != nil, "the upgrade went ahead with its restore point in the top-level folder: \(c.pending.map { $0.conflict ?? "" })")
+    let firstUpgrade = c.activeUpgrade
     write("upgraded world", root.appendingPathComponent("world/level.dat"))
     var said: String?
     do { try await c.rollBackUpgrade() } catch { said = error.localizedDescription }
@@ -373,6 +394,41 @@ import Foundation
     equal(c.shelved.count, 1, "the shelved upgrade is still there")
     equal((try? String(contentsOf: root.appendingPathComponent("world/level.dat"), encoding: .utf8)) ?? "", worldNow, "and the world is unchanged")
 
+    section("Upgrade rollback (K1023 fifth review): a restore point in the server folder itself refuses before the stop")
+    // An old setup: the backup folder was the server folder, and an upgrade's restore point is there. Restoring from it
+    // would move the archives and the Shelf aside with the server's files and delete them.
+    if let upgrade = firstUpgrade, FileOps.exists(top.appendingPathComponent(upgrade.backupFile)) {
+        let sidecar = (upgrade.backupFile as NSString).deletingPathExtension.replacingOccurrences(of: ".tar", with: "") + ".json"
+        try? FileManager.default.copyItem(at: top.appendingPathComponent(upgrade.backupFile), to: root.appendingPathComponent(upgrade.backupFile))
+        try? FileManager.default.copyItem(at: top.appendingPathComponent(sidecar), to: root.appendingPathComponent(sidecar))
+        var legacy = upgrade; legacy.backupFolder = root.path
+        let destKeep = c.profile.backup.destination, activeKeep = c.activeUpgrade
+        c.profile.backup.destination = root.path
+        c.setActiveUpgrade(legacy)
+        let topBefore = Set(FileOps.children(root).map(\.lastPathComponent))
+        said = nil
+        do { try await c.rollBackUpgrade() } catch { said = error.localizedDescription }
+        check(said?.contains("The rollback wasn't started") == true && said?.contains("server folder itself") == true && said?.contains("wasn't stopped") == true, "it refuses before the stop: \(said ?? "it didn't fail")")
+        equal(Set(FileOps.children(root).map(\.lastPathComponent)), topBefore, "nothing in the server folder moved, and no Shelf was made there")
+        check(c.activeUpgrade == legacy, "the upgrade is still waiting for a decision")
+        if let point = Backups.list(c.profile, in: root).first(where: { $0.fileName == upgrade.backupFile }) {
+            check(point.scope == .everything, "the restore point is a whole-folder backup")
+            said = nil
+            do { try await Backups.restore(point, profile: c.profile, root: root, from: root) } catch { said = error.localizedDescription }
+            check(said?.contains("The restore wasn't started") == true && said?.contains("server folder itself") == true, "a whole-folder restore from the server folder refuses on its own too: \(said ?? "it didn't fail")")
+            equal(Set(FileOps.children(root).map(\.lastPathComponent)), topBefore, "and nothing moved")
+            check(FileOps.children(c.paths.meta).allSatisfy { !$0.lastPathComponent.hasPrefix("restore-") }, "and no work folder was made")
+        } else {
+            failures.append("the copied restore point wasn't listed in the server folder")
+        }
+        try? FileManager.default.removeItem(at: root.appendingPathComponent(upgrade.backupFile))
+        try? FileManager.default.removeItem(at: root.appendingPathComponent(sidecar))
+        c.setActiveUpgrade(activeKeep)
+        c.profile.backup.destination = destKeep
+    } else {
+        failures.append("the first upgrade's restore point wasn't there to copy for the server-folder rollback check")
+    }
+
     section("Choosing a backup folder (K1023 third review): a folder of server files isn't taken, and nothing is written to it")
     let destBefore = c.profile.backup.destination
     let pluginsFolder = root.appendingPathComponent("plugins", isDirectory: true)
@@ -432,6 +488,35 @@ import Foundation
         failures.append("the made-up backup for the restore undo check couldn't be made")
     }
     try? FileManager.default.removeItem(at: undoRoot)
+
+    section("Restore (K1023 fifth review): a step that can't be undone is named, and the server's own copy is kept")
+    // The backup's world holds a locked folder with a file in it, so once it's put back it can't be removed again.
+    let keepRoot = folder("restore-keep-server")
+    let keepLocked = keepRoot.appendingPathComponent("world/locked")
+    write("made-up world", keepRoot.appendingPathComponent("world/level.dat"))
+    write("made up", keepLocked.appendingPathComponent("x.txt"))
+    write("made-up z", keepRoot.appendingPathComponent("zz-locked/two.txt"))
+    chmod(keepLocked.path, 0o555)
+    var keepProfile = ServerProfile(); keepProfile.backup.destination = folder("restore-keep-backups").path
+    let keepPoint = try? await Backups.create(keepProfile, root: keepRoot, trigger: "manual")
+    chmod(keepLocked.path, 0o755)
+    try? FileManager.default.removeItem(at: keepLocked)
+    if let keepPoint {
+        write("changed world", keepRoot.appendingPathComponent("world/level.dat"))
+        chmod(keepRoot.appendingPathComponent("zz-locked").path, 0o555)
+        said = nil
+        do { try await Backups.restore(keepPoint, profile: keepProfile, root: keepRoot) } catch { said = error.localizedDescription }
+        chmod(keepRoot.appendingPathComponent("zz-locked").path, 0o755)
+        if FileOps.exists(keepLocked) { chmod(keepLocked.path, 0o755) }
+        check(said?.contains("couldn't all be undone: world") == true, "the restore says which item may not be as it was: \(said ?? "it didn't fail")")
+        let works = FileOps.children(ServerPaths(root: keepRoot).meta).filter { $0.lastPathComponent.hasPrefix("restore-") }
+        equal(works.count, 1, "the restore's work folder is kept")
+        equal((try? String(contentsOf: works.first?.appendingPathComponent("old/world/level.dat") ?? keepRoot, encoding: .utf8)) ?? "", "changed world", "and holds the server's own world")
+        check(said?.contains("\(works.first?.lastPathComponent ?? "-")/old") == true, "and the message says where it is")
+    } else {
+        failures.append("the made-up backup for the kept-work restore check couldn't be made")
+    }
+    try? FileManager.default.removeItem(at: keepRoot)
 }
 
 /// Live, on the stand-in server from `backupPauseLifecycle`, with saving and clones working as they do in the app.

@@ -40,6 +40,11 @@ Not affiliated with Mojang or Microsoft.
   and never deletes a pinned backup or the server's first one. Each routine backup goes to the first storage on your
   list that's connected and has room, then to the server's own folder (`GilaMonster/backups/<server>/` beside your servers, or one you choose), and every
   backup shows where it lives.
+  A backup folder you choose inside the server folder is left out of the server's backups, and so is everything
+  GilaMonster keeps in it: older backups, the Shelf, player snapshots, merged player files, marked test copies and
+  Clean Up's holding area. That holding area can hold plugin jars and configs you moved out with Clean Up, so those
+  aren't in the server's backups either. Anything else in that folder, a world anywhere in it, or a test copy without
+  its mark makes backups refuse and name it. The server folder itself can't be the backup folder.
   Backups and test restores never fill a disk: each one first checks it would leave 20 GB free. A drive you share with other things can have a **backup cap** (Backups, Space on each drive). Before a backup would pass it, the oldest backups there are removed first, never a pinned one, the newest, the first or another server's. If that isn't enough, the backup goes elsewhere or is skipped, and you're told. It warns at 85%. A backup cut short by a quit leaves no partial file behind. With the backup folder on an external drive, **Back up only to** that drive skips each backup while it's unplugged or full, with a warning, and never writes to another drive or the Mac's disk instead. Servers set up before this keep their old schedule until you switch. Saving is paused while it runs, and
   a whole-folder restore comes back exactly as it was and ready to start, even offline.
 - **Tries changes on a test copy first**: clones the server, applies an upgrade, plugin update or rename there, boots it and reports back, with
