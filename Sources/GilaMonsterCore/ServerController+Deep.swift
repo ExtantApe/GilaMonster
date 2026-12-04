@@ -35,9 +35,11 @@ extension ServerController {
             try afterwards?()
         } catch {
             if let point {
-                try? await Backups.restore(point, profile: profile, root: paths.root)
+                let said = await Self.partWay("rename", error: error, point: point.fileName) {
+                    try await Backups.restore(point, profile: self.profile, root: self.paths.root)
+                }
                 refreshConfigs()
-                throw AppError("The rename stopped part-way, so everything was put back. \(error.localizedDescription)")
+                throw said
             }
             throw error
         }
@@ -857,6 +859,18 @@ extension ServerController {
         appendWrapper("Restored \(snapshot.name) from \(snapshot.date.formatted(date: .abbreviated, time: .shortened)).", level: .info)
     }
 
+    /// What to say when a change stopped part-way and its restore point was put back. Says everything was put back
+    /// only when the restore worked; otherwise it passes on the restore's own words, which name where the server's
+    /// own copies were kept (K1023 sixth review).
+    static func partWay(_ what: String, error: Error, point: String, putBack: () async throws -> Void) async -> AppError {
+        do {
+            try await putBack()
+            return AppError("The \(what) stopped part-way, so everything was put back. \(error.localizedDescription)")
+        } catch let undo {
+            return AppError("The \(what) stopped part-way, and putting things back from the restore point \(point) didn't work either: \(undo.localizedDescription) What stopped the \(what): \(error.localizedDescription)")
+        }
+    }
+
     /// Merges two profiles, after a verified restore point.
     public func mergePlayers(_ plan: MergePlan) async throws {
         // Before the server is stopped or anything is made, so a refused merge costs nothing.
@@ -876,8 +890,10 @@ extension ServerController {
         do {
             try PlayerMerge.apply(plan, paths: paths, archive: archive)
         } catch {
-            if let point { try? await Backups.restore(point, profile: profile, root: paths.root) }
-            throw AppError("The merge stopped part-way, so everything was put back. \(error.localizedDescription)")
+            guard let point else { throw AppError("The merge stopped part-way. \(error.localizedDescription)") }
+            throw await Self.partWay("merge", error: error, point: point.fileName) {
+                try await Backups.restore(point, profile: self.profile, root: self.paths.root)
+            }
         }
         if let point {
             setActiveUpgrade(UpgradeRecord(

@@ -131,9 +131,9 @@ public enum Backups {
     /// Why a backup into `destination` must not start, or nil. It refuses when the folder sits inside a server item
     /// next to anything that isn't a backup, is itself a world, or can't be read or resolved. Fails closed: the item
     /// is neither dropped nor copied into itself.
-    static func nestedDestinationRefusal(_ items: [String], root: URL, destination: URL, lead: String = "The backup wasn't started") -> String? {
+    static func nestedDestinationRefusal(_ items: [String], root: URL, destination: URL, lead: String = "The backup wasn't started", advice given: String? = nil) -> String? {
         let place = destinationPlace(items, root: root, destination: destination)
-        let advice = "Choose a backup folder outside the server folder, or an empty folder of its own at the top of it."
+        let advice = given ?? "Choose a backup folder outside the server folder, or an empty folder of its own at the top of it."
         func shown(_ names: [String]) -> String { names.prefix(3).joined(separator: ", ") + (names.count > 3 ? " and \(names.count - 3) more" : "") }
         if let path = place.unresolved {
             return "\(lead): GilaMonster couldn't find where \(path) really is, so it can't tell whether the backup folder \(destination.path) is inside the server's files. \(advice)"
@@ -148,28 +148,45 @@ public enum Backups {
         case .unreadable(let path):
             return "\(lead): the backup folder \(destination.path) is in the server folder, and GilaMonster couldn't read \(path) to check it holds only backups. \(advice)"
         case .holds(let names):
-            return "\(lead): the backup folder \(destination.path) is in the server folder and holds things that aren't GilaMonster backups (\(shown(names))). A backup would leave them out. \(advice)\(leftoverDrill(names))"
+            return "\(lead): the backup folder \(destination.path) is in the server folder and holds things that aren't GilaMonster backups (\(shown(names))). A backup would leave them out. \(advice)\(leftoverDrill(names, root: root, destination: destination))"
         case .others(let names):
-            return "\(lead): the backup folder \(destination.path) is inside \(item) in the server folder, next to things that aren't backups (\(shown(names))). A backup would have to leave them out or copy the backup folder into itself. \(advice)\(leftoverDrill(names))"
+            return "\(lead): the backup folder \(destination.path) is inside \(item) in the server folder, next to things that aren't backups (\(shown(names))). A backup would have to leave them out or copy the backup folder into itself. \(advice)\(leftoverDrill(names, root: root, destination: destination))"
         }
     }
 
     /// A test copy left in the backup folder without its mark refuses every backup until it's gone, so say what to do
     /// with it (K1023 fifth review). GilaMonster doesn't remove it itself: without the mark it can't tell it made it.
-    private static func leftoverDrill(_ names: [String]) -> String {
+    /// Only for a folder with a drill copy's name and no mark beside it, found on disk in the backup folder or a
+    /// folder on the way down to it; a stray file or another folder in there gets no hint (K1023 sixth review).
+    private static func leftoverDrill(_ names: [String], root: URL, destination: URL) -> String {
         let prefix = DrillCopies.besideBackupsFolderName + "/"
-        guard let name = names.first(where: { $0.hasPrefix(prefix) }) else { return "" }
-        return " \(name) looks like a test copy left behind without its mark. If you don't need it, move it out of the backup folder or delete it, then try again."
+        let top = root.standardizedFileURL.path
+        for name in names.sorted() where name.hasPrefix(prefix) && DrillCopies.isDrillName(String(name.dropFirst(prefix.count))) {
+            var base = destination.standardizedFileURL
+            while base.path.hasPrefix(top + "/") {
+                let copy = base.appendingPathComponent(name)
+                var info = stat()
+                if lstat(copy.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, !FileOps.exists(DrillCopies.markURL(copy)) {
+                    return " \(name) looks like a test copy left behind without its mark. If you don't need it, move it out of the backup folder or delete it, then try again."
+                }
+                base = base.deletingLastPathComponent()
+            }
+        }
+        return ""
     }
 
     /// The path's parts with links, letter case and `..` resolved for the deepest part that exists, and the rest
     /// worked out as written (nothing there yet, so no links). `resolved` is false when realpath fails on a part
     /// that exists; the parts are then the path as written.
+    /// For the checks only: a real path that fails to resolve can't be made on demand, so this stands in for one.
+    nonisolated(unsafe) static var unresolvableStandIn: ((String) -> Bool)?
+
     private static func realParts(_ url: URL) -> (parts: [String], resolved: Bool) {
         let written = (url.path as NSString).pathComponents
         var cut = written.count
         while cut > 1, !FileOps.exists(URL(fileURLWithPath: NSString.path(withComponents: Array(written.prefix(cut))))) { cut -= 1 }
         let existing = NSString.path(withComponents: Array(written.prefix(cut)))
+        if unresolvableStandIn?(existing) == true { return ((url.standardizedFileURL.path as NSString).pathComponents, false) }
         var resolved = true
         var parts = existing.withCString { p -> [String] in
             guard let r = realpath(p, nil) else { resolved = false; return (existing as NSString).pathComponents }
@@ -651,12 +668,31 @@ public enum Backups {
         // A whole-folder restore moves aside everything at the top that isn't in the backup. With the backup folder
         // being the server folder itself (an old setup), that's the restore point, every other archive and the Shelf,
         // and they'd be deleted with the work folder. So it refuses before anything is read or moved (K1023 fifth review).
-        if record.scope == .everything {
+        // Worlds, settings and plugins refuses too: it takes the top-level .json files, which there include the
+        // archives' sidecars, so an old copy would replace the current ones and unpin restore points (sixth review).
+        if record.scope != .worlds {
             for place in [folder ?? destination(profile), destination(profile), archive.deletingLastPathComponent()]
             where destinationPlace([], root: root, destination: place).isServerFolder {
-                throw AppError("The restore wasn't started: the backup folder \(place.path) is the server folder itself, so restoring the whole server would move its backups and the Shelf out with the server's files. Move the backups to a folder outside the server folder, choose it as the backup folder, and restore from there. Nothing was changed.")
+                throw AppError("The restore wasn't started: the backup folder \(place.path) is the server folder itself, so this restore would move or replace its backups, their records and the Shelf along with the server's files. Move the backups to a folder outside the server folder, choose it as the backup folder, and restore from there. The server's files weren't touched.")
             }
         }
+        // Every folder this restore involves: where it was asked to read from, the backup folder, the Shelf and the
+        // archive's own folder. Any of them can sit inside the server folder, and the top-level items holding them
+        // must never be moved aside or replaced, or they'd be deleted with the work folder on success, newer backups
+        // and a rollback's Shelf copy included (K1023 sixth review). A place that can't be resolved refuses, as a
+        // backup does (fail closed).
+        let topLevel = FileOps.children(root).map(\.lastPathComponent)
+        var leftOut = Set<String>()
+        var holding = Set<String>()
+        for place in [folder ?? destination(profile), destination(profile), shelf(profile), archive.deletingLastPathComponent()] {
+            let found = destinationPlace(topLevel, root: root, destination: place)
+            if let path = found.unresolved {
+                throw AppError("The restore wasn't started: GilaMonster couldn't find where \(path) really is, so it can't tell whether the backup folder \(place.path) is inside the server's files. The server's files weren't touched.")
+            }
+            leftOut.formUnion(found.leftOut)
+            holding.formUnion(found.holding)
+        }
+        let protected = leftOut.union(holding)
         let meta = ServerPaths(root: root).meta
         let work = meta.appendingPathComponent("restore-\(UUID().uuidString)", isDirectory: true)
         let extracted = work.appendingPathComponent("new", isDirectory: true)
@@ -669,6 +705,11 @@ public enum Backups {
 
         let result = try await Tool.run("/usr/bin/tar", ["-xzf", archive.path, "-C", extracted.path])
         guard result.ok else { throw AppError("Couldn't read that backup, so nothing was changed. \(result.err.prefix(200))") }
+        // An item that holds a backup folder next to server files can't be put back without replacing that backup
+        // folder, so it refuses before anything moves.
+        if let item = FileOps.children(extracted).map(\.lastPathComponent).sorted().first(where: { holding.contains($0) }) {
+            throw AppError("The restore wasn't started: the backup has its own copy of \(item), which in the server folder now holds a backup folder or the Shelf next to other files, and putting the old copy back would replace them. Move the backups to a folder outside the server folder, choose it as the backup folder, and restore from there. The server's files weren't touched.")
+        }
 
         var moved: [(new: URL, target: URL, saved: URL?)] = []
         do {
@@ -676,8 +717,8 @@ public enum Backups {
             // Never the backup's own location, if it happens to be inside the server folder.
             if record.scope == .everything {
                 let restored = Set(FileOps.children(extracted).map(\.lastPathComponent))
-                let place = destinationPlace(FileOps.children(root).map(\.lastPathComponent), root: root, destination: folder ?? destination(profile))
-                let kept = Set(FileOps.children(root).map(\.lastPathComponent).filter { !place.leftOut.contains($0) && !place.holding.contains($0) })
+                // In name order, so a failure part-way is the same each time (K1023 sixth review).
+                let kept = FileOps.children(root).map(\.lastPathComponent).filter { !protected.contains($0) }.sorted()
                 // The shared save-pause files (K943) stay: another tool may hold the lock through its open file.
                 for name in kept where !restored.contains(name) && !skippedTopLevel.contains(name) && !SavePauseLock.isOwnFile(name) {
                     let target = root.appendingPathComponent(name)
@@ -688,7 +729,9 @@ public enum Backups {
             }
             // An old backup made before they were left out never puts them back. In name order, so a failure part-way
             // is the same each time.
-            for item in FileOps.children(extracted).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where !SavePauseLock.isOwnFile(item.lastPathComponent) {
+            // An old archive's copy of a folder that now holds only backups stays out: the live backups win.
+            for item in FileOps.children(extracted).sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            where !SavePauseLock.isOwnFile(item.lastPathComponent) && !leftOut.contains(item.lastPathComponent) {
                 let target = root.appendingPathComponent(item.lastPathComponent)
                 var saved: URL?
                 if FileOps.exists(target) {
