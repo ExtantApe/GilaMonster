@@ -70,12 +70,79 @@ public enum Backups {
         try FileOps.writeAtomic(id.uuidString, to: ownerFile(folder))
     }
 
-    /// Top-level items to leave out because the backup is being written inside them.
+    /// Where a backup folder sits among the server folder's top-level items (K1023 review).
+    struct DestinationPlace: Equatable {
+        /// Items that are the backup folder, or hold nothing but the way down to it, Finder's .DS_Store and other
+        /// backup folders GilaMonster claimed. Left out of the backup, since they hold only backups.
+        var leftOut: [String] = []
+        /// Items that hold the backup folder among the server's own files, or a backup folder that is itself a world.
+        /// Leaving them out would drop server files; keeping them would copy the backup folder into itself. A backup
+        /// refuses instead.
+        var holding: [String] = []
+    }
+
+    /// Compares real paths, links resolved on both sides, so a top-level link to the backup folder, or a backup
+    /// folder reached through a link to the server folder, is found the same as a plain one.
+    static func destinationPlace(_ items: [String], root: URL, destination: URL) -> DestinationPlace {
+        let dest = realParts(destination)
+        var out = DestinationPlace()
+        for item in items {
+            let held = realParts(root.appendingPathComponent(item))
+            guard dest.count >= held.count, Array(dest.prefix(held.count)) == held else { continue }
+            if onlyBackupsAlong(from: held, to: dest) { out.leftOut.append(item) } else { out.holding.append(item) }
+        }
+        return out
+    }
+
+    /// Top-level items to leave out because the backup is being written there and they hold only backups.
     static func withoutDestination(_ items: [String], root: URL, destination: URL) -> [String] {
-        let rootParts = root.resolvingSymlinksInPath().pathComponents
-        let destParts = destination.resolvingSymlinksInPath().pathComponents
-        guard destParts.count > rootParts.count, Array(destParts.prefix(rootParts.count)) == rootParts else { return items }
-        return items.filter { $0 != destParts[rootParts.count] }
+        let place = destinationPlace(items, root: root, destination: destination)
+        return items.filter { !place.leftOut.contains($0) }
+    }
+
+    /// Why a backup into `destination` must not start because the folder is inside a server item that holds more
+    /// than backups, or nil. Fails closed: the item is neither dropped nor copied into itself.
+    static func nestedDestinationRefusal(_ items: [String], root: URL, destination: URL) -> String? {
+        let place = destinationPlace(items, root: root, destination: destination)
+        guard let item = place.holding.first else { return nil }
+        return "The backup wasn't started: its folder \(destination.path) is inside \(item) in the server folder, which holds the server's own files too. A backup would have to leave \(item) out or copy the backup folder into itself. Choose a backup folder outside the server folder, or a folder of its own at the top of it."
+    }
+
+    /// The path's parts with links resolved, for the deepest part that exists, and the rest as written.
+    private static func realParts(_ url: URL) -> [String] {
+        var probe = url.standardizedFileURL
+        var rest: [String] = []
+        while !FileOps.exists(probe), probe.path != "/" {
+            rest.insert(probe.lastPathComponent, at: 0)
+            probe.deleteLastPathComponent()
+        }
+        let real = probe.path.withCString { p -> String in
+            guard let r = realpath(p, nil) else { return probe.path }
+            defer { free(r) }
+            return String(cString: r)
+        }
+        return URL(fileURLWithPath: real).pathComponents + rest
+    }
+
+    /// Walking from `start` down to `end`: every folder on the way holds nothing but the next step, .DS_Store and
+    /// claimed backup folders, and `end` itself isn't a world.
+    private static func onlyBackupsAlong(from start: [String], to end: [String]) -> Bool {
+        func url(_ parts: [String]) -> URL { URL(fileURLWithPath: NSString.path(withComponents: parts), isDirectory: true) }
+        let destination = url(end)
+        if FileOps.exists(destination.appendingPathComponent("level.dat")) || FileOps.isDirectory(destination.appendingPathComponent("region")) { return false }
+        var depth = start.count
+        while depth < end.count {
+            let here = url(Array(end.prefix(depth)))
+            let next = end[depth]
+            for child in FileOps.children(here) {
+                let name = child.lastPathComponent
+                if name == next || name == ".DS_Store" { continue }
+                if FileOps.isDirectory(child), owner(of: child) != nil { continue }
+                return false
+            }
+            depth += 1
+        }
+        return true
     }
 
     /// Worlds are any top-level folder containing `level.dat`, so extra world plugins are covered too.
@@ -183,7 +250,10 @@ public enum Backups {
                               needed knownNeeded: Int64? = nil) async throws -> BackupRecord {
         let scope = scope ?? profile.backup.scope
         let dest = folder ?? destination(profile)
-        let items = withoutDestination(items(root, scope: scope), root: root, destination: dest)
+        let all = items(root, scope: scope)
+        // A backup folder inside a server item that holds more than backups is refused, never dropped or copied into itself.
+        if let why = nestedDestinationRefusal(all, root: root, destination: dest) { throw AppError(why) }
+        let items = withoutDestination(all, root: root, destination: dest)
         guard !items.isEmpty else {
             throw AppError(scope == .worlds ? "There's no world to back up yet. Start the server once first." : "There's nothing to back up yet.")
         }
@@ -436,7 +506,8 @@ public enum Backups {
             // Never the backup's own location, if it happens to be inside the server folder.
             if record.scope == .everything {
                 let restored = Set(FileOps.children(extracted).map(\.lastPathComponent))
-                let kept = Set(FileOps.children(root).map(\.lastPathComponent).filter { !withoutDestination([$0], root: root, destination: folder ?? destination(profile)).isEmpty })
+                let place = destinationPlace(FileOps.children(root).map(\.lastPathComponent), root: root, destination: folder ?? destination(profile))
+                let kept = Set(FileOps.children(root).map(\.lastPathComponent).filter { !place.leftOut.contains($0) && !place.holding.contains($0) })
                 // The shared save-pause files (K943) stay: another tool may hold the lock through its open file.
                 for name in kept where !restored.contains(name) && !skippedTopLevel.contains(name) && !SavePauseLock.isOwnFile(name) {
                     let target = root.appendingPathComponent(name)

@@ -59,6 +59,74 @@ import Foundation
     check(CloneDivergence.line(cut, freeBefore: nil, freeAfter: nil).text.contains("first 1 files"), "and the line says only part was looked at")
     let quiet = CloneDivergence.measure(clone: clone, live: live, since: since, stopIf: { "GilaMonster is quitting." })
     check(!quiet.complete && quiet.looked == 0, "Quit stops the walk before it starts")
+    final class Low: @unchecked Sendable { var bytes: Int64? = 1 << 30 }
+    let low = Low()
+    DiskGuard.standIn = { _ in (low.bytes, 1 << 40) }
+    let lowWatch = CloneSpaceWatch(clone)
+    DiskGuard.standIn = nil
+    let stopped = CloneDivergence.measure(clone: clone, live: live, since: since, stopIf: { lowWatch.check() })
+    check(!stopped.complete && stopped.looked == 0, "a clone disk under the floor stops the walk too")
+
+    await backupDestinationPlaceChecks()
+}
+
+/// Offline: which top-level items a backup folder inside the server folder leaves out, and which refuse (K1023 review).
+@MainActor func backupDestinationPlaceChecks() async {
+    section("Backup folder inside the server folder (K1023 review): only items holding nothing but backups are left out")
+    let base = folder("destination-place")
+    let root = base.appendingPathComponent("server", isDirectory: true)
+    write("made up", root.appendingPathComponent("world/level.dat"))
+    write("made up", root.appendingPathComponent("world/region/r.0.0.mca"))
+    write("made up", root.appendingPathComponent("plugins/MadeUp.jar"))
+    write("an old archive", root.appendingPathComponent("old-backups/old.tar.gz"))
+    let items = ["world", "plugins", "old-backups"]
+
+    let top = root.appendingPathComponent("old-backups", isDirectory: true)
+    equal(Backups.withoutDestination(items, root: root, destination: top), ["world", "plugins"], "a backup folder at the top of the server folder is still left out")
+    check(Backups.nestedDestinationRefusal(items, root: root, destination: top) == nil, "and isn't refused")
+
+    let nested = root.appendingPathComponent("world/backups", isDirectory: true)
+    equal(Backups.withoutDestination(items, root: root, destination: nested), items, "a backup folder inside the world keeps the world in")
+    let refusal = Backups.nestedDestinationRefusal(items, root: root, destination: nested)
+    check(refusal?.contains("inside world") == true && refusal?.contains("wasn't started") == true, "and the backup is refused, naming the world: \(refusal ?? "not refused")")
+    check(Backups.nestedDestinationRefusal(items, root: root, destination: root.appendingPathComponent("plugins/MadeUp/backups")) != nil, "the same inside plugins")
+    // A stopped server's backup goes straight to create, which refuses the same, before writing anything.
+    var profile = ServerProfile()
+    profile.backup.destination = nested.path
+    var said: String?
+    do { _ = try await Backups.create(profile, root: root, trigger: "manual", scope: .everything) } catch { said = error.localizedDescription }
+    check(said?.contains("inside world") == true, "a backup of the stopped server is refused the same: \(said ?? "it wasn't refused")")
+    check(!FileOps.exists(nested), "and nothing was written inside the world")
+
+    // A world whose folder is named like a backup folder, chosen as the backup folder, or with one inside it.
+    write("made up", root.appendingPathComponent("backups/level.dat"))
+    let worldLike = items + ["backups"]
+    let asWorld = root.appendingPathComponent("backups", isDirectory: true)
+    equal(Backups.withoutDestination(worldLike, root: root, destination: asWorld), worldLike, "a world named backups, chosen as the backup folder, stays in")
+    check(Backups.nestedDestinationRefusal(worldLike, root: root, destination: asWorld) != nil, "and the backup is refused")
+    check(Backups.nestedDestinationRefusal(worldLike, root: root, destination: asWorld.appendingPathComponent("made-up-server")) != nil, "a folder inside that world is refused too")
+
+    // A folder that holds only backup folders GilaMonster claimed is backups all the way down.
+    let shared = root.appendingPathComponent("all-backups", isDirectory: true)
+    try? Backups.claim(shared.appendingPathComponent("other-server"), for: UUID())
+    let mine = shared.appendingPathComponent("made-up-server", isDirectory: true)
+    let withShared = items + ["all-backups"]
+    equal(Backups.withoutDestination(withShared, root: root, destination: mine), items, "a folder of claimed backup folders is left out")
+    check(Backups.nestedDestinationRefusal(withShared, root: root, destination: mine) == nil, "and isn't refused")
+    write("a note", shared.appendingPathComponent("notes.txt"))
+    check(Backups.nestedDestinationRefusal(withShared, root: root, destination: mine) != nil, "once it holds anything else, it's refused")
+
+    // Links: a top-level link to the backup folder, and the server folder reached through a link.
+    let elsewhere = base.appendingPathComponent("elsewhere/backups", isDirectory: true)
+    try? FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+    try? FileManager.default.createSymbolicLink(at: root.appendingPathComponent("linked-backups"), withDestinationURL: elsewhere)
+    let linked = items + ["linked-backups"]
+    equal(Backups.withoutDestination(linked, root: root, destination: elsewhere), items, "a top-level link to the backup folder is left out, so its backups aren't archived through it")
+    let viaLink = base.appendingPathComponent("server-link", isDirectory: true)
+    try? FileManager.default.createSymbolicLink(at: viaLink, withDestinationURL: root)
+    equal(Backups.withoutDestination(items, root: viaLink, destination: top), ["world", "plugins"], "a server folder reached through a link finds its backup folder the same")
+    check(Backups.nestedDestinationRefusal(items, root: viaLink, destination: nested) != nil, "and refuses the one inside the world the same")
+    try? FileManager.default.removeItem(at: base)
 }
 
 /// Live, on the stand-in server from `backupPauseLifecycle`, with saving and clones working as they do in the app.
@@ -155,6 +223,76 @@ import Foundation
     }
     try? FileManager.default.removeItem(at: inside)
     check(noClone(), "both clones are gone")
+
+    section("Clone disk watch (K1023 review): the disk's free space becoming unreadable while the worlds are cloned stops the backup")
+    let calls3 = Calls()
+    DiskGuard.standIn = { url in
+        guard isClone(url) else { return roomy }
+        calls3.lock.lock(); defer { calls3.lock.unlock() }
+        calls3.clone += 1
+        return calls3.clone > 1 ? (nil, nil) : roomy
+    }
+    start = c.console.count
+    message = await failing()
+    DiskGuard.standIn = nil
+    check(message?.contains("couldn't read how much room") == true && message?.contains("no backup was made") == true, "it stops, saying it couldn't read the room: \(message ?? "it didn't fail")")
+    await checkUntil(10, "saving is back on") { sinceLines(start).contains { $0.contains("automatic saving is now enabled") } }
+    check(noClone(), "the clone and its mark are gone")
+    check(noPartial(), "no partial file")
+    equal(Backups.listAll(c.profile).count, kept, "no backup was made")
+
+    section("Backup order (K1023 review): a backup folder inside the world refuses before anything is cloned or paused, and the world is never dropped")
+    let ownBefore = c.profile.backup.destination
+    let world = root.appendingPathComponent("worlds", isDirectory: true)
+    c.profile.backup.destination = world.appendingPathComponent("made-up-backups", isDirectory: true).path
+    start = c.console.count
+    message = await failing()
+    c.profile.backup.destination = ownBefore
+    check(message?.contains("inside worlds") == true, "it refuses, naming the folder that holds it: \(message ?? "it didn't fail")")
+    check(!sinceLines(start).contains { $0.contains("automatic saving is now disabled") }, "saving was never paused")
+    check(noClone(), "no clone was left")
+    check(FileOps.exists(world.appendingPathComponent("arena/level.dat")), "the world is untouched")
+    try? FileManager.default.removeItem(at: world.appendingPathComponent("made-up-backups"))
+    equal(Backups.listAll(c.profile).count, kept, "no backup was made")
+
+    section("Backup size (K1023 review): with a smart target, the server's own backup folder inside the server folder is counted, since it's archived")
+    // The own folder holds a sparse made-up archive: 256 MB to the size count, no real disk. The smart target has room
+    // for the rest of the server, not for that too, so the backup is refused only when it's counted.
+    let own = root.appendingPathComponent("own-backups", isDirectory: true)
+    let smart = root.deletingLastPathComponent().appendingPathComponent("made-up-smart", isDirectory: true)
+    try? FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: smart, withIntermediateDirectories: true)
+    FileManager.default.createFile(atPath: own.appendingPathComponent("sparse.tar.gz").path, contents: nil)
+    if let h = FileHandle(forWritingAtPath: own.appendingPathComponent("sparse.tar.gz").path) { try? h.truncate(atOffset: 256 << 20); try? h.close() }
+    let targetsBefore = c.profile.backup.smart.targets
+    c.profile.backup.destination = own.path
+    c.profile.backup.smart.targets = [smart.path]
+    let tight: (free: Int64?, capacity: Int64?) = (DiskGuard.minimumFree + (128 << 20), 1 << 40)
+    DiskGuard.standIn = { url in url.standardizedFileURL.path.hasPrefix(smart.standardizedFileURL.path) ? tight : roomy }
+    let smartBefore = FileOps.children(smart).flatMap { FileOps.children($0) }.count
+    start = c.console.count
+    message = await failing()
+    DiskGuard.standIn = nil
+    c.profile.backup.destination = ownBefore
+    c.profile.backup.smart.targets = targetsBefore
+    check(message?.contains("Not enough room") == true, "the smart target is refused for room, counting the own folder: \(message ?? "it didn't fail")")
+    equal(FileOps.children(smart).flatMap { FileOps.children($0) }.filter { $0.lastPathComponent.hasSuffix(".tar.gz") }.count, smartBefore, "nothing was written there")
+    check(!sinceLines(start).contains { $0.contains("automatic saving is now disabled") }, "saving was never paused")
+    check(noClone(), "no clone was left")
+    try? FileManager.default.removeItem(at: own)
+    try? FileManager.default.removeItem(at: smart)
+
+    section("Clone drift (K1023 review): the drift walk after a backup stops when the clone disk runs short")
+    let walk = root.deletingLastPathComponent().appendingPathComponent("made-up-drift-clone", isDirectory: true)
+    for name in ["a.txt", "b.txt", "c/d.txt"] { write("made up", walk.appendingPathComponent(name)) }
+    DiskGuard.standIn = { _ in short }
+    let tripped = CloneSpaceWatch(walk)
+    DiskGuard.standIn = nil
+    start = c.console.count
+    await c.logCloneDivergence(walk, since: Date(), watch: tripped)
+    let cut = sinceLines(start).first { $0.contains("drift") }
+    check(cut?.contains("first 0 files") == true, "the walk stopped before looking at any file: \(cut ?? "no drift line")")
+    try? FileManager.default.removeItem(at: walk)
 
     section("Clone drift (K1023): a backup logs how far the clone and the live files drifted apart")
     start = c.console.count
