@@ -167,9 +167,7 @@ struct BackupsPage: View {
         panel.canCreateDirectories = true
         panel.prompt = "Choose"
         if panel.runModal() == .OK, let url = panel.url {
-            try? Backups.claim(url, for: server.profile.id)
-            server.profile.backup.destination = url.path
-            server.refreshBackups()
+            do { try server.chooseBackupFolder(url) } catch { server.notice = error.localizedDescription }
         }
     }
 
