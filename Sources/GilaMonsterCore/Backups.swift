@@ -741,40 +741,129 @@ public enum Backups {
         return out
     }
 
-    /// What a top-level folder holds, for folders of backups the settings no longer name.
-    enum LeftBehind: Equatable { case onlyBackups, withOthers, unreadable(String) }
+    /// What a top-level folder holds, for folders of backups the settings no longer name. `.tooLarge` is a folder
+    /// too deep or too big to finish checking, which counts as unknown, never as clean.
+    enum LeftBehind: Equatable { case onlyBackups, withOthers, unreadable(String), tooLarge(String) }
+
+    /// How far the left-behind walk goes before it stops and refuses: 32 folders below the top-level item, and
+    /// 250,000 names in all under it. A normal server's plugins, libraries and versions folders hold a few thousand
+    /// names, and the walk reads names only (no file is opened, apart from a claim file), so it takes well under a
+    /// second there. A render folder of map tiles can pass the name bound, and then a restore that would move it
+    /// refuses (K1023 tenth review). Lowered only by the checks.
+    nonisolated(unsafe) static var leftBehindLimits = (depth: 32, names: 250_000)
+
+    /// One folder's entries by name and kind, read with `readdir`, without opening or following anything. Nil when
+    /// it can't be read.
+    private static func entries(_ path: String) -> [(name: String, kind: mode_t)]? {
+        guard let dir = opendir(path) else { return nil }
+        defer { closedir(dir) }
+        var out: [(name: String, kind: mode_t)] = []
+        while let ent = readdir(dir) {
+            var copy = ent.pointee
+            let name = withUnsafePointer(to: &copy.d_name) { String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self)) }
+            if name == "." || name == ".." { continue }
+            var kind: mode_t
+            switch Int32(copy.d_type) {
+            case DT_DIR: kind = S_IFDIR
+            case DT_REG: kind = S_IFREG
+            case DT_LNK: kind = S_IFLNK
+            default:
+                var info = stat()
+                guard lstat(path + "/" + name, &info) == 0 else { return nil }
+                kind = info.st_mode & S_IFMT
+            }
+            out.append((name, kind))
+        }
+        return out
+    }
 
     /// Does this top-level item hold GilaMonster backups whatever the settings say now: a server's claim, or at least
-    /// one GilaMonster archive, in it or in a folder directly inside it? A backup folder, storage folder or mirror the
-    /// owner moved away from is still full of backups, and a restore must not move it aside or put an old copy in its
-    /// place (K1023 eighth review). The app lays storage and mirror folders one level down (`<picked>/<server>`), so
-    /// the folders directly inside count too (ninth review). Nil when it holds none; a folder that can't be read is
-    /// `.unreadable`, never taken as empty.
+    /// one GilaMonster archive, anywhere inside it? A backup folder, storage folder or mirror the owner moved away
+    /// from is still full of backups, and a restore must not move it aside or put an old copy in its place (K1023
+    /// eighth review). The folder picked for a storage target or a mirror can be any folder, so the claimed
+    /// `<picked>/<server>` or the mirror's `<picked>/<server folder name>` can sit at any depth: the walk goes all the
+    /// way down, without following links, inside `leftBehindLimits` (tenth review). A world (a folder holding
+    /// level.dat or a region folder) is checked itself and one level in, then not descended further; it holds other
+    /// files either way. Nil when it holds no backups; a folder that can't be read is `.unreadable`, and one past the
+    /// limits `.tooLarge`, never taken as empty.
     static func backupsLeftBehind(_ item: URL) -> LeftBehind? {
-        func isFolder(_ url: URL) -> Bool { var info = stat(); return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR }
-        func hasArchive(_ children: [URL]) -> Bool {
-            children.contains { child in
-                var c = stat()
-                return isStampedArchive(child.lastPathComponent) && lstat(child.path, &c) == 0 && c.st_mode & S_IFMT == S_IFREG
+        var info = stat()
+        guard lstat(item.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
+        let limits = leftBehindLimits
+        var names = 0
+        var found = false
+        var others = false
+        enum Stop: Error { case unreadable(String), tooLarge(String) }
+
+        func list(_ path: String) throws -> [(name: String, kind: mode_t)] {
+            guard let got = entries(path) else { throw Stop.unreadable(path) }
+            names += got.count
+            if names > limits.names { throw Stop.tooLarge("GilaMonster stopped checking \(item.path) for backups after \(limits.names) files and folders, so it can't tell whether backups are kept in it.") }
+            return got
+        }
+        func isArchive(_ e: (name: String, kind: mode_t)) -> Bool { e.kind == S_IFREG && isStampedArchive(e.name) }
+        func isClaimed(_ path: String, _ here: [(name: String, kind: mode_t)]) -> Bool {
+            here.contains { $0.name == ".gilamonster-server" } && owner(of: URL(fileURLWithPath: path, isDirectory: true)) != nil
+        }
+
+        // Walks one folder: `found` for a claim or an archive, `others` for anything that isn't backup material.
+        // Stops early once both are known.
+        func walk(_ path: String, depth: Int) throws {
+            if found && others { return }
+            let here = try list(path)
+            let claimed = isClaimed(path, here)
+            if claimed || here.contains(where: isArchive) { found = true }
+            if here.contains(where: { $0.name == "level.dat" || ($0.name == "region" && $0.kind == S_IFDIR) }) {
+                // A world: its own entries and the folders directly inside it are checked, then no deeper.
+                others = true
+                for sub in here where !found && sub.kind == S_IFDIR {
+                    let subPath = path + "/" + sub.name
+                    let inner = try list(subPath)
+                    if inner.contains(where: isArchive) || isClaimed(subPath, inner) { found = true }
+                }
+                return
+            }
+            for e in here {
+                if found && others { return }
+                let childPath = path + "/" + e.name
+                if claimed {
+                    // Inside a claimed folder the existing rules decide what's backup material.
+                    switch backupMaterial(URL(fileURLWithPath: childPath), inClaimed: true) {
+                    case .yes: break
+                    case .no: others = true
+                    case .unreadable(let p): throw Stop.unreadable(p)
+                    }
+                    continue
+                }
+                switch e.kind {
+                case S_IFDIR:
+                    if depth + 1 > limits.depth { throw Stop.tooLarge("GilaMonster stopped checking \(item.path) for backups more than \(limits.depth) folders down, so it can't tell whether backups are kept in it.") }
+                    try walk(childPath, depth: depth + 1)
+                case S_IFREG:
+                    if e.name == ".DS_Store" || e.name == ".gilamonster-server" || isStampedArchive(e.name) { continue }
+                    if e.name.hasSuffix(".json") {
+                        let base = String(e.name.dropLast(5))
+                        if [base + ".tar.gz", base + ".partial"].contains(where: { a in isStampedArchive(a) && here.contains { $0.name == a } }) { continue }
+                    }
+                    others = true
+                default:
+                    others = true
+                }
             }
         }
-        guard isFolder(item) else { return nil }
-        let couldNotRead = "GilaMonster couldn't read \(item.path) to check whether it holds backups."
-        guard let children = try? FileOps.listing(item) else { return .unreadable(couldNotRead) }
-        var found = owner(of: item) != nil || hasArchive(children)
-        for child in children where !found && isFolder(child) {
-            if owner(of: child) != nil { found = true; break }
-            guard let inner = try? FileOps.listing(child) else { return .unreadable("GilaMonster couldn't read \(child.path) to check whether it holds backups.") }
-            found = hasArchive(inner)
+
+        do {
+            try walk(item.path, depth: 0)
+        } catch Stop.unreadable(let path) {
+            return .unreadable("GilaMonster couldn't read \(path) to check whether it holds backups.")
+        } catch Stop.tooLarge(let why) {
+            return .tooLarge(why)
+        } catch {
+            return .unreadable("GilaMonster couldn't read \(item.path) to check whether it holds backups.")
         }
         guard found else { return nil }
-        let parts = realParts(item).parts
-        switch whatElse(from: parts, to: parts) {
-        case nil: return .onlyBackups
-        case .unreadable(let path)?: return .unreadable("GilaMonster couldn't read \(path) to check whether \(item.lastPathComponent) holds only backups.")
         // A world with backups in it lands here too, so it's never replaced (K1023 ninth review).
-        default: return .withOthers
-        }
+        return others ? .withOthers : .onlyBackups
     }
 
     /// The checks a restore makes before reading the archive, shared by the restore and the checks the controller
@@ -815,6 +904,10 @@ public enum Backups {
                 case .withOthers?: out.holding[folded(name)] = .leftBehind
                 case .unreadable(let why)?:
                     let refusal = "The restore wasn't started: \(why) A restore that moved or replaced it could lose backups kept there. Make it readable, or move it out of the server folder, then try again. \(untouchedNote)"
+                    if scope == .everything { throw AppError(refusal) }
+                    out.unreadable[folded(name)] = refusal
+                case .tooLarge(let why)?:
+                    let refusal = "The restore wasn't started: \(why) A restore that moved or replaced it could lose backups kept there. Move it out of the server folder, then try again. \(untouchedNote)"
                     if scope == .everything { throw AppError(refusal) }
                     out.unreadable[folded(name)] = refusal
                 case nil: break

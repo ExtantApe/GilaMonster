@@ -407,6 +407,95 @@ import Foundation
         failures.append("the made-up backup for the layout check couldn't be made")
     }
 
+    section("Restore (K1023 tenth review): backups any depth down are kept, and a folder too deep or too big to check refuses")
+    // The folder picked for a storage target or the mirror can be any folder, so their folders can sit deeper than
+    // one level: server/backups/drive2/<server name>, server/a/b/<server folder name>, or an old backup folder
+    // chosen as server/Saves/Old/Inner.
+    let deep = folder("restore-deep-server")
+    let deepAway = folder("restore-deep-outside")
+    defer { try? FileManager.default.removeItem(at: deep); try? FileManager.default.removeItem(at: deepAway) }
+    write("level-name=world\n", deep.appendingPathComponent("server.properties"))
+    write("old world", deep.appendingPathComponent("world/level.dat"))
+    // A plugins-like tree with many files and no backups: 40 plugins with 50 files each, some two folders down.
+    let plugins = deep.appendingPathComponent("plugins", isDirectory: true)
+    for p in 0..<40 {
+        for f in 0..<50 { write("x", plugins.appendingPathComponent("Plugin\(p)/\(f % 2 == 0 ? "data/cache" : "config")/file\(f).yml")) }
+    }
+    var deepProfile = ServerProfile(); deepProfile.name = "Made-up Deep"; deepProfile.backup.destination = deepAway.path
+    let deepStandard = try? await Backups.create(deepProfile, root: deep, trigger: "manual", scope: .standard)
+    if let point = try? await Backups.create(deepProfile, root: deep, trigger: "manual") {
+        let started = Date()
+        let pluginsHeld = Backups.backupsLeftBehind(plugins)
+        let took = Date().timeIntervalSince(started)
+        check(pluginsHeld == nil, "a plugins-like tree of 2,000 files with no backups holds none: \(String(describing: pluginsHeld))")
+        check(took < 2, "and checking it is quick: \(String(format: "%.2f", took)) s")
+        // A storage target two levels deep, then removed.
+        deepProfile.backup.smart.targets = [deep.appendingPathComponent("backups/drive2").path]
+        let storageFolder = Backups.targetFolder(deepProfile.backup.smart.targets[0], for: deepProfile)
+        try? Backups.claim(storageFolder, for: deepProfile.id)
+        write("a deep storage copy", storageFolder.appendingPathComponent("2026-04-01_00-00-00_manual.tar.gz"))
+        deepProfile.backup.smart.targets = []
+        // The mirror picked at server/a/b, filled by the app's own copy, then Stop.
+        let mirrorAt = deep.appendingPathComponent("a/b", isDirectory: true).appendingPathComponent(deep.lastPathComponent, isDirectory: true)
+        try? FileOps.ensureDir(mirrorAt)
+        deepProfile.backup.mirror = mirrorAt.path
+        try? await Backups.mirror(point, profile: deepProfile, to: mirrorAt)
+        deepProfile.backup.mirror = nil
+        // An old backup folder chosen three folders in, then another one chosen outside.
+        let oldInner = deep.appendingPathComponent("Saves/Old/Inner", isDirectory: true)
+        try? Backups.claim(oldInner, for: deepProfile.id)
+        write("an old deep backup", oldInner.appendingPathComponent("2026-04-02_00-00-00_manual.tar.gz"))
+        check(FileOps.exists(mirrorAt.appendingPathComponent(point.fileName)), "the app's mirror copy made server/a/b/<server folder name>")
+        equal(Backups.backupsLeftBehind(deep.appendingPathComponent("backups")), .onlyBackups, "server/backups holding only the storage folder two levels down counts as backups")
+        write("changed world", deep.appendingPathComponent("world/level.dat"))
+        write("changed plugin", plugins.appendingPathComponent("Plugin0/config/file1.yml"))
+        said = nil
+        var kept: [String] = []
+        do { kept = try await Backups.restore(point, profile: deepProfile, root: deep, from: deepAway) } catch { said = error.localizedDescription }
+        check(said == nil, "a whole-folder restore with the plugins tree and without the deep backups in the archive works: \(said ?? "")")
+        equal(text(deep.appendingPathComponent("world/level.dat")), "old world", "the world is back")
+        equal(text(plugins.appendingPathComponent("Plugin0/config/file1.yml")), "x", "and so are the plugins")
+        equal(text(storageFolder.appendingPathComponent("2026-04-01_00-00-00_manual.tar.gz")), "a deep storage copy", "the removed storage target two levels deep keeps its backup")
+        check(FileOps.exists(mirrorAt.appendingPathComponent(point.fileName)), "the stopped mirror at server/a/b keeps its copy")
+        equal(text(oldInner.appendingPathComponent("2026-04-02_00-00-00_manual.tar.gz")), "an old deep backup", "the old backup folder three folders in keeps its backup")
+        equal(kept, [], "none of them is in the archive, so no kept folder is reported")
+        check(noWork(deep), "the work folder is gone")
+
+        // A folder more than 32 folders deep can't be checked to the bottom, so a whole-folder restore refuses.
+        var deepPath = deep.appendingPathComponent("tall", isDirectory: true)
+        for _ in 0..<34 { deepPath = deepPath.appendingPathComponent("d", isDirectory: true) }
+        write("deep note", deepPath.appendingPathComponent("note.txt"))
+        let topDeep = Set(FileOps.children(deep).map(\.lastPathComponent))
+        said = nil
+        do { try await Backups.restore(point, profile: deepProfile, root: deep, from: deepAway) } catch { said = error.localizedDescription }
+        check(said?.contains("stopped checking \(deep.appendingPathComponent("tall").path)") == true && said?.contains("more than 32 folders down") == true && said?.contains("Move it out of the server folder") == true, "a folder too deep to check refuses a whole-folder restore: \(said ?? "it didn't fail")")
+        equal(Set(FileOps.children(deep).map(\.lastPathComponent)), topDeep, "nothing at the top moved")
+        equal(text(deepPath.appendingPathComponent("note.txt")), "deep note", "and the deep folder is untouched")
+        check(noWork(deep), "no work folder is left")
+        if let deepStandard {
+            said = nil
+            do { try await Backups.restore(deepStandard, profile: deepProfile, root: deep, from: deepAway) } catch { said = error.localizedDescription }
+            check(said == nil, "a worlds, settings and plugins restore without it in the archive goes ahead: \(said ?? "")")
+        } else {
+            failures.append("the made-up standard backup for the deep check couldn't be made")
+        }
+        try? FileManager.default.removeItem(at: deep.appendingPathComponent("tall"))
+
+        // Past the name bound (lowered here to 100) the walk stops and refuses, never taking the folder as clean.
+        let saved = Backups.leftBehindLimits
+        Backups.leftBehindLimits = (depth: saved.depth, names: 100)
+        for f in 0..<150 { write("x", deep.appendingPathComponent("bulky/tile\(f).png")) }
+        equal(Backups.backupsLeftBehind(deep.appendingPathComponent("bulky")).map { if case .tooLarge = $0 { true } else { false } }, true, "a folder past the name bound is too large to check")
+        said = nil
+        do { try await Backups.restore(point, profile: deepProfile, root: deep, from: deepAway) } catch { said = error.localizedDescription }
+        Backups.leftBehindLimits = saved
+        check(said?.contains("after 100 files and folders") == true && said?.contains("Move it out of the server folder") == true, "and a whole-folder restore refuses: \(said ?? "it didn't fail")")
+        check(FileOps.exists(deep.appendingPathComponent("bulky/tile0.png")), "the big folder is untouched")
+        check(noWork(deep), "no work folder is left")
+    } else {
+        failures.append("the made-up backup for the deep-backups check couldn't be made")
+    }
+
     section("Restore (K1023 ninth review): an archive's older copy of a folder holding a stopped mirror, or of a world holding backups, refuses")
     let nest = folder("restore-nested-server")
     let nestAway = folder("restore-nested-outside")
@@ -422,10 +511,12 @@ import Foundation
         nestProfile.backup.mirror = copiesAt.path
         try? await Backups.mirror(point, profile: nestProfile, to: copiesAt)
         nestProfile.backup.mirror = nil
+        // A live file beside the mirror, so Copies holds backups next to other files (on its own it would be kept).
+        write("a live note", nest.appendingPathComponent("Copies/live-note.txt"))
         let topNest = Set(FileOps.children(nest).map(\.lastPathComponent))
         said = nil
         do { try await Backups.restore(point, profile: nestProfile, root: nest, from: nestAway) } catch { said = error.localizedDescription }
-        check(said?.contains("own copy of Copies") == true && said?.contains("now holds GilaMonster backups next to other files") == true && said?.contains("Move those backups") == true, "a stopped mirror one level down, unclaimed, refuses a restore that would replace it: \(said ?? "it didn't fail")")
+        check(said?.contains("own copy of Copies") == true && said?.contains("now holds GilaMonster backups next to other files") == true && said?.contains("Move those backups") == true, "a stopped mirror one level down, unclaimed, beside a live file, refuses a restore that would replace it: \(said ?? "it didn't fail")")
         check(FileOps.exists(copiesAt.appendingPathComponent(point.fileName)), "the mirror's copy is still there")
         equal(Set(FileOps.children(nest).map(\.lastPathComponent)), topNest, "nothing at the top moved")
         check(noWork(nest), "no work folder is left")
