@@ -70,26 +70,48 @@ public enum Backups {
         try FileOps.writeAtomic(id.uuidString, to: ownerFile(folder))
     }
 
+    /// Why a backup folder can't be left out of the backup cleanly (K1023 review).
+    enum Holding: Equatable {
+        /// Its way down passes things that aren't backups, named here (a few at most).
+        case others([String])
+        /// The backup folder is itself a world.
+        case world
+        /// A folder on the way couldn't be read or its real path couldn't be found, so what it holds is unknown.
+        case unreadable(String)
+    }
+
     /// Where a backup folder sits among the server folder's top-level items (K1023 review).
     struct DestinationPlace: Equatable {
-        /// Items that are the backup folder, or hold nothing but the way down to it, Finder's .DS_Store and other
-        /// backup folders GilaMonster claimed. Left out of the backup, since they hold only backups.
+        /// Items that are the backup folder, or hold nothing but the way down to it and backup material. Left out of
+        /// the backup, since they hold only backups.
         var leftOut: [String] = []
-        /// Items that hold the backup folder among the server's own files, or a backup folder that is itself a world.
+        /// Items that hold the backup folder next to anything else, or a backup folder that is itself a world.
         /// Leaving them out would drop server files; keeping them would copy the backup folder into itself. A backup
         /// refuses instead.
         var holding: [String] = []
+        /// Why each item in `holding` is there.
+        var why: [String: Holding] = [:]
+        /// A path whose real location couldn't be found. Nothing can be said about the place, so a backup refuses.
+        var unresolved: String?
     }
 
     /// Compares real paths, links resolved on both sides, so a top-level link to the backup folder, or a backup
-    /// folder reached through a link to the server folder, is found the same as a plain one.
+    /// folder reached through a link to the server folder, is found the same as a plain one. Letter case and `..`
+    /// come out as they are on disk.
     static func destinationPlace(_ items: [String], root: URL, destination: URL) -> DestinationPlace {
-        let dest = realParts(destination)
         var out = DestinationPlace()
+        let dest = realParts(destination)
+        if !dest.resolved { out.unresolved = destination.path }
         for item in items {
             let held = realParts(root.appendingPathComponent(item))
-            guard dest.count >= held.count, Array(dest.prefix(held.count)) == held else { continue }
-            if onlyBackupsAlong(from: held, to: dest) { out.leftOut.append(item) } else { out.holding.append(item) }
+            if !held.resolved, out.unresolved == nil { out.unresolved = root.appendingPathComponent(item).path }
+            guard dest.parts.count >= held.parts.count, Array(dest.parts.prefix(held.parts.count)) == held.parts else { continue }
+            if let why = whatElse(from: held.parts, to: dest.parts) {
+                out.holding.append(item)
+                out.why[item] = why
+            } else {
+                out.leftOut.append(item)
+            }
         }
         return out
     }
@@ -100,49 +122,124 @@ public enum Backups {
         return items.filter { !place.leftOut.contains($0) }
     }
 
-    /// Why a backup into `destination` must not start because the folder is inside a server item that holds more
-    /// than backups, or nil. Fails closed: the item is neither dropped nor copied into itself.
+    /// Why a backup into `destination` must not start, or nil. It refuses when the folder sits inside a server item
+    /// next to anything that isn't a backup, is itself a world, or can't be read or resolved. Fails closed: the item
+    /// is neither dropped nor copied into itself.
     static func nestedDestinationRefusal(_ items: [String], root: URL, destination: URL) -> String? {
         let place = destinationPlace(items, root: root, destination: destination)
+        let advice = "Choose a backup folder outside the server folder, or a folder of its own at the top of it."
+        if let path = place.unresolved {
+            return "The backup wasn't started: GilaMonster couldn't find where \(path) really is, so it can't tell whether the backup folder \(destination.path) is inside the server's files. \(advice)"
+        }
         guard let item = place.holding.first else { return nil }
-        return "The backup wasn't started: its folder \(destination.path) is inside \(item) in the server folder, which holds the server's own files too. A backup would have to leave \(item) out or copy the backup folder into itself. Choose a backup folder outside the server folder, or a folder of its own at the top of it."
+        switch place.why[item] ?? .others([]) {
+        case .world:
+            return "The backup wasn't started: its folder \(destination.path) is a world in the server folder (it holds level.dat or a region folder). \(advice)"
+        case .unreadable(let path):
+            return "The backup wasn't started: its folder \(destination.path) is inside \(item) in the server folder, and GilaMonster couldn't read \(path) to check it holds only backups. \(advice)"
+        case .others(let names):
+            let shown = names.prefix(3).joined(separator: ", ") + (names.count > 3 ? " and \(names.count - 3) more" : "")
+            return "The backup wasn't started: its folder \(destination.path) is inside \(item) in the server folder, next to things that aren't backups (\(shown)). A backup would have to leave them out or copy the backup folder into itself. \(advice)"
+        }
     }
 
-    /// The path's parts with links resolved, for the deepest part that exists, and the rest as written.
-    private static func realParts(_ url: URL) -> [String] {
-        var probe = url.standardizedFileURL
-        var rest: [String] = []
-        while !FileOps.exists(probe), probe.path != "/" {
-            rest.insert(probe.lastPathComponent, at: 0)
-            probe.deleteLastPathComponent()
-        }
-        let real = probe.path.withCString { p -> String in
-            guard let r = realpath(p, nil) else { return probe.path }
+    /// The path's parts with links, letter case and `..` resolved for the deepest part that exists, and the rest
+    /// worked out as written (nothing there yet, so no links). `resolved` is false when realpath fails on a part
+    /// that exists; the parts are then the path as written.
+    private static func realParts(_ url: URL) -> (parts: [String], resolved: Bool) {
+        let written = (url.path as NSString).pathComponents
+        var cut = written.count
+        while cut > 1, !FileOps.exists(URL(fileURLWithPath: NSString.path(withComponents: Array(written.prefix(cut))))) { cut -= 1 }
+        let existing = NSString.path(withComponents: Array(written.prefix(cut)))
+        var resolved = true
+        var parts = existing.withCString { p -> [String] in
+            guard let r = realpath(p, nil) else { resolved = false; return (existing as NSString).pathComponents }
             defer { free(r) }
-            return String(cString: r)
+            return (String(cString: r) as NSString).pathComponents
         }
-        return URL(fileURLWithPath: real).pathComponents + rest
+        for part in written.dropFirst(cut) {
+            if part == "." || part.isEmpty { continue }
+            if part == ".." { if parts.count > 1 { parts.removeLast() }; continue }
+            parts.append(part)
+        }
+        if !resolved { parts = (url.standardizedFileURL.path as NSString).pathComponents }
+        return (parts, resolved)
     }
 
-    /// Walking from `start` down to `end`: every folder on the way holds nothing but the next step, .DS_Store and
-    /// claimed backup folders, and `end` itself isn't a world.
-    private static func onlyBackupsAlong(from start: [String], to end: [String]) -> Bool {
+    /// What else is met walking from `start` down to `end`, or nil when every folder on the way holds nothing but
+    /// the next step and backup material, and `end` itself isn't a world. A folder that can't be read counts as
+    /// unknown, never as empty.
+    private static func whatElse(from start: [String], to end: [String]) -> Holding? {
         func url(_ parts: [String]) -> URL { URL(fileURLWithPath: NSString.path(withComponents: parts), isDirectory: true) }
         let destination = url(end)
-        if FileOps.exists(destination.appendingPathComponent("level.dat")) || FileOps.isDirectory(destination.appendingPathComponent("region")) { return false }
+        if FileOps.exists(destination.appendingPathComponent("level.dat")) || FileOps.isDirectory(destination.appendingPathComponent("region")) { return .world }
         var depth = start.count
         while depth < end.count {
             let here = url(Array(end.prefix(depth)))
             let next = end[depth]
-            for child in FileOps.children(here) {
-                let name = child.lastPathComponent
-                if name == next || name == ".DS_Store" { continue }
-                if FileOps.isDirectory(child), owner(of: child) != nil { continue }
-                return false
+            guard let children = try? FileOps.listing(here) else { return .unreadable(here.path) }
+            let claimed = owner(of: here) != nil
+            var others: [String] = []
+            for child in children where child.lastPathComponent != next {
+                switch backupMaterial(child, inClaimed: claimed) {
+                case .yes: continue
+                case .unreadable(let path): return .unreadable(path)
+                case .no(let name): others.append(name)
+                }
             }
+            if !others.isEmpty { return .others(others.sorted()) }
             depth += 1
         }
-        return true
+        return nil
+    }
+
+    private enum Material: Equatable { case yes, no(String), unreadable(String) }
+
+    /// Is this something GilaMonster's backups put there? Archives, partial archives, sidecars next to their
+    /// archive, the claim file, .DS_Store, and folders that are claimed backup folders, or a claimed folder's Shelf
+    /// or MergedPlayers, holding only the same. Links count as other things, and anything holding level.dat or a
+    /// region folder is never backup material.
+    private static func backupMaterial(_ item: URL, inClaimed: Bool) -> Material {
+        let name = item.lastPathComponent
+        if name == ".DS_Store" { return .yes }
+        var info = stat()
+        guard lstat(item.path, &info) == 0 else { return .unreadable(item.path) }
+        let kind = info.st_mode & S_IFMT
+        if kind == S_IFLNK { return .no(name) }
+        if kind == S_IFREG {
+            if name == ".gilamonster-server" || name.hasSuffix(".tar.gz") || name.hasSuffix(".partial") { return .yes }
+            if name.hasSuffix(".json") {
+                let base = item.deletingPathExtension()
+                let parent = item.deletingLastPathComponent()
+                if FileOps.exists(parent.appendingPathComponent(base.lastPathComponent + ".tar.gz"))
+                    || FileOps.exists(parent.appendingPathComponent(base.lastPathComponent + ".partial")) { return .yes }
+            }
+            return .no(name)
+        }
+        guard kind == S_IFDIR else { return .no(name) }
+        if name == "level.dat" || name == "region" { return .no(name) }
+        let claimed = owner(of: item) != nil
+        if inClaimed, name == "MergedPlayers" { return holdsNoWorld(item) }
+        guard claimed || (inClaimed && name == "Shelf") else { return .no(name) }
+        guard let children = try? FileOps.listing(item) else { return .unreadable(item.path) }
+        for child in children {
+            switch backupMaterial(child, inClaimed: claimed) {
+            case .yes: continue
+            case .unreadable(let path): return .unreadable(path)
+            case .no: return .no(name)
+            }
+        }
+        return .yes
+    }
+
+    /// GilaMonster's copies of merged players' files: backup material as long as nothing in it is a world.
+    private static func holdsNoWorld(_ folder: URL) -> Material {
+        var failed: String?
+        guard let walk = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil, options: [],
+                                                        errorHandler: { url, _ in failed = url.path; return false }) else { return .unreadable(folder.path) }
+        for case let url as URL in walk where url.lastPathComponent == "level.dat" || url.lastPathComponent == "region" { return .no(folder.lastPathComponent) }
+        if let failed { return .unreadable(failed) }
+        return .yes
     }
 
     /// Worlds are any top-level folder containing `level.dat`, so extra world plugins are covered too.
