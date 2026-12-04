@@ -297,6 +297,7 @@ if CommandLine.arguments.contains("--connections") {
     stopLogChecks()
     backupCloneChecks()
     await backupPausePlanChecks()
+    await backupCloneSpaceChecks()
     await savePauseLockChecks()
     await trialCopyChecks()
     drillCopyChecks()
@@ -345,6 +346,7 @@ if CommandLine.arguments.contains("--connections") {
 // ... --backup-pause  Only the K923 backup pause and K943 save-pause lock checks: offline, then on a stand-in server (needs a JDK). No TCP port.
 if CommandLine.arguments.contains("--backup-pause") {
     await backupPausePlanChecks()
+    await backupCloneSpaceChecks()
     await savePauseLockChecks()
     await trialCopyChecks()
     if let jdk = await JavaManager.discover().first(where: { FileManager.default.isExecutableFile(atPath: URL(fileURLWithPath: $0.path).deletingLastPathComponent().appendingPathComponent("javac").path) }) {
@@ -5144,6 +5146,7 @@ func makePack(_ name: String, _ files: [String: String], inside: String? = nil) 
     stopLogChecks()
     backupCloneChecks()
     await backupPausePlanChecks()
+    await backupCloneSpaceChecks()
     await savePauseLockChecks()
     await trialCopyChecks()
     drillCopyChecks()

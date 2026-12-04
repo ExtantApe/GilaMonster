@@ -179,7 +179,8 @@ public enum Backups {
     }
 
     public static func create(_ profile: ServerProfile, root: URL, trigger: String, scope: BackupScope? = nil, into folder: URL? = nil,
-                              alsoStopIf: (@Sendable () -> String?)? = nil, expected: Int64 = 0, note: String? = nil) async throws -> BackupRecord {
+                              alsoStopIf: (@Sendable () -> String?)? = nil, expected: Int64 = 0, note: String? = nil,
+                              needed knownNeeded: Int64? = nil) async throws -> BackupRecord {
         let scope = scope ?? profile.backup.scope
         let dest = folder ?? destination(profile)
         let items = withoutDestination(items(root, scope: scope), root: root, destination: dest)
@@ -193,8 +194,9 @@ public enum Backups {
         do { try FileOps.ensureDir(dest) } catch {
             throw AppError("Can't write to the backup folder \(dest.path). If it's on an external drive, check it's connected.")
         }
-        // A compressed backup can't exceed the source by much; require the full size to be safe.
-        let needed = items.reduce(Int64(0)) { $0 + FileOps.directorySize(root.appendingPathComponent($1).resolvingSymlinksInPath()) }
+        // A compressed backup can't exceed the source by much; require the full size to be safe. A caller that sized
+        // the live files already passes that, so a clone of hundreds of thousands of files isn't walked twice (K1023).
+        let needed = knownNeeded ?? items.reduce(Int64(0)) { $0 + FileOps.directorySize(root.appendingPathComponent($1).resolvingSymlinksInPath()) }
         // Fails closed, before anything is written: the disk keeps its floor free afterwards (2026-11-14).
         let room = (DiskGuard.standIn ?? DiskGuard.space)(dest)
         if let why = DiskGuard.refusal(free: room.free, capacity: room.capacity, needed: needed) {
@@ -247,6 +249,20 @@ public enum Backups {
             softwareState: profile.software, launch: profile.launch)
         try JSONStore.save(record, to: sidecar(for: archive))
         return record
+    }
+
+    /// The cheap checks `create` makes before it writes, made by a backup before it clones or pauses anything, so a
+    /// backup that can't be written is refused while the server is untouched (K1023). `freed` is what the drive cap's
+    /// plan will remove first. Gives the refusal, or nil.
+    public static func preflight(_ dest: URL, needed: Int64, freed: Int64 = 0) -> String? {
+        guard DriveCheck.isConnected(dest) else {
+            return "The backup wasn't started: \(DriveCheck.name(dest)) isn't connected, and nothing was written to the Mac's own disk instead."
+        }
+        let room = (DiskGuard.standIn ?? DiskGuard.space)(dest)
+        if let why = DiskGuard.refusal(free: room.free.map { $0 + max(0, freed) }, capacity: room.capacity, needed: needed) {
+            return "The backup wasn't started. \(why)"
+        }
+        return nil
     }
 
     static func sidecar(for archive: URL) -> URL {

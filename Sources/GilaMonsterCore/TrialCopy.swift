@@ -519,6 +519,9 @@ extension ServerController {
             return AppError("The server stopped while its worlds were being copied, so the copy may not match itself. No test copy was made. Try again: a stopped server needs no pause.")
         case .failed(let item, let why):
             return AppError("\(item) couldn't be copied, so no test copy was made. \(why)")
+        case .diskLow(let why):
+            // A test copy doesn't set the clone watch today; said plainly if one ever does.
+            return AppError("\(why) The test copy was stopped and nothing was kept.")
         case nil:
             return error as? AppError ?? AppError("The test copy was stopped: \(error.localizedDescription)")
         }
