@@ -101,26 +101,33 @@ enum JavaProperties {
 }
 
 /// Reads the `settings:` section of bukkit.yml or spigot.yml strictly, and rewrites it so a copy's plugin updates and
-/// worlds stay inside the copy and Paper runs no restart script (K1009 second, third and fourth reviews). Paper reads
-/// these files with a full YAML reader, and YAML has many ways to write one key (escapes in quoted keys, values carried
-/// onto the next line, flow style, anchors, dotted keys read as paths and more). So this doesn't try to read them all.
-/// It reads only the plain layout Paper writes, and throws on anything else it finds:
+/// worlds stay inside the copy and Paper runs no restart script (K1009 second to fifth reviews). Paper reads these
+/// files with SnakeYAML, and YAML has many ways to write one key (Unicode spaces read as part of a key, escapes,
+/// values carried onto the next line, flow style, complex keys, anchors, dotted keys read as paths and more). This
+/// reader doesn't try to follow them. It reads only the plain layout Paper writes, and throws, naming the line, on
+/// anything it can't be sure SnakeYAML reads the same way:
 ///
-/// - at the top level, every line is a plain or plainly quoted key without a dot, with `settings:` once and nothing
-///   after it but a comment;
-/// - under `settings:`, each setting is a `key: value` line at one indent, the key plain or quoted without a backslash
-///   or a dot, the value plain (a quote inside it is fine), or quoted and closed on the same line, and no key twice. A
-///   setting with nothing after its colon may have deeper lines or a list under it, and those lines may only be keys
-///   without a dot or list items;
-/// - anywhere, no tab in an indent, no YAML document marker or directive, no flow value (`[` or `{`), no quoted value
-///   left open at the end of its line, no backslash in a quoted key, and no line break YAML 1.1 knows that Swift's
-///   line split doesn't (NEL, LS, PS).
+/// - anywhere, comments included: only printable ASCII and spaces, so no tab, no other control character, no byte-order
+///   mark and no Unicode space or line break;
+/// - anywhere: no YAML document marker or directive, no quoted key, no `? ` or `: ` complex-key line, no anchor, alias,
+///   tag or merge key, no block value (`|` or `>`), no quoted value left open at the end of its line, and no value or
+///   list item that starts with a flow bracket or brace, except a whole `{}` or `[]` (an empty map or list, as
+///   Spigot writes `forced-stats: {}`). A bracket or brace later in a value is part of the value, as YAML reads it
+///   outside flow style;
+/// - at the top level, every line is a plain key without a dot, with `settings:` once and nothing after it but a
+///   comment;
+/// - under `settings:`, each setting is a `key: value` line at one indent, the key plain without a dot, the value
+///   plain (a quote inside it is fine) or quoted and closed on the same line, and no key twice. A setting with
+///   nothing after its colon may have deeper lines or a list under it, and those lines may only be keys without a dot
+///   or list items.
 ///
-/// What passes has one reading: the top-level keys are the lines at column 0, and each setting with a value is one
-/// line. A copy then gets the file back with its pinned settings written in one plain form, in place of whatever was
-/// there for those keys, lines under them included. A pinned setting read for its value (`world-container`) must
-/// have a value on its line.
+/// Within that subset the top-level keys are the lines at column 0, and each setting with a value is one line. A copy
+/// then gets the file back with its pinned settings written in one plain form, in place of whatever was there for
+/// those keys, lines under them included. A pinned setting read for its value (`world-container`) must have a value
+/// on its line. This reader is not SnakeYAML: the rules above are what keeps the two agreeing, and they were tried
+/// against SnakeYAML 2.2 by hand, not in the checks.
 enum BukkitSettings {
+    /// Why a file was refused. `parse` adds the line number to `why`.
     struct Ambiguous: Error { var why: String }
 
     struct Parsed {
@@ -138,13 +145,18 @@ enum BukkitSettings {
     static let plainKeyCharacters = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
 
     static func parse(_ text: String) throws -> Parsed {
-        var body = text
-        if body.hasPrefix("\u{FEFF}") { body.removeFirst() }
-        if body.unicodeScalars.contains(where: { ["\u{85}", "\u{2028}", "\u{2029}"].contains($0) }) {
-            throw Ambiguous(why: "it has a line break GilaMonster doesn't read")
-        }
-        let lines = body.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
             .split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        // Only printable ASCII and spaces, comments included (K1009 fifth review). SnakeYAML reads a Unicode space
+        // (U+00A0, U+3000) as part of a key or indent where Swift trims it, and reads NEL, LS and PS as line breaks.
+        for (n, line) in lines.enumerated() {
+            for c in line.unicodeScalars where c.value < 0x20 || c.value > 0x7E {
+                let code = String(format: "U+%04X", c.value)
+                let what = c == "\t" ? "a tab" : c.value < 0x20 || c.value == 0x7F ? "a control character (\(code))"
+                    : c == "\u{FEFF}" ? "a byte-order mark" : "a character outside plain ASCII (\(code))"
+                throw Ambiguous(why: "line \(n + 1) has \(what)")
+            }
+        }
         // A file that is only `{}`, an empty map, has no settings: it's read, and rewritten, as an empty file.
         let content = lines.indices.filter {
             let t = lines[$0].trimmingCharacters(in: .whitespaces)
@@ -160,55 +172,59 @@ enum BukkitSettings {
         // The last setting had nothing after its colon, so deeper lines (or a list at its own indent) belong to it.
         var open: Int?
         for (n, line) in lines.enumerated() {
-            let lead = line.prefix { $0 == " " || $0 == "\t" }
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-            if lead.contains("\t") { throw Ambiguous(why: "a line is indented with a tab") }
-            if trimmed.hasPrefix("---") || trimmed.hasPrefix("...") || trimmed.hasPrefix("%") {
-                throw Ambiguous(why: "it has more than one YAML document or a directive")
-            }
-            let indent = lead.count
-            if indent == 0 {
-                guard let (key, value) = try keyLine(trimmed) else { throw Ambiguous(why: "a line at the top isn't a plain setting") }
-                // Paper splits a key at its dots, so `settings.update-folder:` at the top would set a setting
-                // (K1009 fourth review).
-                if key.contains(".") { throw Ambiguous(why: "a key at the top has a dot in it, which Paper reads as a path") }
-                inSettings = key == "settings"
-                open = nil
-                if inSettings {
-                    if parsed.header != nil { throw Ambiguous(why: "it has more than one settings section") }
-                    if !value.isEmpty, !value.hasPrefix("#") { throw Ambiguous(why: "its settings section is written on one line") }
-                    parsed.header = n
-                } else {
-                    try checkValue(value, strict: false)
+            do {
+                // Only spaces are left to trim: everything else was refused above.
+                let lead = line.prefix { $0 == " " }
+                let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+                if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+                if trimmed.hasPrefix("---") || trimmed.hasPrefix("...") || trimmed.hasPrefix("%") {
+                    throw Ambiguous(why: "it has more than one YAML document or a directive")
                 }
-                continue
-            }
-            if !inSettings {
-                // Another section: only what could carry a line on, or hide a key, is refused.
-                try checkLoose(trimmed, dotted: false)
-                continue
-            }
-            if parsed.childIndent == nil { parsed.childIndent = indent }
-            let child = parsed.childIndent!
-            if indent < child { throw Ambiguous(why: "a settings line is indented less than the ones before it") }
-            if indent > child || trimmed == "-" || trimmed.hasPrefix("- ") {
-                // Inside a setting written as a section or a list. Only a key or a list item may be here; anything
-                // else would carry a value on from the line before.
-                guard let owner = open else { throw Ambiguous(why: "a settings value is carried onto another line") }
-                try checkLoose(trimmed, dotted: true)
-                parsed.belongs[owner, default: []].append(n)
-                continue
-            }
-            guard let (key, raw) = try keyLine(trimmed) else { throw Ambiguous(why: "a settings line isn't a plain key and value") }
-            if key.contains(".") { throw Ambiguous(why: "a setting's key has a dot in it, which Paper reads as a path") }
-            if parsed.entries.contains(where: { $0.key == key }) { throw Ambiguous(why: "it sets \(key) more than once") }
-            if raw.isEmpty || raw.hasPrefix("#") {
-                open = n
-                parsed.entries.append((n, key, ""))
-            } else {
-                open = nil
-                parsed.entries.append((n, key, try checkValue(raw, strict: true)))
+                let indent = lead.count
+                if indent == 0 {
+                    guard let (key, value) = try keyLine(trimmed) else { throw Ambiguous(why: "a line at the top isn't a plain setting") }
+                    // Paper splits a key at its dots, so `settings.update-folder:` at the top would set a setting
+                    // (K1009 fourth review).
+                    if key.unicodeScalars.contains(".") { throw Ambiguous(why: "a key at the top has a dot in it, which Paper reads as a path") }
+                    inSettings = key == "settings"
+                    open = nil
+                    if inSettings {
+                        if parsed.header != nil { throw Ambiguous(why: "it has more than one settings section") }
+                        if !value.isEmpty, !value.hasPrefix("#") { throw Ambiguous(why: "its settings section is written on one line") }
+                        parsed.header = n
+                    } else {
+                        try checkValue(value, strict: false)
+                    }
+                    continue
+                }
+                if !inSettings {
+                    // Another section: only what could carry a line on, or hide a key, is refused.
+                    try checkLoose(trimmed, dotted: false)
+                    continue
+                }
+                if parsed.childIndent == nil { parsed.childIndent = indent }
+                let child = parsed.childIndent!
+                if indent < child { throw Ambiguous(why: "a settings line is indented less than the ones before it") }
+                if indent > child || trimmed == "-" || trimmed.hasPrefix("- ") {
+                    // Inside a setting written as a section or a list. Only a key or a list item may be here; anything
+                    // else would carry a value on from the line before.
+                    guard let owner = open else { throw Ambiguous(why: "a settings value is carried onto another line") }
+                    try checkLoose(trimmed, dotted: true)
+                    parsed.belongs[owner, default: []].append(n)
+                    continue
+                }
+                guard let (key, raw) = try keyLine(trimmed) else { throw Ambiguous(why: "a settings line isn't a plain key and value") }
+                if key.unicodeScalars.contains(".") { throw Ambiguous(why: "a setting's key has a dot in it, which Paper reads as a path") }
+                if parsed.entries.contains(where: { $0.key == key }) { throw Ambiguous(why: "it sets \(key) more than once") }
+                if raw.isEmpty || raw.hasPrefix("#") {
+                    open = n
+                    parsed.entries.append((n, key, ""))
+                } else {
+                    open = nil
+                    parsed.entries.append((n, key, try checkValue(raw, strict: true)))
+                }
+            } catch let e as Ambiguous {
+                throw Ambiguous(why: "\(e.why) (line \(n + 1))")
             }
         }
         return parsed
@@ -221,9 +237,14 @@ enum BukkitSettings {
         var item = Substring(trimmed)
         var listed = false
         while item == "-" || item.hasPrefix("- ") { item = item.dropFirst().drop { $0 == " " }; listed = true }
+        // `? ` and `: ` start a complex key and its value, which YAML can run across lines and through another
+        // section, `settings:` included (K1009 fifth review).
+        if let first = item.first, first == "?" || first == ":", item.count == 1 || item.dropFirst().first == " " {
+            throw Ambiguous(why: "a line uses YAML's \(first) mark for a complex key")
+        }
         let body = String(item)
         if let (key, value) = try keyLine(body) {
-            if dotted, key.contains(".") { throw Ambiguous(why: "a setting's key has a dot in it, which Paper reads as a path") }
+            if dotted, key.unicodeScalars.contains(".") { throw Ambiguous(why: "a setting's key has a dot in it, which Paper reads as a path") }
             try checkValue(value, strict: false)
         } else {
             if dotted, !listed { throw Ambiguous(why: "a settings value is carried onto another line") }
@@ -241,7 +262,7 @@ enum BukkitSettings {
     /// top of the disk (K1009 fourth review).
     static func setting(_ key: String, in parsed: Parsed) throws -> String? {
         guard let entry = parsed.entries.first(where: { $0.key == key }) else { return nil }
-        if entry.value.isEmpty { throw Ambiguous(why: "its \(key) setting has no value on its line") }
+        if entry.value.isEmpty { throw Ambiguous(why: "its \(key) setting has no value on its line (line \(entry.line + 1))") }
         return entry.value
     }
 
@@ -275,34 +296,47 @@ enum BukkitSettings {
     /// A value in single quotes, as YAML reads it back.
     static func quoted(_ value: String) -> String { "'\(value.replacingOccurrences(of: "'", with: "''"))'" }
 
-    /// A `key: value` line's key, without quotes, and the rest after the colon. Nil when it isn't one. A quoted key with
-    /// a backslash throws: YAML would read an escape there that this doesn't.
+    /// A `key: value` line's key and the rest after the colon. Nil when it isn't one. A quoted key throws: YAML reads
+    /// escapes and folding in one that this doesn't (K1009 fifth review).
     static func keyLine(_ trimmed: String) throws -> (String, String)? {
         var body = Substring(trimmed)
-        let key: String
         if let q = body.first, q == "\"" || q == "'" {
-            body = body.dropFirst()
-            guard let end = body.firstIndex(of: q) else { return nil }
-            key = String(body[..<end])
-            if key.contains("\\") { throw Ambiguous(why: "a quoted key has a backslash") }
-            body = body[body.index(after: end)...]
-            if q == "'", body.first == "'" { throw Ambiguous(why: "a quoted key has a quote in it") }
-            body = body.drop { $0 == " " }
-            guard body.first == ":" else { return nil }
-        } else {
-            guard let colon = body.firstIndex(of: ":") else { return nil }
-            key = String(body[..<colon]).trimmingCharacters(in: .whitespaces)
-            body = body[colon...]
-            guard !key.isEmpty, !key.hasPrefix("-"), key.allSatisfy({ plainKeyCharacters.contains($0) }) else { return nil }
+            let chars = Array(body.dropFirst())
+            guard let close = quoteClose(chars, q) else { return nil }
+            let after = chars[(close + 1)...].drop { $0 == " " }
+            if after.first == ":", after.count == 1 || after.dropFirst().first == " " {
+                throw Ambiguous(why: "a key is written in quotes")
+            }
+            return nil
         }
+        guard let colon = body.firstIndex(of: ":") else { return nil }
+        let key = String(body[..<colon]).trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        body = body[colon...]
+        guard !key.isEmpty, !key.hasPrefix("-"), key.allSatisfy({ plainKeyCharacters.contains($0) }) else { return nil }
         body = body.dropFirst()
-        guard body.isEmpty || body.first == " " || body.first == "\t" else { return nil }
-        return (key, String(body).trimmingCharacters(in: .whitespaces))
+        guard body.isEmpty || body.first == " " else { return nil }
+        return (key, String(body).trimmingCharacters(in: CharacterSet(charactersIn: " ")))
     }
 
-    /// The value without its comment or quotes. Throws when it could reach another line or hide something: a flow
-    /// value, a quote left open, an anchor, alias, tag or merge. `strict` (the settings section) also refuses an empty
-    /// value, a block value and any backslash.
+    /// Where a quoted scalar closes in `chars` (the text after its opening quote `q`), or nil when it stays open on this
+    /// line. Doubled single quotes and backslash escapes in double quotes don't close it.
+    static func quoteClose(_ chars: [Character], _ q: Character) -> Int? {
+        var i = 0
+        while i < chars.count {
+            if q == "\"", chars[i] == "\\" { i += 2; continue }
+            if chars[i] == q {
+                if q == "'", i + 1 < chars.count, chars[i + 1] == "'" { i += 2; continue }
+                return i
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// The value without its comment or quotes. Throws when it could reach another line, hide something, or read
+    /// differently in SnakeYAML: a flow value (a whole `{}` or `[]` outside settings is fine), a quote left open, an
+    /// anchor, alias, tag or merge, a block value, a character YAML reserves at the start, or a plain value with `: `
+    /// in it. `strict` (the settings section) also refuses an empty value, `{}`, `[]` and any backslash.
     @discardableResult
     static func checkValue(_ raw: String, strict: Bool) throws -> String {
         guard let first = raw.first else {
@@ -310,27 +344,18 @@ enum BukkitSettings {
             return ""
         }
         if first == "#" { if strict { throw Ambiguous(why: "a setting has no value on its line") }; return "" }
-        if first == "[" || first == "{" { throw Ambiguous(why: "it has a value in flow style") }
-        if "&*!".contains(first) || raw.hasPrefix("<<") { throw Ambiguous(why: "it uses YAML anchors, aliases, tags or merge keys") }
-        if first == "|" || first == ">" {
-            if strict { throw Ambiguous(why: "a setting is written as a block") }
-            return ""
+        if "[]{}".contains(first) {
+            // An empty map or list on its own has one reading (K1009 fifth review).
+            let whole = raw.replacingOccurrences(of: #"[ ]+#.*$"#, with: "", options: .regularExpression)
+            if !strict, whole == "{}" || whole == "[]" { return "" }
+            throw Ambiguous(why: "it has a value in flow style")
         }
+        if "&*!".contains(first) || raw.hasPrefix("<<") { throw Ambiguous(why: "it uses YAML anchors, aliases, tags or merge keys") }
+        if first == "|" || first == ">" { throw Ambiguous(why: "a value is written as a block") }
         if first == "\"" || first == "'" {
             let chars = Array(raw.dropFirst())
-            var i = 0, closed: Int?
-            while i < chars.count {
-                if first == "\"", chars[i] == "\\" {
-                    if strict { throw Ambiguous(why: "a setting's quoted value has a backslash") }
-                    i += 2; continue
-                }
-                if chars[i] == first {
-                    if first == "'", i + 1 < chars.count, chars[i + 1] == "'" { i += 2; continue }
-                    closed = i; break
-                }
-                i += 1
-            }
-            guard let closed else { throw Ambiguous(why: "a quoted value carries on past its line") }
+            if strict, first == "\"", chars.contains("\\") { throw Ambiguous(why: "a setting's quoted value has a backslash") }
+            guard let closed = quoteClose(chars, first) else { throw Ambiguous(why: "a quoted value carries on past its line") }
             let after = String(chars[(closed + 1)...]).trimmingCharacters(in: .whitespaces)
             guard after.isEmpty || after.hasPrefix("#") else { throw Ambiguous(why: "a quoted value has more after it") }
             let inner = String(chars[..<closed])
@@ -339,7 +364,15 @@ enum BukkitSettings {
         // Plain: a comment starts at a # after a space or a tab, as YAML reads it.
         var value = raw
         if let hash = value.range(of: #"[ \t]#"#, options: .regularExpression) { value = String(value[..<hash.lowerBound]) }
-        value = value.trimmingCharacters(in: .whitespaces)
+        value = value.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        // What SnakeYAML refuses or reads as structure in a plain value: a reserved first character, `-`, `?` or `:`
+        // followed by a space, and `: ` or a final `:`, which start another key (K1009 fifth review).
+        if ",%@`".contains(first) || ("-?:".contains(first) && (value.count == 1 || value.dropFirst().first == " ")) {
+            throw Ambiguous(why: "a value starts with a character YAML reads specially")
+        }
+        if value.contains(": ") || value.hasSuffix(":") {
+            throw Ambiguous(why: "a value has a colon YAML would read as another key")
+        }
         if strict {
             if "-?:,%@`".contains(first), !(first == "-" && value.dropFirst().first?.isNumber == true) {
                 throw Ambiguous(why: "a setting's value starts with a character YAML reads specially")
