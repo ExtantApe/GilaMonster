@@ -165,8 +165,10 @@ import Foundation
         do { return try BukkitSettings.value(of: "update-folder", in: text) ?? "unset" } catch let e as BukkitSettings.Ambiguous { return "refused: \(e.why)" } catch { return "error" }
     }
     equal(bukkit("settings:\n  update-folder: waiting\n"), "waiting", "the plain form is read")
-    equal(bukkit("settings:\n  \"update-folder\": /made-up/x\n"), "/made-up/x", "a quoted key is read")
-    equal(bukkit("settings:\n  'update-folder': '../x' # note\n"), "../x", "with single quotes and a comment")
+    // A quoted key was read until the fifth review, which refuses every quoted key.
+    check(bukkit("settings:\n  \"update-folder\": /made-up/x\n").hasPrefix("refused: "), "a quoted key refuses (K1009 fifth review)")
+    check(bukkit("settings:\n  'update-folder': '../x' # note\n").hasPrefix("refused: "), "with single quotes too")
+    equal(bukkit("settings:\n  update-folder: '../x' # note\n"), "../x", "a single-quoted value with a comment is read")
     equal(bukkit("settings:\n  allow-end: true\n"), "unset", "an unset setting is nil")
     equal(bukkit("other:\n  update-folder: x\nsettings:\n  allow-end: true\n"), "unset", "the key under another section doesn't count")
     for (text, what) in [
@@ -197,9 +199,10 @@ import Foundation
     }
     check(worldContainer("settings:\n  \"world\\x2dcontainer\": \"../../real\"\n").hasPrefix("refused: "), "an escaped world-container key refuses when world-container is asked for")
     check(worldContainer("settings:\n  world-container: worlds\n    /../../real\n").hasPrefix("refused: "), "a carried-on world-container refuses")
-    equal(bukkit("settings:\n  update-folder: waiting\t# a note\n"), "waiting", "a tab before a comment is a comment")
+    // A tab before a comment and a byte-order mark were read until the fifth review, which refuses both.
+    check(bukkit("settings:\n  update-folder: waiting\t# a note\n").hasPrefix("refused: "), "a tab before a comment refuses (K1009 fifth review)")
     equal(bukkit("settings: # the main settings\n  update-folder: waiting\n"), "waiting", "a comment after settings: is fine")
-    equal(bukkit("\u{FEFF}settings:\n  update-folder: waiting\n"), "waiting", "a leading byte-order mark is skipped")
+    check(bukkit("\u{FEFF}settings:\n  update-folder: waiting\n").hasPrefix("refused: "), "a leading byte-order mark refuses (K1009 fifth review)")
 
     section("A copy's bukkit.yml is rewritten with its folders pinned (K1009 third review)")
     func pin(_ text: String, _ wc: String?) -> String? { (try? BukkitSettings.parse(text)).map { BukkitSettings.pinned($0, worldContainer: wc) } }
@@ -279,6 +282,91 @@ import Foundation
     equal(spigotPinned.flatMap { try? BukkitSettings.value(of: "restart-on-crash", in: $0) }, "false", "a spigot.yml as Paper writes it pins restart-on-crash off")
     equal(spigotPinned.flatMap { try? BukkitSettings.value(of: "restart-script", in: $0) }, ServerController.noRestartScript, "and the restart script to one that can't exist")
     check(spigotPinned?.contains("    maxHealth:\n      max: 1024.0") == true && spigotPinned?.contains("- minecraft:story/disabled") == true, "and keeps the rest")
+
+    section("Settings files refuse anything SnakeYAML might read differently, naming the line (K1009 fifth review)")
+    // Each would let SnakeYAML read spigot.yml or bukkit.yml with its pins under another key, or not at all, so
+    // Spigot falls back to its defaults (a restart script on a crash). The number is the line that must be named.
+    let proven = "messages:\n  ? ['x\nsettings:\n  restart-on-crash: true\nzz: y']\n  : v\n"
+    for (text, line, found, what) in [
+        ("\u{00A0}settings:\n  restart-on-crash: false\n", 1, "U+00A0", "a no-break space before settings"),
+        ("settings\u{00A0}:\n  restart-on-crash: false\n", 1, "U+00A0", "a no-break space after settings"),
+        ("\u{3000}settings:\n  restart-on-crash: false\n", 1, "U+3000", "an ideographic space before settings"),
+        ("settings\u{3000}:\n  restart-on-crash: false\n", 1, "U+3000", "an ideographic space after settings"),
+        ("settings:\n\u{00A0} restart-on-crash: false\n", 2, "U+00A0", "a no-break space in a settings indent"),
+        ("settings:\n  restart-on-crash\u{00A0}: false\n", 2, "U+00A0", "a no-break space after a setting's key"),
+        ("settings:\n  restart-on-crash: false\n# caf\u{00E9}\n", 3, "U+00E9", "a non-ASCII letter in a comment"),
+        ("settings:\n  a: 1\u{0085}b: 2\n", 2, "U+0085", "a NEL"),
+        ("settings:\n  a: 1\u{2028}b: 2\n", 2, "U+2028", "a line separator"),
+        ("settings:\n  a: 1\u{2029}b: 2\n", 2, "U+2029", "a paragraph separator"),
+        ("\u{FEFF}settings:\n  a: 1\n", 1, "byte-order mark", "a byte-order mark"),
+        ("settings:\n  restart\u{200B}-on-crash: false\n", 2, "U+200B", "a zero-width space in a key"),
+        ("settings:\n  a.\u{200D}b: 1\n", 2, "U+200D", "a dot joined to a zero-width joiner"),
+        ("settings:\n  \u{0600}.b: 1\n", 2, "U+0600", "a dot after an Arabic number mark"),
+        ("settings:\n  a: 1\u{7}\n", 2, "U+0007", "a control character"),
+        ("settings:\n\trestart-on-crash: false\n", 2, "a tab", "a tab indent"),
+        ("settings:\n  restart-on-crash: false\t# note\n", 2, "a tab", "a tab before a comment"),
+        ("messages:\n  restart: a\tb\n", 2, "a tab", "a tab inside a value in another section"),
+        (proven, 2, "complex key", "a ? ['x quote running into settings (the proven file)"),
+        ("messages:\n  - ? ['x\nsettings:\n  restart-on-crash: true\nzz: y']\n  : v\n", 2, "complex key", "the same after a list dash"),
+        ("messages:\n  - ? ['x\nsettings:\n  restart-on-crash: true\nzz: y']\n    : v\n", 2, "complex key", "with : v deeper"),
+        ("messages:\n  - - ? x\n", 2, "complex key", "a complex key after two dashes"),
+        ("messages:\n  ?\n", 2, "complex key", "a bare ?"),
+        ("messages:\n  : v\n", 2, "complex key", "a bare : value line"),
+        ("messages:\n  - : v\n", 2, "complex key", "a : value line after a dash"),
+        ("messages:\n  a: ['x\nsettings:\n  restart-on-crash: true\n", 2, "flow", "a flow list opened in a value"),
+        ("messages:\n  a: {b: 1}\n", 2, "flow", "a flow map value"),
+        ("messages:\n  a: [1, 2]\n", 2, "flow", "a closed flow list value"),
+        ("messages:\n  - [x]\n", 2, "flow", "a flow list item"),
+        ("messages:\n  - {a: 1}\n", 2, "flow", "a flow map item"),
+        ("messages:\n  a: ]x\n", 2, "flow", "a closing bracket at the start of a value"),
+        ("settings:\n  restart-script: {}\n", 2, "flow", "an empty map as a setting's value"),
+        ("'settings':\n  restart-on-crash: false\n", 1, "quotes", "a single-quoted settings key"),
+        ("\"settings\":\n  restart-on-crash: false\n", 1, "quotes", "a double-quoted settings key"),
+        ("settings:\n  'restart-on-crash': false\n", 2, "quotes", "a quoted setting key"),
+        ("messages:\n  'a': b\n", 2, "quotes", "a quoted key in another section"),
+        ("messages:\n  - \"a\": b\n", 2, "quotes", "a quoted key in a list"),
+        ("settings:\n  restart-script: &a ./start.sh\n", 2, "anchors", "an anchor"),
+        ("messages:\n  a: *a\n", 2, "anchors", "an alias"),
+        ("messages:\n  a: !!str x\n", 2, "anchors", "a tag"),
+        ("messages:\n  - &a x\n", 2, "anchors", "an anchor on a list item"),
+        ("---\nsettings:\n  a: 1\n", 1, "document", "a document start"),
+        ("settings:\n  a: 1\n...\n", 3, "document", "a document end"),
+        ("%YAML 1.1\nsettings:\n  a: 1\n", 1, "directive", "a directive"),
+        ("messages:\n  a: |\n    settings:\n", 2, "block", "a block value in another section"),
+        ("messages:\n  a: b: c\n", 2, "colon", "a second key on one line in another section"),
+        ("messages:\n  a: b:\n", 2, "colon", "a value ending in a colon"),
+        ("messages:\n  a: - b\n", 2, "specially", "a list dash after a key"),
+        ("messages:\n  a: @b\n", 2, "specially", "a reserved @ at the start of a value"),
+    ] {
+        let got = setting("restart-on-crash", text)
+        check(got.hasPrefix("refused: ") && got.contains("line \(line)") && got.contains(found), "\(what) refuses at line \(line), naming \(found): \(got)")
+    }
+    // What stays readable: brackets and quotes inside a value, an empty map or list on its own, the default '@'.
+    for (text, value, what) in [
+        ("messages:\n  restart: Use [brackets] {and braces}\nsettings:\n  restart-on-crash: false\n", "false", "brackets inside a plain value"),
+        ("commands:\n  spam-exclusions:\n  - '@'\n  - \"[x]\"\nsettings:\n  restart-on-crash: false\n", "false", "quoted list items holding @ and brackets"),
+        ("stats:\n  forced-stats: {}\n  none: [] # empty\nsettings:\n  restart-on-crash: false\n", "false", "an empty map and an empty list"),
+        ("messages:\n  q: Why? Because: no\nsettings:\n  restart-on-crash: false\n", "refused", "a value with a colon and space still refuses"),
+        ("messages:\n  q: Is it on? yes!\nsettings:\n  restart-on-crash: false\n", "false", "a ? and ! inside a value"),
+        ("settings:\n  restart-on-crash: false\n  moved-wrongly-threshold: -0.0625\n", "false", "a negative number"),
+    ] {
+        let got = setting("restart-on-crash", text)
+        if value == "refused" { check(got.hasPrefix("refused: "), "\(what): \(got)") } else { equal(got, value, "\(what) is read") }
+    }
+    // Default-shaped files, laid out the way Paper writes them, read and pin with nothing refused.
+    for (name, text, keys) in [("bukkit.yml", defaultShapedBukkit, ["update-folder", "world-container"]), ("spigot.yml", defaultShapedSpigot, ["restart-on-crash", "restart-script"])] {
+        var why = "read"
+        do { _ = try BukkitSettings.parse(text) } catch let e as BukkitSettings.Ambiguous { why = e.why } catch { why = "error" }
+        equal(why, "read", "a default-shaped \(name) is read")
+        let pins: [(key: String, line: String?)] = name == "bukkit.yml" ? [("update-folder", "update"), ("world-container", nil)]
+            : [("restart-on-crash", "false"), ("restart-script", ServerController.noRestartScript)]
+        let out = (try? BukkitSettings.parse(text)).map { BukkitSettings.pinned($0, pins: pins) }
+        let reread = out.flatMap { try? BukkitSettings.parse($0) }
+        check(reread != nil, "and the pinned \(name) reads again")
+        check(keys.allSatisfy { k in (reread?.entries.filter { $0.key == k }.count ?? 9) <= 1 }, "with each pinned key at most once")
+        let kept = text.split(separator: "\n").filter { line in !keys.contains { line.hasPrefix("  \($0):") } }
+        check(kept.allSatisfy { out?.contains($0) == true }, "and every other line of \(name) kept")
+    }
 
     section("Option files named with @ are kept out of a copy (K1009 fourth review)")
     for args in ["--add-modules @/made-up/opts.txt", "--add-modules=@/made-up/opts.txt", "--add-opens @made-up-opts", "--add-exports=@made-up-opts", "@/made-up/opts.txt"] {
@@ -816,6 +904,8 @@ import Foundation
         ("settings.world-container: /made-up/real\n", "a dotted world-container at the top of bukkit.yml"),
         ("'settings.world-container': /made-up/real\n", "a quoted dotted key at the top of bukkit.yml"),
         ("settings:\n  world-container:\n    a: /made-up/real\n", "a world-container written as a section"),
+        ("\u{00A0}settings:\n  update-folder: ../made-up-outside\n", "a no-break space before settings in bukkit.yml"),
+        ("settings\u{3000}:\n  update-folder: ../made-up-outside\n", "an ideographic space after settings in bukkit.yml"),
     ] {
         clear(direct)
         jar(direct.paths.plugins, "MadeUpFarm.jar")
@@ -879,6 +969,15 @@ import Foundation
         ("settings.restart-script: /made-up/real/start.sh\n", "a dotted restart script at the top"),
         ("settings: {restart-on-crash: true}\n", "spigot settings in flow style"),
         ("settings:\n  restart-script: ./start\n    .sh\n", "a restart script carried onto the next line"),
+        // The fifth review: forms SnakeYAML reads with the pins under another key, so Spigot's defaults apply.
+        ("\u{00A0}settings:\n  restart-on-crash: true\n", "a no-break space before settings"),
+        ("settings\u{00A0}:\n  restart-on-crash: true\n", "a no-break space after settings"),
+        ("\u{3000}settings:\n  restart-on-crash: true\n", "an ideographic space before settings"),
+        ("settings\u{3000}:\n  restart-on-crash: true\n", "an ideographic space after settings"),
+        ("messages:\n  ? ['x\nsettings:\n  restart-on-crash: true\nzz: y']\n  : v\n", "a ? ['x quote running into settings"),
+        ("messages:\n  - ? ['x\nsettings:\n  restart-on-crash: true\nzz: y']\n  : v\n", "the same after a list dash"),
+        ("'settings':\n  restart-on-crash: true\n", "a quoted settings key"),
+        ("settings:\n\trestart-on-crash: true\n", "a tab"),
     ] {
         clear(direct)
         jar(direct.paths.plugins, "MadeUpFarm.jar")
@@ -886,11 +985,48 @@ import Foundation
         await direct.refreshPlugins()
         launches = []
         await direct.start()
-        check(direct.blockers.first?.title.contains("spigot.yml in the test copy can't be checked") == true, "\(what) refuses the start: \(direct.blockers.map(\.title))")
+        check(direct.blockers.first?.title.contains("spigot.yml in the test copy can't be checked") == true && direct.blockers.first?.title.contains("line ") == true,
+              "\(what) refuses the start, naming the line: \(direct.blockers.map(\.title))")
         equal(launches.count, 0, "\(what): nothing started")
         equal(try? String(contentsOf: spigotFile, encoding: .utf8), spigotText, "\(what): the file is untouched")
         await waitStopped(direct)
     }
+
+    // A -S spigot file is held to the same rules (K1009 fifth review).
+    clear(direct)
+    jar(direct.paths.plugins, "MadeUpFarm.jar")
+    let customBad = "settings\u{00A0}:\n  restart-on-crash: true\n"
+    write(customBad, customSpigot)
+    direct.profile.launch.serverArgs = "-S made-up-spigot.yml"
+    await direct.refreshPlugins()
+    launches = []
+    await direct.start()
+    check(direct.blockers.first?.title.contains("made-up-spigot.yml in the test copy can't be checked") == true && direct.blockers.first?.title.contains("U+00A0") == true,
+          "a -S spigot file with a no-break space refuses the start, naming it: \(direct.blockers.map(\.title))")
+    equal(launches.count, 0, "and nothing started")
+    equal(try? String(contentsOf: customSpigot, encoding: .utf8), customBad, "and the file is untouched")
+    await waitStopped(direct)
+    direct.profile.launch.serverArgs = ""
+    try? fm.removeItem(at: customSpigot)
+
+    // Default-shaped bukkit.yml and spigot.yml start, pinned (K1009 fifth review).
+    clear(direct)
+    jar(direct.paths.plugins, "MadeUpFarm.jar")
+    let bukkitFile = direct.paths.root.appendingPathComponent("bukkit.yml")
+    write(defaultShapedBukkit, bukkitFile)
+    write(defaultShapedSpigot, spigotFile)
+    await direct.refreshPlugins()
+    launches = []
+    await direct.start()
+    equal(direct.blockers.map(\.title), [], "a copy with default-shaped bukkit.yml and spigot.yml starts")
+    equal(launches.count, 1, "once")
+    equal(spigotValue("restart-on-crash", spigotFile), "false", "with restart-on-crash pinned off")
+    equal(spigotValue("restart-script", spigotFile), ServerController.noRestartScript, "and the restart script pinned")
+    equal(spigotValue("update-folder", bukkitFile), "update", "and update-folder pinned")
+    check((try? String(contentsOf: spigotFile, encoding: .utf8))?.contains("  forced-stats: {}\n") == true, "and the rest of spigot.yml kept")
+    await waitStopped(direct)
+    try? fm.removeItem(at: bukkitFile)
+    try? fm.removeItem(at: spigotFile)
 
     // A file that can't be written refuses the start; one already pinned that can't be written is read back and starts.
     clear(direct)
@@ -1000,3 +1136,134 @@ import Foundation
     check(FileOps.children(copies).isEmpty, "the copies are removed afterwards")
     check(!direct.state.isLive && !c.state.isLive, "no stand-in server is left running")
 }
+
+/// A bukkit.yml laid out the way Paper writes its defaults, with made-up comments (K1009 fifth review).
+private let defaultShapedBukkit = """
+# This is the main configuration file for Bukkit.
+# As you can see, there's actually not that much to configure without any plugins.
+# For a reference for any variable inside this file, check out the Bukkit wiki.
+
+settings:
+  allow-end: true
+  warn-on-overload: true
+  permissions-file: permissions.yml
+  update-folder: update
+  plugin-profiling: false
+  connection-throttle: 4000
+  query-plugins: true
+  deprecated-verbose: default
+  shutdown-message: Server closed
+  minimum-api: none
+  use-map-color-cache: true
+spawn-limits:
+  monsters: 70
+  animals: 10
+  water-animals: 5
+  water-ambient: 20
+  water-underground-creature: 5
+  axolotls: 5
+  ambient: 15
+chunk-gc:
+  period-in-ticks: 600
+ticks-per:
+  animal-spawns: 400
+  monster-spawns: 1
+  water-spawns: 1
+  water-ambient-spawns: 1
+  water-underground-creature-spawns: 1
+  axolotl-spawns: 1
+  ambient-spawns: 1
+  autosave: 6000
+aliases: now-in-commands.yml
+
+"""
+
+/// A spigot.yml laid out the way Paper writes its defaults, with made-up comments (K1009 fifth review).
+private let defaultShapedSpigot = """
+# This is the main configuration file for Spigot.
+# As you can see, there's tons to configure. Some options may impact gameplay, so use
+# with caution, and make sure you know what each option does before configuring.
+
+settings:
+  debug: false
+  bungeecord: false
+  sample-count: 12
+  player-shuffle: 0
+  user-cache-size: 1000
+  save-user-cache-on-stop-only: false
+  moved-wrongly-threshold: 0.0625
+  moved-too-quickly-multiplier: 10.0
+  timeout-time: 60
+  restart-on-crash: true
+  restart-script: ./start.sh
+  netty-threads: 4
+  attribute:
+    maxAbsorption:
+      max: 2048.0
+    maxHealth:
+      max: 1024.0
+    movementSpeed:
+      max: 1024.0
+    attackDamage:
+      max: 2048.0
+  log-villager-deaths: true
+  log-named-deaths: true
+messages:
+  whitelist: You are not whitelisted on this server!
+  unknown-command: Unknown command. Type "/help" for help.
+  server-full: The server is full!
+  outdated-client: Outdated client! Please use {0}
+  outdated-server: Outdated server! I'm still on {0}
+  restart: Server is restarting
+advancements:
+  disable-saving: false
+  disabled:
+  - minecraft:story/disabled
+players:
+  disable-saving: false
+stats:
+  disable-saving: false
+  forced-stats: {}
+commands:
+  spam-exclusions:
+  - /skill
+  - '@'
+  silent-commandblock-console: false
+  replace-commands:
+  - setblock
+  - summon
+  - testforblock
+  - tellraw
+  log: true
+  tab-complete: 0
+  send-namespaced: true
+world-settings:
+  default:
+    below-zero-generation-in-existing-chunks: true
+    verbose: false
+    merge-radius:
+      item: 0.5
+      exp: -1.0
+    growth:
+      cactus-modifier: 100
+      cane-modifier: 100
+    entity-activation-range:
+      animals: 32
+      monsters: 32
+      wake-up-inactive:
+        animals-max-per-tick: 4
+    ticks-per:
+      hopper-transfer: 8
+      hopper-check: 1
+    hunger:
+      jump-walk-exhaustion: 0.05
+      sprint-exhaustion: 0.1
+    max-tnt-per-tick: 100
+    seed-village: 10387312
+    view-distance: default
+    simulation-distance: default
+    item-despawn-rate: 6000
+    hanging-tick-frequency: 100
+config-version: 12
+
+"""
