@@ -681,43 +681,155 @@ public enum Backups {
         return doomed
     }
 
+    /// A folder a restore involves, and what to call it in a refusal, with advice that works for that kind of folder
+    /// (K1023 eighth review).
+    enum PlaceKind: Equatable {
+        case backupFolder, storage, fallback, mirror, shelf, readFolder, leftBehind
+        var name: String {
+            switch self {
+            case .backupFolder: "the backup folder"
+            case .storage: "the storage folder"
+            case .fallback: "the fallback backup folder"
+            case .mirror: "the second location (Also copy to)"
+            case .shelf: "the Shelf"
+            case .readFolder: "the folder this backup is read from"
+            case .leftBehind: "a folder of GilaMonster backups"
+            }
+        }
+        var advice: String {
+            switch self {
+            case .backupFolder, .shelf: "Move the backups to a folder outside the server folder, choose it as the backup folder, and restore from there."
+            case .storage: "Remove that folder from Storage on the Backups page, or add one outside the server folder instead, then try again."
+            case .fallback: "Turn off Back up only to the drive on the Backups page, then try again."
+            case .mirror: "On the Backups page, choose Stop next to Also copy to, or choose a folder outside the server folder, then try again."
+            case .readFolder: "Move the backup and its .json file to a folder outside the server folder, choose that folder as the backup folder, and restore it from the Backups list."
+            case .leftBehind: "Move that folder out of the server folder, then try again."
+            }
+        }
+    }
+
+    /// What a restore must leave alone, worked out before anything is read or moved. Names are folded (`folded`).
+    struct RestoreGuard {
+        /// Top-level items that hold only backups: never moved aside, and an archive's copy of them isn't put back.
+        var leftOut: Set<String> = []
+        /// Top-level items that hold backups next to other things: never moved aside, and an archive with its own copy
+        /// refuses, with the kind of folder that put it here.
+        var holding: [String: PlaceKind] = [:]
+    }
+
+    /// Every folder a restore involves, in the order a refusal names them: where it reads from, every folder this
+    /// server keeps backups in, the Shelf and the archive's own folder (K1023 seventh and eighth reviews).
+    static func restorePlaces(_ profile: ServerProfile, archiveFolder: URL, from folder: URL?) -> [(url: URL, kind: PlaceKind)] {
+        let dest = destination(profile)
+        func readKind(_ url: URL) -> PlaceKind { url.standardizedFileURL == dest.standardizedFileURL ? .backupFolder : .readFolder }
+        var out: [(url: URL, kind: PlaceKind)] = [(folder ?? dest, readKind(folder ?? dest)), (dest, .backupFolder)]
+        out += profile.backup.smart.targets.map { (targetFolder($0, for: profile), .storage) }
+        out += fallbackFolders(profile).map { ($0, .fallback) }
+        if let m = profile.backup.mirror, !m.isEmpty { out.append((URL(fileURLWithPath: m, isDirectory: true), .mirror)) }
+        out += [(shelf(profile), .shelf), (archiveFolder, readKind(archiveFolder))]
+        return out
+    }
+
+    /// Does this top-level item hold GilaMonster backups whatever the settings say now: a server's claim, or at least
+    /// one GilaMonster archive? A backup folder or mirror the owner moved away from is still full of backups, and a
+    /// restore must not move it aside or put an old copy in its place (K1023 eighth review). Nil when it doesn't;
+    /// otherwise whether it holds only backup material. A folder that can't be read throws (fail closed).
+    static func backupsLeftBehind(_ item: URL) throws -> Bool? {
+        var info = stat()
+        guard lstat(item.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
+        guard let children = try? FileOps.listing(item) else {
+            throw AppError("The restore wasn't started: GilaMonster couldn't read \(item.path) to check whether it holds backups. \(untouchedNote)")
+        }
+        let hasArchive = children.contains { child in
+            var c = stat()
+            return isStampedArchive(child.lastPathComponent) && lstat(child.path, &c) == 0 && c.st_mode & S_IFMT == S_IFREG
+        }
+        guard owner(of: item) != nil || hasArchive else { return nil }
+        let parts = realParts(item).parts
+        switch whatElse(from: parts, to: parts) {
+        case nil: return true
+        case .unreadable(let path)?: throw AppError("The restore wasn't started: GilaMonster couldn't read \(path) to check whether \(item.lastPathComponent) holds only backups. \(untouchedNote)")
+        default: return false
+        }
+    }
+
+    /// The checks a restore makes before reading the archive, shared by the restore and the checks the controller
+    /// runs before stopping the server, so the two can't drift (K1023 eighth review). Throws the refusal.
+    static func restoreGuard(scope: BackupScope, profile: ServerProfile, root: URL, archiveFolder: URL, from folder: URL?) throws -> RestoreGuard {
+        let places = restorePlaces(profile, archiveFolder: archiveFolder, from: folder)
+        // A whole-folder restore moves aside everything at the top that isn't in the backup. With a backup folder
+        // being the server folder itself, that's the restore point, every other archive and the Shelf, and they'd be
+        // deleted with the work folder. So it refuses before anything is read or moved (K1023 fifth review).
+        // Worlds, settings and plugins refuses too: it takes the top-level .json files, which there include the
+        // archives' sidecars, so an old copy would replace the current ones and unpin restore points (sixth review).
+        if scope != .worlds {
+            for place in places where destinationPlace([], root: root, destination: place.url).isServerFolder {
+                throw AppError("The restore wasn't started: \(place.kind.name) \(place.url.path) is the server folder itself, so this restore would move or replace the backups kept there, and their records, along with the server's files. \(place.kind.advice) \(untouchedNote)")
+            }
+        }
+        // Any of the places can sit inside the server folder, and the top-level items holding them must never be
+        // moved aside or replaced, or they'd be deleted with the work folder on success, newer backups and a
+        // rollback's Shelf copy included (K1023 sixth review). A place that can't be resolved refuses (fail closed).
+        let topLevel = FileOps.children(root).map(\.lastPathComponent)
+        var out = RestoreGuard()
+        for place in places {
+            let found = destinationPlace(topLevel, root: root, destination: place.url)
+            if let path = found.unresolved {
+                throw AppError("The restore wasn't started: GilaMonster couldn't find where \(path) really is, so it can't tell what this restore would move or replace. \(untouchedNote)")
+            }
+            out.leftOut.formUnion(found.leftOut.map(folded))
+            for item in found.holding where out.holding[folded(item)] == nil { out.holding[folded(item)] = place.kind }
+        }
+        // Folders of backups the settings no longer name (K1023 eighth review).
+        for name in topLevel.sorted() where !skippedTopLevel.contains(name) && !out.leftOut.contains(folded(name)) && out.holding[folded(name)] == nil {
+            switch try backupsLeftBehind(root.appendingPathComponent(name)) {
+            case true?: out.leftOut.insert(folded(name))
+            case false?: out.holding[folded(name)] = .leftBehind
+            case nil: break
+            }
+        }
+        out.leftOut.subtract(out.holding.keys)
+        return out
+    }
+
+    /// The refusal for an archive whose top-level `items` include one that holds backups next to other things, or nil.
+    static func holdingRefusal(_ guarded: RestoreGuard, items: [String]) -> String? {
+        guard let item = items.sorted().first(where: { guarded.holding[folded($0)] != nil }), let kind = guarded.holding[folded(item)] else { return nil }
+        return "The restore wasn't started: the backup has its own copy of \(item), which in the server folder now holds \(kind.name) next to other files, and putting the old copy back would replace them. \(kind.advice) \(untouchedNote)"
+    }
+
+    /// Every check a restore makes before it moves anything, with nothing moved or written: asked before the server
+    /// is stopped, so a refusal leaves it running (K1023 eighth review). `archive` is the backup's file, listed for its
+    /// top-level items only when something could clash; nil for a restore point not made yet, which will hold the
+    /// server's top-level items as they are now.
+    public static func checkRestore(scope: BackupScope, profile: ServerProfile, root: URL, archive: URL?, from folder: URL?) async throws {
+        let archiveFolder = archive?.deletingLastPathComponent() ?? folder ?? destination(profile)
+        let guarded = try restoreGuard(scope: scope, profile: profile, root: root, archiveFolder: archiveFolder, from: folder)
+        guard !guarded.holding.isEmpty else { return }
+        var items = self.items(root, scope: .everything)
+        if let archive { items = try await topLevelItems(archive) }
+        if let why = holdingRefusal(guarded, items: items) { throw AppError(why) }
+    }
+
+    /// The top-level names in an archive, from its listing, with nothing extracted.
+    static func topLevelItems(_ archive: URL) async throws -> [String] {
+        let listed = try await Tool.run("/usr/bin/tar", ["-tzf", archive.path])
+        guard listed.ok else { throw AppError("Couldn't read that backup, so nothing was started. \(untouchedNote) \(listed.err.prefix(200))") }
+        return Array(Set(listed.out.split(separator: "\n").compactMap { line in
+            line.split(separator: "/").first(where: { $0 != "." }).map(String.init)
+        }))
+    }
+
     /// Replaces the items in a backup with their saved copies. The server must be stopped. Returns the top-level
     /// items the archive had that were kept as they are, because they now hold only backups.
     @discardableResult
     public static func restore(_ record: BackupRecord, profile: ServerProfile, root: URL, from folder: URL? = nil) async throws -> [String] {
         let archive = (folder ?? Self.folder(of: record, profile: profile)).appendingPathComponent(record.fileName)
-        // Every folder this restore involves: where it was asked to read from, every backup folder the server has
-        // (smart targets, fallback and mirror included, K1023 seventh review), the Shelf and the archive's own folder.
-        let places = [folder ?? destination(profile)] + allFolders(profile) + [shelf(profile), archive.deletingLastPathComponent()]
-        // A whole-folder restore moves aside everything at the top that isn't in the backup. With the backup folder
-        // being the server folder itself (an old setup), that's the restore point, every other archive and the Shelf,
-        // and they'd be deleted with the work folder. So it refuses before anything is read or moved (K1023 fifth review).
-        // Worlds, settings and plugins refuses too: it takes the top-level .json files, which there include the
-        // archives' sidecars, so an old copy would replace the current ones and unpin restore points (sixth review).
-        if record.scope != .worlds {
-            for place in places
-            where destinationPlace([], root: root, destination: place).isServerFolder {
-                throw AppError("The restore wasn't started: the backup folder \(place.path) is the server folder itself, so this restore would move or replace its backups, their records and the Shelf along with the server's files. Move the backups to a folder outside the server folder, choose it as the backup folder, and restore from there. \(untouchedNote)")
-            }
-        }
-        // Any of the places can sit inside the server folder, and the top-level items holding them
-        // must never be moved aside or replaced, or they'd be deleted with the work folder on success, newer backups
-        // and a rollback's Shelf copy included (K1023 sixth review). A place that can't be resolved refuses, as a
-        // backup does (fail closed).
-        let topLevel = FileOps.children(root).map(\.lastPathComponent)
-        var leftOut = Set<String>()
-        var holding = Set<String>()
-        for place in places {
-            let found = destinationPlace(topLevel, root: root, destination: place)
-            if let path = found.unresolved {
-                throw AppError("The restore wasn't started: GilaMonster couldn't find where \(path) really is, so it can't tell what this restore would move or replace. \(untouchedNote)")
-            }
-            leftOut.formUnion(found.leftOut)
-            holding.formUnion(found.holding)
-        }
-        let protected = Set(leftOut.union(holding).map(folded))
-        let leftOutFolded = Set(leftOut.map(folded))
-        let holdingFolded = Set(holding.map(folded))
+        let guarded = try restoreGuard(scope: record.scope, profile: profile, root: root, archiveFolder: archive.deletingLastPathComponent(), from: folder)
+        let protected = guarded.leftOut.union(guarded.holding.keys)
+        let leftOutFolded = guarded.leftOut
+        // Refused from the archive's listing before the work folder is made, so a refusal writes nothing.
+        if !guarded.holding.isEmpty, let why = holdingRefusal(guarded, items: try await topLevelItems(archive)) { throw AppError(why) }
         let meta = ServerPaths(root: root).meta
         let work = meta.appendingPathComponent("restore-\(UUID().uuidString)", isDirectory: true)
         let extracted = work.appendingPathComponent("new", isDirectory: true)
@@ -731,10 +843,8 @@ public enum Backups {
         let result = try await Tool.run("/usr/bin/tar", ["-xzf", archive.path, "-C", extracted.path])
         guard result.ok else { throw AppError("Couldn't read that backup, so the restore didn't start. \(untouchedNote) \(result.err.prefix(200))") }
         // An item that holds a backup folder next to server files can't be put back without replacing that backup
-        // folder, so it refuses before anything moves.
-        if let item = FileOps.children(extracted).map(\.lastPathComponent).sorted().first(where: { holdingFolded.contains(folded($0)) }) {
-            throw AppError("The restore wasn't started: the backup has its own copy of \(item), which in the server folder now holds a backup folder or the Shelf next to other files, and putting the old copy back would replace them. Move the backups to a folder outside the server folder, choose it as the backup folder, and restore from there. \(untouchedNote)")
-        }
+        // folder, so it refuses before anything moves. A second layer to the listing check above.
+        if let why = holdingRefusal(guarded, items: FileOps.children(extracted).map(\.lastPathComponent)) { throw AppError(why) }
 
         var moved: [(new: URL, target: URL, saved: URL?)] = []
         var keptLive: [String] = []
@@ -754,8 +864,8 @@ public enum Backups {
                 }
             }
             // An old backup made before they were left out never puts them back. In name order, so a failure part-way
-            // is the same each time.
-                // An old archive's copy of a folder that now holds only backups stays out: the live backups win.
+            // is the same each time. An old archive's copy of a folder that now holds only backups stays out: the live
+            // backups win.
             for item in FileOps.children(extracted).sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             where !SavePauseLock.isOwnFile(item.lastPathComponent) {
                 if leftOutFolded.contains(folded(item.lastPathComponent)) { keptLive.append(item.lastPathComponent); continue }
