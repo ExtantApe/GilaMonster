@@ -684,7 +684,9 @@ public enum Backups {
     /// A folder a restore involves, and what to call it in a refusal, with advice that works for that kind of folder
     /// (K1023 eighth review).
     enum PlaceKind: Equatable {
-        case backupFolder, storage, fallback, mirror, shelf, readFolder, leftBehind
+        case backupFolder, storage, mirror, shelf, readFolder, leftBehind
+        /// The fallback folder, with the drive named in the switch that turns it off ("Back up only to <drive>").
+        case fallback(drive: String)
         var name: String {
             switch self {
             case .backupFolder: "the backup folder"
@@ -693,17 +695,19 @@ public enum Backups {
             case .mirror: "the second location (Also copy to)"
             case .shelf: "the Shelf"
             case .readFolder: "the folder this backup is read from"
-            case .leftBehind: "a folder of GilaMonster backups"
+            case .leftBehind: "GilaMonster backups"
             }
         }
         var advice: String {
             switch self {
             case .backupFolder, .shelf: "Move the backups to a folder outside the server folder, choose it as the backup folder, and restore from there."
             case .storage: "Remove that folder from Storage on the Backups page, or add one outside the server folder instead, then try again."
-            case .fallback: "Turn off Back up only to the drive on the Backups page, then try again."
+            case .fallback(let drive): "Turn off Back up only to \(drive) on the Backups page, then try again."
             case .mirror: "On the Backups page, choose Stop next to Also copy to, or choose a folder outside the server folder, then try again."
             case .readFolder: "Move the backup and its .json file to a folder outside the server folder, choose that folder as the backup folder, and restore it from the Backups list."
-            case .leftBehind: "Move that folder out of the server folder, then try again."
+            // Said of any folder, a world or plugins included, so it never tells the owner to move server files out
+            // (K1023 ninth review).
+            case .leftBehind: "Move those backups (a folder with a .gilamonster-server file in it, or .tar.gz files with GilaMonster's dated names and their .json files) to a folder outside the server folder, then try again."
             }
         }
     }
@@ -715,41 +719,61 @@ public enum Backups {
         /// Top-level items that hold backups next to other things: never moved aside, and an archive with its own copy
         /// refuses, with the kind of folder that put it here.
         var holding: [String: PlaceKind] = [:]
+        /// Top-level folders that couldn't be read to check for backups, with the refusal for each. Only refused when the
+        /// archive has its own copy, since a worlds, settings and plugins restore moves nothing else (K1023 ninth review).
+        var unreadable: [String: String] = [:]
     }
 
     /// Every folder a restore involves, in the order a refusal names them: where it reads from, every folder this
     /// server keeps backups in, the Shelf and the archive's own folder (K1023 seventh and eighth reviews).
     static func restorePlaces(_ profile: ServerProfile, archiveFolder: URL, from folder: URL?) -> [(url: URL, kind: PlaceKind)] {
         let dest = destination(profile)
-        func readKind(_ url: URL) -> PlaceKind { url.standardizedFileURL == dest.standardizedFileURL ? .backupFolder : .readFolder }
+        let shelfFolder = shelf(profile).standardizedFileURL
+        // Resume reads from the Shelf, so its refusals name the Shelf, with the Shelf's advice (K1023 ninth review).
+        func readKind(_ url: URL) -> PlaceKind {
+            url.standardizedFileURL == shelfFolder ? .shelf : url.standardizedFileURL == dest.standardizedFileURL ? .backupFolder : .readFolder
+        }
         var out: [(url: URL, kind: PlaceKind)] = [(folder ?? dest, readKind(folder ?? dest)), (dest, .backupFolder)]
         out += profile.backup.smart.targets.map { (targetFolder($0, for: profile), .storage) }
-        out += fallbackFolders(profile).map { ($0, .fallback) }
+        out += fallbackFolders(profile).map { ($0, .fallback(drive: DriveCheck.name(dest))) }
         if let m = profile.backup.mirror, !m.isEmpty { out.append((URL(fileURLWithPath: m, isDirectory: true), .mirror)) }
         out += [(shelf(profile), .shelf), (archiveFolder, readKind(archiveFolder))]
         return out
     }
 
+    /// What a top-level folder holds, for folders of backups the settings no longer name.
+    enum LeftBehind: Equatable { case onlyBackups, withOthers, unreadable(String) }
+
     /// Does this top-level item hold GilaMonster backups whatever the settings say now: a server's claim, or at least
-    /// one GilaMonster archive? A backup folder or mirror the owner moved away from is still full of backups, and a
-    /// restore must not move it aside or put an old copy in its place (K1023 eighth review). Nil when it doesn't;
-    /// otherwise whether it holds only backup material. A folder that can't be read throws (fail closed).
-    static func backupsLeftBehind(_ item: URL) throws -> Bool? {
-        var info = stat()
-        guard lstat(item.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
-        guard let children = try? FileOps.listing(item) else {
-            throw AppError("The restore wasn't started: GilaMonster couldn't read \(item.path) to check whether it holds backups. \(untouchedNote)")
+    /// one GilaMonster archive, in it or in a folder directly inside it? A backup folder, storage folder or mirror the
+    /// owner moved away from is still full of backups, and a restore must not move it aside or put an old copy in its
+    /// place (K1023 eighth review). The app lays storage and mirror folders one level down (`<picked>/<server>`), so
+    /// the folders directly inside count too (ninth review). Nil when it holds none; a folder that can't be read is
+    /// `.unreadable`, never taken as empty.
+    static func backupsLeftBehind(_ item: URL) -> LeftBehind? {
+        func isFolder(_ url: URL) -> Bool { var info = stat(); return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR }
+        func hasArchive(_ children: [URL]) -> Bool {
+            children.contains { child in
+                var c = stat()
+                return isStampedArchive(child.lastPathComponent) && lstat(child.path, &c) == 0 && c.st_mode & S_IFMT == S_IFREG
+            }
         }
-        let hasArchive = children.contains { child in
-            var c = stat()
-            return isStampedArchive(child.lastPathComponent) && lstat(child.path, &c) == 0 && c.st_mode & S_IFMT == S_IFREG
+        guard isFolder(item) else { return nil }
+        let couldNotRead = "GilaMonster couldn't read \(item.path) to check whether it holds backups."
+        guard let children = try? FileOps.listing(item) else { return .unreadable(couldNotRead) }
+        var found = owner(of: item) != nil || hasArchive(children)
+        for child in children where !found && isFolder(child) {
+            if owner(of: child) != nil { found = true; break }
+            guard let inner = try? FileOps.listing(child) else { return .unreadable("GilaMonster couldn't read \(child.path) to check whether it holds backups.") }
+            found = hasArchive(inner)
         }
-        guard owner(of: item) != nil || hasArchive else { return nil }
+        guard found else { return nil }
         let parts = realParts(item).parts
         switch whatElse(from: parts, to: parts) {
-        case nil: return true
-        case .unreadable(let path)?: throw AppError("The restore wasn't started: GilaMonster couldn't read \(path) to check whether \(item.lastPathComponent) holds only backups. \(untouchedNote)")
-        default: return false
+        case nil: return .onlyBackups
+        case .unreadable(let path)?: return .unreadable("GilaMonster couldn't read \(path) to check whether \(item.lastPathComponent) holds only backups.")
+        // A world with backups in it lands here too, so it's never replaced (K1023 ninth review).
+        default: return .withOthers
         }
     }
 
@@ -780,12 +804,21 @@ public enum Backups {
             out.leftOut.formUnion(found.leftOut.map(folded))
             for item in found.holding where out.holding[folded(item)] == nil { out.holding[folded(item)] = place.kind }
         }
-        // Folders of backups the settings no longer name (K1023 eighth review).
-        for name in topLevel.sorted() where !skippedTopLevel.contains(name) && !out.leftOut.contains(folded(name)) && out.holding[folded(name)] == nil {
-            switch try backupsLeftBehind(root.appendingPathComponent(name)) {
-            case true?: out.leftOut.insert(folded(name))
-            case false?: out.holding[folded(name)] = .leftBehind
-            case nil: break
+        // Folders of backups the settings no longer name (K1023 eighth review). A worlds restore moves only the worlds
+        // in the archive, so it skips this; a folder of backups that is a world isn't protected there, as before. A
+        // folder that can't be read refuses a whole-folder restore, which moves or replaces everything at the top,
+        // and otherwise only when the archive has its own copy (K1023 ninth review).
+        if scope != .worlds {
+            for name in topLevel.sorted() where !skippedTopLevel.contains(name) && !SavePauseLock.isOwnFile(name) && !out.leftOut.contains(folded(name)) && out.holding[folded(name)] == nil {
+                switch backupsLeftBehind(root.appendingPathComponent(name)) {
+                case .onlyBackups?: out.leftOut.insert(folded(name))
+                case .withOthers?: out.holding[folded(name)] = .leftBehind
+                case .unreadable(let why)?:
+                    let refusal = "The restore wasn't started: \(why) A restore that moved or replaced it could lose backups kept there. Make it readable, or move it out of the server folder, then try again. \(untouchedNote)"
+                    if scope == .everything { throw AppError(refusal) }
+                    out.unreadable[folded(name)] = refusal
+                case nil: break
+                }
             }
         }
         out.leftOut.subtract(out.holding.keys)
@@ -794,6 +827,7 @@ public enum Backups {
 
     /// The refusal for an archive whose top-level `items` include one that holds backups next to other things, or nil.
     static func holdingRefusal(_ guarded: RestoreGuard, items: [String]) -> String? {
+        if let item = items.sorted().first(where: { guarded.unreadable[folded($0)] != nil }) { return guarded.unreadable[folded(item)] }
         guard let item = items.sorted().first(where: { guarded.holding[folded($0)] != nil }), let kind = guarded.holding[folded(item)] else { return nil }
         return "The restore wasn't started: the backup has its own copy of \(item), which in the server folder now holds \(kind.name) next to other files, and putting the old copy back would replace them. \(kind.advice) \(untouchedNote)"
     }
@@ -805,7 +839,7 @@ public enum Backups {
     public static func checkRestore(scope: BackupScope, profile: ServerProfile, root: URL, archive: URL?, from folder: URL?) async throws {
         let archiveFolder = archive?.deletingLastPathComponent() ?? folder ?? destination(profile)
         let guarded = try restoreGuard(scope: scope, profile: profile, root: root, archiveFolder: archiveFolder, from: folder)
-        guard !guarded.holding.isEmpty else { return }
+        guard !guarded.holding.isEmpty || !guarded.unreadable.isEmpty else { return }
         var items = self.items(root, scope: .everything)
         if let archive { items = try await topLevelItems(archive) }
         if let why = holdingRefusal(guarded, items: items) { throw AppError(why) }
@@ -829,7 +863,7 @@ public enum Backups {
         let protected = guarded.leftOut.union(guarded.holding.keys)
         let leftOutFolded = guarded.leftOut
         // Refused from the archive's listing before the work folder is made, so a refusal writes nothing.
-        if !guarded.holding.isEmpty, let why = holdingRefusal(guarded, items: try await topLevelItems(archive)) { throw AppError(why) }
+        if !guarded.holding.isEmpty || !guarded.unreadable.isEmpty, let why = holdingRefusal(guarded, items: try await topLevelItems(archive)) { throw AppError(why) }
         let meta = ServerPaths(root: root).meta
         let work = meta.appendingPathComponent("restore-\(UUID().uuidString)", isDirectory: true)
         let extracted = work.appendingPathComponent("new", isDirectory: true)
