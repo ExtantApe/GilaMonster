@@ -752,13 +752,26 @@ public enum Backups {
     /// refuses (K1023 tenth review). Lowered only by the checks.
     nonisolated(unsafe) static var leftBehindLimits = (depth: 32, names: 250_000)
 
+    /// Makes `entries` see a read error on the folders it names, before any entry, as a failing disk would. Set only by
+    /// the checks.
+    nonisolated(unsafe) static var readErrorStandIn: ((String) -> Bool)?
+
     /// One folder's entries by name and kind, read with `readdir`, without opening or following anything. Nil when
-    /// it can't be read.
+    /// it can't be read, including a listing cut short by an error: `readdir` returns nil both at the end and on an
+    /// error, told apart only by errno, and a shortened list would hide backups (K1023 eleventh review).
     private static func entries(_ path: String) -> [(name: String, kind: mode_t)]? {
         guard let dir = opendir(path) else { return nil }
-        defer { closedir(dir) }
         var out: [(name: String, kind: mode_t)] = []
-        while let ent = readdir(dir) {
+        let failAt = readErrorStandIn?(path) == true
+        while true {
+            errno = 0
+            let next: UnsafeMutablePointer<dirent>?
+            if failAt { errno = EIO; next = nil } else { next = readdir(dir) }
+            guard let ent = next else {
+                let failed = errno != 0
+                if closedir(dir) != 0 || failed { return nil }
+                return out
+            }
             var copy = ent.pointee
             let name = withUnsafePointer(to: &copy.d_name) { String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self)) }
             if name == "." || name == ".." { continue }
@@ -769,12 +782,11 @@ public enum Backups {
             case DT_LNK: kind = S_IFLNK
             default:
                 var info = stat()
-                guard lstat(path + "/" + name, &info) == 0 else { return nil }
+                guard lstat(path + "/" + name, &info) == 0 else { closedir(dir); return nil }
                 kind = info.st_mode & S_IFMT
             }
             out.append((name, kind))
         }
-        return out
     }
 
     /// Does this top-level item hold GilaMonster backups whatever the settings say now: a server's claim, or at least

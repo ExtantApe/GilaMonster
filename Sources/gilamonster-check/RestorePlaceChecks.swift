@@ -461,6 +461,19 @@ import Foundation
         equal(kept, [], "none of them is in the archive, so no kept folder is reported")
         check(noWork(deep), "the work folder is gone")
 
+        // A listing cut short by a read error (a failing or external disk) is unreadable, never a shorter clean list
+        // (K1023 eleventh review): server/backups, holding the storage folder, gets an error before any entry.
+        let backupsPath = deep.appendingPathComponent("backups").path
+        Backups.readErrorStandIn = { $0 == backupsPath }
+        let topBefore = Set(FileOps.children(deep).map(\.lastPathComponent))
+        said = nil
+        do { try await Backups.restore(point, profile: deepProfile, root: deep, from: deepAway) } catch { said = error.localizedDescription }
+        Backups.readErrorStandIn = nil
+        check(said?.contains("couldn't read \(backupsPath)") == true && said?.contains("Make it readable") == true, "a read error part-way through a listing refuses a whole-folder restore: \(said ?? "it didn't fail")")
+        equal(text(storageFolder.appendingPathComponent("2026-04-01_00-00-00_manual.tar.gz")), "a deep storage copy", "and the storage backup in it is still there")
+        equal(Set(FileOps.children(deep).map(\.lastPathComponent)), topBefore, "nothing at the top moved")
+        check(noWork(deep), "no work folder is left")
+
         // A folder more than 32 folders deep can't be checked to the bottom, so a whole-folder restore refuses.
         var deepPath = deep.appendingPathComponent("tall", isDirectory: true)
         for _ in 0..<34 { deepPath = deepPath.appendingPathComponent("d", isDirectory: true) }
