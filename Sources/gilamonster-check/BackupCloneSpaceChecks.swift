@@ -126,7 +126,124 @@ import Foundation
     try? FileManager.default.createSymbolicLink(at: viaLink, withDestinationURL: root)
     equal(Backups.withoutDestination(items, root: viaLink, destination: top), ["world", "plugins"], "a server folder reached through a link finds its backup folder the same")
     check(Backups.nestedDestinationRefusal(items, root: viaLink, destination: nested) != nil, "and refuses the one inside the world the same")
+
+    section("Backup folder inside the server folder (K1023 second review): claimed folders count only when they hold backups")
+    // A claim file goes into whatever folder is picked, so a claimed folder is looked inside, not trusted.
+    let worlds = root.appendingPathComponent("worlds", isDirectory: true)
+    write("made up", worlds.appendingPathComponent("arena/level.dat"))
+    let picked = worlds.appendingPathComponent("backups", isDirectory: true)
+    try? Backups.claim(picked, for: UUID())
+    let withWorlds = items + ["worlds"]
+    equal(Backups.withoutDestination(withWorlds, root: root, destination: picked), withWorlds, "a claimed backup folder inside a world container keeps the container in")
+    let containerSaid = Backups.nestedDestinationRefusal(withWorlds, root: root, destination: picked)
+    check(containerSaid?.contains("(arena)") == true, "and is refused, naming the world next to it: \(containerSaid ?? "not refused")")
+    // A claimed sibling holding a world, or a region folder, is no backup folder.
+    try? FileManager.default.removeItem(at: shared.appendingPathComponent("notes.txt"))
+    let sibling = shared.appendingPathComponent("other-server", isDirectory: true)
+    write("an archive", sibling.appendingPathComponent("2026-01-01_00-00-00_manual.tar.gz"))
+    write("{}", sibling.appendingPathComponent("2026-01-01_00-00-00_manual.json"))
+    write("a shelved archive", sibling.appendingPathComponent("Shelf/2026-01-02_00-00-00_shelved.tar.gz"))
+    write("{}", sibling.appendingPathComponent("Shelf/2026-01-02_00-00-00_shelved.json"))
+    write("made up", sibling.appendingPathComponent("MergedPlayers/2026-01-03_00-00-00/made-up.dat"))
+    equal(Backups.withoutDestination(withShared, root: root, destination: mine), items, "a claimed sibling with archives, sidecars, a Shelf and merged players is backups only")
+    write("made up", sibling.appendingPathComponent("level.dat"))
+    check(Backups.nestedDestinationRefusal(withShared, root: root, destination: mine)?.contains("other-server") == true, "a claimed sibling holding level.dat is refused")
+    equal(Backups.withoutDestination(withShared, root: root, destination: mine), withShared, "and kept in")
+    try? FileManager.default.removeItem(at: sibling.appendingPathComponent("level.dat"))
+    write("made up", sibling.appendingPathComponent("region/r.0.0.mca"))
+    check(Backups.nestedDestinationRefusal(withShared, root: root, destination: mine) != nil, "a claimed sibling holding a region folder is refused")
+    try? FileManager.default.removeItem(at: sibling.appendingPathComponent("region"))
+    write("made up", sibling.appendingPathComponent("MergedPlayers/2026-01-03_00-00-00/level.dat"))
+    check(Backups.nestedDestinationRefusal(withShared, root: root, destination: mine) != nil, "merged players holding a world are refused")
+    try? FileManager.default.removeItem(at: sibling.appendingPathComponent("MergedPlayers"))
+    write("{}", sibling.appendingPathComponent("loose.json"))
+    check(Backups.nestedDestinationRefusal(withShared, root: root, destination: mine) != nil, "a JSON file without its archive is refused")
+    try? FileManager.default.removeItem(at: sibling.appendingPathComponent("loose.json"))
+    try? FileManager.default.createSymbolicLink(at: sibling.appendingPathComponent("made-up-link"), withDestinationURL: worlds)
+    check(Backups.nestedDestinationRefusal(withShared, root: root, destination: mine) != nil, "a link inside a claimed sibling is refused")
+    try? FileManager.default.removeItem(at: sibling.appendingPathComponent("made-up-link"))
+    check(Backups.nestedDestinationRefusal(withShared, root: root, destination: mine) == nil, "with all of those gone, it's backups only again")
+
+    section("Backup folder inside the server folder (K1023 second review): old archives are backups, unreadable folders refuse, the message says what's there")
+    // Old archives and sidecars next to a server's own folder (root/backups/<server>) are backups: left out, not refused.
+    write("an old archive", shared.appendingPathComponent("2025-12-01_00-00-00_manual.tar.gz"))
+    write("{}", shared.appendingPathComponent("2025-12-01_00-00-00_manual.json"))
+    check(Backups.nestedDestinationRefusal(withShared, root: root, destination: mine) == nil, "old archives next to the server's folder aren't refused")
+    equal(Backups.withoutDestination(withShared, root: root, destination: mine), items, "and the folder is left out")
+    write("a note", shared.appendingPathComponent("notes.txt"))
+    let noteSaid = Backups.nestedDestinationRefusal(withShared, root: root, destination: mine) ?? ""
+    check(noteSaid.contains("(notes.txt)") && !noteSaid.contains("server's own files"), "a note there refuses, naming it and not calling it server files: \(noteSaid)")
+    try? FileManager.default.removeItem(at: shared.appendingPathComponent("notes.txt"))
+    let worldSaid = Backups.nestedDestinationRefusal(worldLike, root: root, destination: asWorld) ?? ""
+    check(worldSaid.contains("is a world"), "a backup folder that is a world says so: \(worldSaid)")
+    // A folder on the way that can't be read counts as unknown, never as empty.
+    chmod(shared.path, 0o311)
+    let lockedSaid = Backups.nestedDestinationRefusal(withShared, root: root, destination: mine)
+    equal(Backups.withoutDestination(withShared, root: root, destination: mine), withShared, "an unreadable folder on the way is kept in")
+    chmod(shared.path, 0o755)
+    check(lockedSaid?.contains("couldn't read") == true, "and refused, saying it couldn't be read: \(lockedSaid ?? "not refused")")
+    // A claimed sibling that can't be read is no backup folder either.
+    chmod(sibling.path, 0o311)
+    let siblingSaid = Backups.nestedDestinationRefusal(withShared, root: root, destination: mine)
+    chmod(sibling.path, 0o755)
+    check(siblingSaid != nil, "an unreadable claimed sibling is refused: \(siblingSaid ?? "not refused")")
+
+    section("Backup folder inside the server folder (K1023 second review): letter case and .. are read as they are on disk")
+    let upper = root.appendingPathComponent("WORLD/backups", isDirectory: true)
+    check(Backups.nestedDestinationRefusal(items, root: root, destination: upper)?.contains("inside world") == true, "WORLD/backups is the world's, and is refused")
+    equal(Backups.withoutDestination(items, root: root, destination: upper), items, "and the world stays in")
+    let dotted = root.appendingPathComponent("world/../old-backups", isDirectory: true)
+    check(Backups.nestedDestinationRefusal(items, root: root, destination: dotted) == nil, "world/../old-backups is the top-level folder, and isn't refused")
+    equal(Backups.withoutDestination(items, root: root, destination: dotted), ["world", "plugins"], "and is left out")
+    let sneaky = root.appendingPathComponent("old-backups/../world/backups", isDirectory: true)
+    check(Backups.nestedDestinationRefusal(items, root: root, destination: sneaky) != nil, "old-backups/../world/backups is inside the world, and is refused")
+    let fresh = root.appendingPathComponent("not-there-yet/../world/backups", isDirectory: true)
+    check(Backups.nestedDestinationRefusal(items, root: root, destination: fresh) != nil, "the same through a folder that doesn't exist yet")
     try? FileManager.default.removeItem(at: base)
+
+    await backupShelfPlaceChecks()
+}
+
+/// Offline: rolling back an upgrade puts the upgraded server on the Shelf inside a top-level backup folder, and a
+/// Shelf that can't be used refuses before the server is stopped (K1023 second review).
+@MainActor func backupShelfPlaceChecks() async {
+    section("Upgrade rollback (K1023 second review): the Shelf inside a top-level backup folder works")
+    let root = folder("shelf-place-server")
+    write("level-name=world\nmotd=made up\n", root.appendingPathComponent("server.properties"))
+    write("old world", root.appendingPathComponent("world/level.dat"))
+    write("old jar", root.appendingPathComponent("paper-1.21.4-232.jar"))
+    guard let c = try? await ServerController.adopt(root: root, name: "Made-up Shelf") else { failures.append("the made-up server for the Shelf check couldn't be adopted"); return }
+    defer { c.stopTicker(); try? FileManager.default.removeItem(at: root) }
+    c.profile.lastPluginCheck = Date(); c.profile.software.lastCheck = Date()
+    let top = root.appendingPathComponent("backups", isDirectory: true)
+    try? Backups.claim(top, for: c.profile.id)
+    c.profile.backup.destination = top.path
+    write("new jar", c.paths.staged.appendingPathComponent("jars/paper-26.3-9.jar"))
+    let build = SoftwareBuild(flavor: .paper, mcVersion: "26.3", build: 9, channel: "STABLE", downloadURL: "https://x", fileName: "paper-26.3-9.jar", hashes: ExpectedHashes())
+    c.enqueue(PendingChange(kind: .software(stagedFile: "jars/paper-26.3-9.jar", build: build, needsBackup: true), summary: "Up"))
+    await c.applyPending()
+    check(c.activeUpgrade != nil, "the upgrade went ahead with its restore point in the top-level folder: \(c.pending.map { $0.conflict ?? "" })")
+    write("upgraded world", root.appendingPathComponent("world/level.dat"))
+    var said: String?
+    do { try await c.rollBackUpgrade() } catch { said = error.localizedDescription }
+    check(said == nil, "the rollback works: \(said ?? "")")
+    equal((try? String(contentsOf: root.appendingPathComponent("world/level.dat"), encoding: .utf8)) ?? "", "old world", "the world from before the upgrade is back")
+    equal(c.shelved.count, 1, "the upgraded server is on the Shelf")
+    equal(Backups.list(c.profile, in: Backups.shelf(c.profile)).count, 1, "its archive is in the Shelf folder")
+    said = nil
+    do { try await c.resumeShelved(c.shelved[0]) } catch { said = error.localizedDescription }
+    check(said == nil, "bringing it back works too: \(said ?? "")")
+    equal((try? String(contentsOf: root.appendingPathComponent("world/level.dat"), encoding: .utf8)) ?? "", "upgraded world", "the upgraded world is back")
+
+    section("Upgrade rollback (K1023 second review): a Shelf that can't be used refuses before the server is stopped")
+    write("a made-up note", top.appendingPathComponent("notes.txt"))
+    let before = c.activeUpgrade
+    said = nil
+    do { try await c.rollBackUpgrade() } catch { said = error.localizedDescription }
+    check(said?.contains("wasn't stopped") == true && said?.contains("(notes.txt)") == true, "it refuses before the stop, naming what's in the way: \(said ?? "it didn't fail")")
+    check(c.activeUpgrade == before && c.activeUpgrade != nil, "the upgrade is still waiting for a decision")
+    equal((try? String(contentsOf: root.appendingPathComponent("world/level.dat"), encoding: .utf8)) ?? "", "upgraded world", "and the world is unchanged")
+    equal(c.shelved.count, 0, "nothing went on the Shelf")
 }
 
 /// Live, on the stand-in server from `backupPauseLifecycle`, with saving and clones working as they do in the app.
@@ -277,10 +394,28 @@ import Foundation
     c.profile.backup.smart.targets = targetsBefore
     check(message?.contains("Not enough room") == true, "the smart target is refused for room, counting the own folder: \(message ?? "it didn't fail")")
     equal(FileOps.children(smart).flatMap { FileOps.children($0) }.filter { $0.lastPathComponent.hasSuffix(".tar.gz") }.count, smartBefore, "nothing was written there")
+    check(FileOps.children(smart).isEmpty, "not even the server's folder or its claim file: \(FileOps.children(smart).map(\.lastPathComponent))")
     check(!sinceLines(start).contains { $0.contains("automatic saving is now disabled") }, "saving was never paused")
     check(noClone(), "no clone was left")
     try? FileManager.default.removeItem(at: own)
     try? FileManager.default.removeItem(at: smart)
+
+    section("Backup order (K1023 second review): a smart target inside a world container refuses with nothing written there")
+    let container = root.appendingPathComponent("worlds/made-up-smart", isDirectory: true)
+    try? FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+    c.profile.backup.smart.targets = [container.path]
+    DiskGuard.standIn = { _ in roomy }
+    start = c.console.count
+    message = await failing()
+    DiskGuard.standIn = nil
+    c.profile.backup.smart.targets = targetsBefore
+    check(message?.contains("inside worlds") == true, "it refuses, naming the folder that holds it: \(message ?? "it didn't fail")")
+    check(FileOps.children(container).isEmpty, "no server folder or claim file was made there: \(FileOps.children(container).map(\.lastPathComponent))")
+    check(!sinceLines(start).contains { $0.contains("automatic saving is now disabled") }, "saving was never paused")
+    check(noClone(), "no clone was left")
+    check(FileOps.exists(root.appendingPathComponent("worlds/arena/level.dat")), "the world is untouched")
+    try? FileManager.default.removeItem(at: container)
+    equal(Backups.listAll(c.profile).count, kept, "no backup was made")
 
     section("Clone drift (K1023 review): the drift walk after a backup stops when the clone disk runs short")
     let walk = root.deletingLastPathComponent().appendingPathComponent("made-up-drift-clone", isDirectory: true)

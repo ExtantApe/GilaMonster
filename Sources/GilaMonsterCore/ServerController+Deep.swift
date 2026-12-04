@@ -17,6 +17,7 @@ extension ServerController {
     /// on the way down and the previewed text could be out of date. Choices made in the preview carry over.
     public func applyRename(_ previewed: RenamePlan, rebuild: (@MainActor () -> RenamePlan)? = nil, restart: Bool = true, afterwards: (@MainActor () throws -> Void)? = nil) async throws {
         let wasRunning = state == .running
+        if !isTrialCopy, hasWorld, let why = backupPlaceRefusal(Backups.destination(profile)) { throw AppError(why + " Nothing was renamed, and the server wasn't stopped.") }
         try beginBusy("Renaming")
         defer { endBusy() }
         try await stopAndWait("to rename a player or world")
@@ -860,6 +861,7 @@ extension ServerController {
     public func mergePlayers(_ plan: MergePlan) async throws {
         // Before the server is stopped or anything is made, so a refused merge costs nothing.
         if let why = PlayerMerge.refusal(plan, paths: paths) { throw AppError(why) }
+        if hasWorld, let why = backupPlaceRefusal(Backups.destination(profile)) { throw AppError(why + " Nothing was merged, and the server wasn't stopped.") }
         let wasRunning = state == .running
         try beginBusy("Merging players")
         defer { endBusy() }

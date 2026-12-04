@@ -2225,6 +2225,7 @@ public final class ServerController: Identifiable {
             }
         }
         var capPlans: [String: (plan: BackupCaps.Plan, cap: DriveCap, folders: [URL])] = [:]
+        var claimTarget: URL?
         func capChecked(_ t: SmartBackup.Target) -> SmartBackup.Target {
             guard t.usable else { return t }
             let folder = URL(fileURLWithPath: t.path, isDirectory: true)
@@ -2260,7 +2261,8 @@ public final class ServerController: Identifiable {
                 dropIssue("wrapper:backup-target-passed-over")
             }
             into = URL(fileURLWithPath: chosen.path, isDirectory: true)
-            if chosen.path != Backups.destination(profile).path { try Backups.claim(into!, for: profile.id) }
+            // Claimed only once the place checks below pass, so a refused backup writes nothing there (K1023 review).
+            if chosen.path != Backups.destination(profile).path { claimTarget = into }
         } else {
             let own = capChecked(SmartBackup.Target(path: (into ?? Backups.destination(profile)).path, usable: true, reason: "Ready."))
             if !own.usable {
@@ -2279,6 +2281,8 @@ public final class ServerController: Identifiable {
         if let why = Backups.preflight(writeTo, needed: sourceBytes, freed: chosenCap?.plan.remove.reduce(Int64(0)) { $0 + $1.size } ?? 0) {
             throw AppError(why)
         }
+        // Claimed only now, so a refused backup has written nothing in the smart target (K1023 review).
+        if let claimTarget { try Backups.claim(claimTarget, for: profile.id) }
         var cloneWatch: CloneSpaceWatch?
         var cloneStarted: Date?
         if state == .running, let server = process {
@@ -2677,6 +2681,12 @@ public final class ServerController: Identifiable {
     private func saveShelved() { try? JSONStore.save(shelved, to: paths.shelved) }
 
     /// Stops the server if it's running, for actions that need it down.
+    /// Why a backup of the whole server into `folder` would be refused for where the folder sits, or nil. Asked before
+    /// the server is stopped for work that makes such a backup, so a refusal leaves it running (K1023 review).
+    func backupPlaceRefusal(_ folder: URL) -> String? {
+        Backups.nestedDestinationRefusal(Backups.items(paths.root, scope: .everything), root: paths.root, destination: folder)
+    }
+
     func stopAndWait(_ what: String) async throws {
         if state == .running || state == .starting { stop(by: .app(what)) }
         // A wait for another backup tool's copy has its own limit; the 3 minutes count from the stop being sent.
@@ -2707,12 +2717,19 @@ public final class ServerController: Identifiable {
             throw AppError("The restore point \(upgrade.backupFile) wasn't found in \(folder.path). If it's on an external drive, check it's connected. Nothing was changed.")
         }
         try await Backups.verify(record, in: folder, expectingWorlds: upgrade.worlds)
+        let shelfFolder = Backups.shelf(profile)
+        // Checked before the stop, so a Shelf that can't be used leaves the server as it was (K1023 review).
+        if let why = backupPlaceRefusal(shelfFolder) { throw AppError(why + " Nothing was rolled back, and the server wasn't stopped.") }
         try await stopAndWait("to roll back an upgrade")
         setActivity("Moving the upgraded server to the Shelf…")
         defer { setActivity(nil) }
-        let shelfFolder = Backups.shelf(profile)
-        let shelfRecord = try await Backups.create(profile, root: paths.root, trigger: "shelved", scope: .everything, into: shelfFolder)
-        try await Backups.verify(shelfRecord, in: shelfFolder, expectingWorlds: Backups.worldFolders(paths.root))
+        let shelfRecord: BackupRecord
+        do {
+            shelfRecord = try await Backups.create(profile, root: paths.root, trigger: "shelved", scope: .everything, into: shelfFolder)
+            try await Backups.verify(shelfRecord, in: shelfFolder, expectingWorlds: Backups.worldFolders(paths.root))
+        } catch {
+            throw AppError("Nothing was rolled back: the upgraded server couldn't be put on the Shelf. The server is stopped; start it again when you're ready. \(error.localizedDescription)")
+        }
 
         setActivity("Restoring the server from before the upgrade…")
         let current = profile.software
@@ -2743,6 +2760,7 @@ public final class ServerController: Identifiable {
             throw AppError("That shelved upgrade's file is missing from \(folder.path).")
         }
         try await Backups.verify(record, in: folder, expectingWorlds: [])
+        if let why = backupPlaceRefusal(Backups.destination(profile)) { throw AppError(why + " Nothing was changed, and the server wasn't stopped.") }
         try await stopAndWait("to bring back a shelved upgrade")
         let before = profile.software
         let worlds = Backups.worldFolders(paths.root)
