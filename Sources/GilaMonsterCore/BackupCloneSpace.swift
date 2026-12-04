@@ -6,9 +6,11 @@ import Foundation
 /// A clone costs almost nothing when it's made, because it shares its blocks with the live files. It grows only as the
 /// running server rewrites files the clone still holds the old blocks of, and while the clone is alive the archive is
 /// written too. Until K1023 only the backup drive's free space was watched, so this disk could fill unseen. Now the
-/// disk holding the clone is checked when the clone is made and every couple of seconds while it's copied and archived.
-/// If it falls under `DiskGuard.minimumFree`, or its free space can't be read, the backup stops, the clone is removed
-/// and no backup is made. It fails closed, and once tripped it stays tripped.
+/// disk holding the clone is checked when the clone is made, between items while the worlds are copied, and every
+/// couple of seconds while the archive is written. If it falls under `DiskGuard.minimumFree`, or its free space can't
+/// be read, the backup stops, the clone is removed and no backup is made. After the archive is done the clone stays
+/// alive while its drift is measured (up to `CloneDivergence.timeBudget`), and the same check stops that walk early,
+/// so the clone goes at once. It fails closed, and once tripped it stays tripped.
 public final class CloneSpaceWatch: @unchecked Sendable {
     public let folder: URL
     private let space: (URL) -> (free: Int64?, capacity: Int64?)

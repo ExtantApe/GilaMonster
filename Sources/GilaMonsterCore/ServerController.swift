@@ -2207,8 +2207,13 @@ public final class ServerController: Identifiable {
         sweepLeftoverPartials()
         // Sized once, here, and handed to create, which no longer walks the clone again (K1023). A backup folder inside
         // the server folder isn't counted, as it isn't archived.
-        let sourceItems = Backups.withoutDestination(Backups.items(paths.root, scope: effectiveScope), root: paths.root, destination: Backups.destination(profile))
-        let sourceBytes = sourceItems.reduce(Int64(0)) { $0 + FileOps.directorySize(paths.root.appendingPathComponent($1).resolvingSymlinksInPath()) }
+        let scopeItems = Backups.items(paths.root, scope: effectiveScope)
+        func sized(for destination: URL) -> Int64 {
+            Backups.withoutDestination(scopeItems, root: paths.root, destination: destination)
+                .reduce(Int64(0)) { $0 + FileOps.directorySize(paths.root.appendingPathComponent($1).resolvingSymlinksInPath()) }
+        }
+        // Sized for the server's own folder to choose where to go, then again for the place chosen (K1023 review).
+        var sourceBytes = sized(for: Backups.destination(profile))
         let everything = Backups.listAll(profile)
         let estimate = BackupCaps.estimate(records: everything, scope: effectiveScope, sourceBytes: sourceBytes)
         // The drive-only rule (D250, 2026-11-21): the destination's drive or nothing. No other drive, and never the Mac's disk.
@@ -2265,6 +2270,11 @@ public final class ServerController: Identifiable {
         }
         let writeTo = into ?? Backups.destination(profile)
         let chosenCap = capPlans[writeTo.path]
+        // A backup folder inside a server item that holds more than backups is refused before anything is cloned or
+        // paused, so the item is never dropped from the backup or copied into itself (K1023 review).
+        if let why = Backups.nestedDestinationRefusal(scopeItems, root: paths.root, destination: writeTo) { throw AppError(why) }
+        // What the clone and the archive leave out is what writeTo holds, so that's what's counted.
+        if writeTo.standardizedFileURL.path != Backups.destination(profile).standardizedFileURL.path { sourceBytes = sized(for: writeTo) }
         // The cheap checks create makes, made now too. What the cap's plan will remove counts as room.
         if let why = Backups.preflight(writeTo, needed: sourceBytes, freed: chosenCap?.plan.remove.reduce(Int64(0)) { $0 + $1.size } ?? 0) {
             throw AppError(why)
@@ -2400,7 +2410,9 @@ public final class ServerController: Identifiable {
     func logCloneDivergence(_ clone: URL, since: Date, watch: CloneSpaceWatch?) async {
         let live = paths.root
         let quit = BackupClones.stopCheck(since: BackupClones.stopCount)
-        let result = await Task.detached(priority: .utility) { CloneDivergence.measure(clone: clone, live: live, since: since, stopIf: quit) }.value
+        // The clone stays alive while it's measured, so a disk running short stops the walk too (K1023 review).
+        let stop: @Sendable () -> String? = { quit() ?? watch?.check() }
+        let result = await Task.detached(priority: .utility) { CloneDivergence.measure(clone: clone, live: live, since: since, stopIf: stop) }.value
         let said = CloneDivergence.line(result, freeBefore: watch?.freeAtStart, freeAfter: watch?.freeNow())
         appendWrapper(said.text, level: said.warn ? .warn : .info)
     }
