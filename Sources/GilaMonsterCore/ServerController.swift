@@ -2750,7 +2750,7 @@ public final class ServerController: Identifiable {
 
         setActivity("Restoring the server from before the upgrade…")
         let current = profile.software
-        try await afterStop("Nothing was rolled back: the restore point couldn't be put back. A copy of the upgraded server is in the Shelf folder as \(shelfRecord.fileName).") {
+        try await afterStop("The rollback didn't finish: the restore point couldn't be put back. A copy of the upgraded server is in the Shelf folder as \(shelfRecord.fileName).") {
             try await Backups.restore(record, profile: profile, root: paths.root, from: folder)
         }
         if current.jarName != upgrade.from.jarName, let jar = FileOps.child(current.jarName, of: paths.root) {
