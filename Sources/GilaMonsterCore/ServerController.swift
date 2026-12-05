@@ -2194,6 +2194,8 @@ public final class ServerController: Identifiable {
         let effectiveScope = scope ?? profile.backup.scope
         var hold: SavingHold?
         var clone: URL?
+        // BlueMap's map folders the clone left out of the live files (K1023 part F).
+        var cloneLeftOut: [String] = []
         var notes: [String] = []
         // Before anything that can throw, so every way out removes the clone and turns saving back on.
         defer {
@@ -2208,8 +2210,9 @@ public final class ServerController: Identifiable {
         // Sized once, here, and handed to create, which no longer walks the clone again (K1023). A backup folder inside
         // the server folder isn't counted, as it isn't archived.
         let scopeItems = Backups.items(paths.root, scope: effectiveScope)
+        // BlueMap's drawn maps, when the switch is on, aren't counted either (K1023 part F).
         func sized(for destination: URL) -> Int64 {
-            Backups.withoutDestination(scopeItems, root: paths.root, destination: destination)
+            Backups.archived(Backups.withoutDestination(scopeItems, root: paths.root, destination: destination), profile: profile, root: paths.root).items
                 .reduce(Int64(0)) { $0 + FileOps.directorySize(paths.root.appendingPathComponent($1).resolvingSymlinksInPath()) }
         }
         // Sized for the server's own folder to choose where to go, then again for the place chosen (K1023 review).
@@ -2289,6 +2292,7 @@ public final class ServerController: Identifiable {
             // The slow looking is done before saving is paused.
             var prepared = await prepareClone(scope: effectiveScope, destination: writeTo)
             clone = prepared.clone?.folder
+            cloneLeftOut = prepared.clone?.mapTilesLeftOut ?? []
             // K1023: the Mac's disk holding the clone is watched from now until the archive is done. Checked once
             // before saving is paused, so a disk already short refuses with the server untouched.
             if let folder = prepared.clone?.folder {
@@ -2373,8 +2377,10 @@ public final class ServerController: Identifiable {
         let stopIf: (@Sendable () -> String?)? = cloneWatch == nil ? capWatch : { [capWatch, cloneWatch] in capWatch?() ?? cloneWatch?.check() }
         var record: BackupRecord
         do {
+            // A clone already left BlueMap's maps out when the switch is on, so create records what it left out.
             record = try await Backups.create(profile, root: clone ?? paths.root, trigger: trigger, scope: scope, into: into, alsoStopIf: stopIf, expected: expectedSize,
-                                              note: notes.isEmpty ? nil : notes.joined(separator: " "), needed: sourceBytes)
+                                              note: notes.isEmpty ? nil : notes.joined(separator: " "), needed: sourceBytes,
+                                              mapTiles: clone == nil ? .asSet : .leftOutByClone(cloneLeftOut))
         } catch {
             // The clone's disk ran short while tar ran: said as that, and the clone goes with the defer.
             if let why = cloneWatch?.tripped { throw heldStopError(CloneStop.diskLow(why)) }
@@ -2787,7 +2793,8 @@ public final class ServerController: Identifiable {
         defer { setActivity(nil) }
         let shelfRecord: BackupRecord
         do {
-            shelfRecord = try await Backups.create(profile, root: paths.root, trigger: "shelved", scope: .everything, into: shelfFolder)
+            // The Shelf's copy may be the only one of the upgraded server, so it keeps BlueMap's maps whatever the switch says.
+            shelfRecord = try await Backups.create(profile, root: paths.root, trigger: "shelved", scope: .everything, into: shelfFolder, mapTiles: .keep)
             try await Backups.verify(shelfRecord, in: shelfFolder, expectingWorlds: Backups.worldFolders(paths.root))
         } catch {
             throw AppError("Nothing was rolled back: the upgraded server couldn't be put on the Shelf. The server is stopped; start it again when you're ready. \(error.localizedDescription)")

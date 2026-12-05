@@ -191,6 +191,18 @@ import Foundation
         check(pauseLine != nil, "the log says how long saving was paused: \(c.console.suffix(8).map(\.text))")
         if let pauseLine { print("    \(pauseLine.text)") }
 
+        section("BlueMap maps switch (K1023 part F): a running server's backup, made from a clone, leaves out only the maps")
+        c.profile.backup.leavesOutMapTiles = true
+        let tileBefore = try? String(contentsOf: root.appendingPathComponent("bluemap/web/maps/world/tiles/0/x0/z0.png"), encoding: .utf8)
+        let noMaps = try await c.backupNow(trigger: "manual", scope: .everything)
+        c.profile.backup.leavesOutMapTiles = false
+        let gotNoMaps = await archive(noMaps)
+        check(!gotNoMaps.contains { $0.hasPrefix("bluemap/web/maps") }, "nothing under bluemap/web/maps is in it: \(gotNoMaps.filter { $0.hasPrefix("bluemap") }.sorted())")
+        check(gotNoMaps.contains("bluemap/late-save-on.txt") && gotNoMaps.contains("worlds/arena/level.dat") && gotNoMaps.contains("plugins/MadeUpArena/maps/one/level.dat"), "everything beside the maps is, including a plugin folder named maps")
+        equal(noMaps.mapTilesLeftOut ?? [], ["bluemap/web/maps"], "the record names the folder left out")
+        equal(try? String(contentsOf: root.appendingPathComponent("bluemap/web/maps/world/tiles/0/x0/z0.png"), encoding: .utf8), tileBefore, "the live tile is untouched")
+        check(FileOps.children(clones).allSatisfy { !BackupClones.isCloneName($0.lastPathComponent) && !$0.lastPathComponent.hasSuffix(".gilamonster-clone") }, "the clone and its mark are gone")
+
         section("Backup pause (K923): saving someone else turned off stays off")
         start = c.console.count
         c.send("save-off")

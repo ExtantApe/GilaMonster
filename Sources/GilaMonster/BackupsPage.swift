@@ -32,13 +32,20 @@ struct BackupsPage: View {
         .confirmationDialog("Restore this backup?", isPresented: restoreShown, presenting: restoring) { record in
             Button("Restore") { server.attempt { try await server.restoreBackup(record) } }
         } message: { record in
-            Text("\(record.scope == .everything ? "The whole server returns to this state, and anything added since is removed." : "The items in this backup replace the current ones.") A safety copy of the current state is saved and pinned first.\n\nMade \(record.date.formatted()) on \(record.software).")
+            Text("\(record.scope == .everything ? "The whole server returns to this state, and anything added since is removed." : "The items in this backup replace the current ones.") A safety copy of the current state is saved and pinned first.\(record.mapTilesLeftOut == nil ? "" : " This backup left out BlueMap's drawn maps, so the maps on the server now are kept, and BlueMap has to draw the map again.")\n\nMade \(record.date.formatted()) on \(record.software).")
         }
         .confirmationDialog("Delete this backup?", isPresented: deleteShown, presenting: deleting) { record in
             Button("Delete", role: .destructive) { server.attempt { try server.deleteBackup(record) } }
         } message: { record in
             Text("\(record.fileName) will be permanently deleted. This can't be undone.")
         }
+    }
+
+    /// What the BlueMap switch does, said where it's set (K1023 part F).
+    private var mapTilesHint: String {
+        let base = "Off keeps everything. On leaves out \(Backups.mapTileFolders.joined(separator: ", ")), where BlueMap keeps the maps it has drawn. Its settings and the rest of the server are still backed up. After a restore from one of these backups, the map has to be drawn again from the world, which can take hours on a big world. The maps already on the server are kept in place, so until it's redrawn, parts may show the world as it was before the restore."
+        let found = Backups.mapTileFolders.contains { FileOps.isDirectory(server.paths.root.appendingPathComponent($0)) }
+        return found ? base : base + " This server has no BlueMap maps there now, so it makes no difference yet."
     }
 
     private var restoreShown: Binding<Bool> {
@@ -96,6 +103,9 @@ struct BackupsPage: View {
             }
             if server.profile.backup.scope == .everything {
                 Hint("Restoring puts the server back exactly as it was, ready to start, even without internet: jar, libraries, plugins, worlds, settings and logs. Anything added since is removed.")
+                Toggle("Leave BlueMap's drawn maps out of backups", isOn: $server.profile.backup.leavesOutMapTiles)
+                    .accessibilityHint("Off by default. When on, backups are smaller, and after a restore the map has to be drawn again.")
+                Hint(mapTilesHint)
             }
             Toggle("Keep a spread: everything recent, then one a day, then one a week", isOn: $server.profile.backup.smart.tiered)
             if server.profile.backup.smart.tiered {
@@ -307,6 +317,9 @@ private struct BackupRow: View {
                     Text(record.date.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(Theme.ink)
                     if record.pinned { Badge(text: "Pinned", tone: .info, icon: "pin.fill") }
                     if let warning = record.warning { Badge(text: "Note", tone: .warning).helped(warning) }
+                    if record.mapTilesLeftOut != nil {
+                        Badge(text: "Map left out", tone: .info, icon: "map").helped("BlueMap's drawn maps were left out of this backup. A whole-folder restore keeps the maps on the server, and BlueMap has to draw the map again.")
+                    }
                 }
                 Hint("\(Format.bytes(record.size)) · \(record.scope.title) · \(record.software) · \(triggerTitle)")
                 if let location = record.location {
