@@ -201,6 +201,14 @@ public struct BackupConfig: Codable, Equatable, Sendable {
     public var driveMissingSince: Date?
     /// When the destination's drive was last seen connected.
     public var driveLastSeen: Date?
+    /// Leave BlueMap's drawn maps out of whole-folder backups (K1023 part F, 2026-12-04). Nil, the default, keeps
+    /// them, so a server set up before the switch and its profile file stay as they were.
+    public var mapTilesSetting: Bool?
+    /// The switch as the app shows it. Off is stored as nil, so turning it off leaves the profile file as it was.
+    public var leavesOutMapTiles: Bool {
+        get { mapTilesSetting ?? false }
+        set { mapTilesSetting = newValue ? true : nil }
+    }
     public var smart: SmartBackupConfig {
         get { smartSettings ?? SmartBackupConfig.legacy }
         set { smartSettings = newValue }

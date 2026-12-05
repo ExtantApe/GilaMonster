@@ -256,6 +256,8 @@ extension ServerController {
         var what = "a backup"
         /// The watch on the Mac's disk holding the clone (K1023). A backup sets it; a test copy leaves it nil.
         var spaceWatch: CloneSpaceWatch?
+        /// BlueMap's map folders this clone left out, because the server's switch is on (K1023 part F).
+        var mapTilesLeftOut: [String] = []
 
         /// Quit, then the clone's disk watch: the `stopIf` every copy of this clone uses.
         func stops(_ quit: @escaping @Sendable () -> String?) -> @Sendable () -> String? {
@@ -297,7 +299,9 @@ extension ServerController {
     func prepareClone(scope: BackupScope, destination: URL? = nil) async -> (clone: ClonePlan?, whyNot: String?) {
         // A backup folder inside the server folder stays out of the clone, as it stays out of the archive (K1023).
         let all = Backups.items(paths.root, scope: scope)
-        let items = destination.map { Backups.withoutDestination(all, root: paths.root, destination: $0) } ?? all
+        let whole = destination.map { Backups.withoutDestination(all, root: paths.root, destination: $0) } ?? all
+        // BlueMap's drawn maps stay out of the clone too when the switch is on, as they stay out of the archive.
+        let (items, mapTilesLeftOut) = Backups.archived(whole, profile: profile, root: paths.root)
         guard !items.isEmpty else { return (nil, "there's nothing to copy") }
         // The place and the name are BackupClones', so the launch sweep (K799) knows a clone left behind when it sees one.
         let clones = BackupClones.folder(besideServer: paths.root)
@@ -311,7 +315,9 @@ extension ServerController {
         do { try FileOps.ensureDir(folder) } catch { return (nil, "the clone folder couldn't be made") }
         // The mark beside it is what lets the launch sweep remove it if this backup is cut short. Without it, no clone.
         guard BackupClones.mark(folder) else { Self.removeClone(folder); return (nil, "the clone's mark couldn't be written") }
-        return (ClonePlan(folder: folder, plan: plan, stops: stops), nil)
+        var made = ClonePlan(folder: folder, plan: plan, stops: stops)
+        made.mapTilesLeftOut = mapTilesLeftOut
+        return (made, nil)
     }
 
     /// How long cp gets to stop after it's asked at the pause limit, before it's killed. Changed only by the checks.

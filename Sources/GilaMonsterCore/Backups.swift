@@ -17,6 +17,19 @@ public struct BackupRecord: Codable, Identifiable, Equatable, Sendable {
     public var launch: LaunchConfig?
     /// The folder it was found in. Set when listing, so a backup on another drive is opened, pinned or deleted there.
     public var location: String?
+    /// BlueMap's map folders this backup left out because the server's switch was on (K1023 part F). Nil in every
+    /// backup that holds them, including all made before the switch. A whole-folder restore keeps the server's own.
+    public var mapTilesLeftOut: [String]?
+}
+
+/// What a backup does with BlueMap's drawn maps (K1023 part F).
+public enum MapTilesChoice: Sendable, Equatable {
+    /// Follow the server's switch.
+    case asSet
+    /// Keep them whatever the switch says, as the Shelf does: its copy may be the only one left.
+    case keep
+    /// The archive is made from a clone that already left these out of the live files.
+    case leftOutByClone([String])
 }
 
 public enum Backups {
@@ -126,6 +139,47 @@ public enum Backups {
     static func withoutDestination(_ items: [String], root: URL, destination: URL) -> [String] {
         let place = destinationPlace(items, root: root, destination: destination)
         return items.filter { !place.leftOut.contains($0) }
+    }
+
+    // MARK: BlueMap's drawn maps (K1023 part F)
+
+    /// The folders the map switch can leave out: BlueMap's drawn maps at its default place. Its settings
+    /// (`plugins/BlueMap`) and the web app's own files beside the maps are always backed up. A map kept somewhere else
+    /// isn't looked for, so it's backed up as usual.
+    public static let mapTileFolders = ["bluemap/web/maps"]
+
+    /// The map folders to leave out of `items`: none unless `on`, and only a folder under one of the items, which is
+    /// a real folder all the way down (no links) with nothing in it that looks like a world. Anything unsure is kept.
+    static func mapTilesToLeaveOut(_ root: URL, items: [String], on: Bool) -> [String] {
+        guard on else { return [] }
+        return mapTileFolders.filter { path in
+            guard let first = path.split(separator: "/").first, items.contains(String(first)) else { return false }
+            return TrialCopyPlan.whyKept(root, path) == nil
+        }
+    }
+
+    /// `items` with the folders in `skips` taken out: an item holding one is listed a level at a time, so everything
+    /// beside it still goes in. Paths only, so nothing in the server folder is touched. A folder that can't be listed
+    /// is kept whole, and its skip is dropped from `leftOut`, which says only what really stays out.
+    static func expanded(_ items: [String], leavingOut skips: [String], root: URL) -> (items: [String], leftOut: [String]) {
+        guard !skips.isEmpty else { return (items, []) }
+        var out: [String] = []
+        var reached = Set<String>()
+        func add(_ path: String) {
+            if skips.contains(path) { reached.insert(path); return }
+            guard skips.contains(where: { $0.hasPrefix(path + "/") }) else { out.append(path); return }
+            guard DrillCopies.kind(root.appendingPathComponent(path)) == S_IFDIR,
+                  let names = try? FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(path).path)
+            else { out.append(path); return }
+            for name in names.sorted() { add(path + "/" + name) }
+        }
+        for item in items { add(item) }
+        return (out, skips.filter { reached.contains($0) })
+    }
+
+    /// What a backup of `items` archives once the map switch is applied, and which map folders it leaves out.
+    static func archived(_ items: [String], profile: ServerProfile, root: URL) -> (items: [String], leftOut: [String]) {
+        expanded(items, leavingOut: mapTilesToLeaveOut(root, items: items, on: profile.backup.leavesOutMapTiles), root: root)
     }
 
     /// Why a backup into `destination` must not start, or nil. It refuses when the folder sits inside a server item
@@ -423,13 +477,22 @@ public enum Backups {
 
     public static func create(_ profile: ServerProfile, root: URL, trigger: String, scope: BackupScope? = nil, into folder: URL? = nil,
                               alsoStopIf: (@Sendable () -> String?)? = nil, expected: Int64 = 0, note: String? = nil,
-                              needed knownNeeded: Int64? = nil) async throws -> BackupRecord {
+                              needed knownNeeded: Int64? = nil, mapTiles: MapTilesChoice = .asSet) async throws -> BackupRecord {
         let scope = scope ?? profile.backup.scope
         let dest = folder ?? destination(profile)
         let all = items(root, scope: scope)
         // A backup folder inside a server item that holds more than backups is refused, never dropped or copied into itself.
         if let why = nestedDestinationRefusal(all, root: root, destination: dest) { throw AppError(why) }
-        let items = withoutDestination(all, root: root, destination: dest)
+        let whole = withoutDestination(all, root: root, destination: dest)
+        // BlueMap's drawn maps, when the server's switch is on (K1023 part F). Worked out here from the paths, so the
+        // rule holds whoever calls; the live files are only read.
+        let mapTilesLeftOut: [String]
+        let items: [String]
+        switch mapTiles {
+        case .asSet: (items, mapTilesLeftOut) = archived(whole, profile: profile, root: root)
+        case .keep: (items, mapTilesLeftOut) = (whole, [])
+        case .leftOutByClone(let paths): (items, mapTilesLeftOut) = (whole, paths.filter { mapTileFolders.contains($0) })
+        }
         guard !items.isEmpty else {
             throw AppError(scope == .worlds ? "There's no world to back up yet. Start the server once first." : "There's nothing to back up yet.")
         }
@@ -492,7 +555,7 @@ public enum Backups {
         let record = BackupRecord(
             fileName: archive.lastPathComponent, date: date, size: FileOps.size(archive), scope: scope, trigger: trigger,
             software: profile.software.label, mcVersion: profile.software.mcVersion, serverName: profile.name, warning: warning,
-            softwareState: profile.software, launch: profile.launch)
+            softwareState: profile.software, launch: profile.launch, mapTilesLeftOut: mapTilesLeftOut.isEmpty ? nil : mapTilesLeftOut)
         try JSONStore.save(record, to: sidecar(for: archive))
         return record
     }
@@ -959,6 +1022,38 @@ public enum Backups {
         }))
     }
 
+    /// The map folders a whole-folder restore of `record` keeps from the server: those the record says it left out,
+    /// limited to the ones the switch can leave out, so an edited sidecar can't name anything else.
+    static func keptMapFolders(_ record: BackupRecord) -> [String] {
+        guard record.scope == .everything else { return [] }
+        return mapTileFolders.filter { (record.mapTilesLeftOut ?? []).contains($0) }
+    }
+
+    /// True when `path` under `base`, and every folder above it there, is a real folder (not a link or a file).
+    static func realFolders(_ path: String, under base: URL) -> Bool {
+        var url = base
+        for part in path.split(separator: "/") {
+            url.appendPathComponent(String(part))
+            guard DrillCopies.kind(url) == S_IFDIR else { return false }
+        }
+        return true
+    }
+
+    /// True when every folder above `path` under `base` is a real folder or not there yet, so moving something to
+    /// `path` stays inside `base` and replaces nothing.
+    static func roomFor(_ path: String, under base: URL) -> Bool {
+        var url = base
+        for part in path.split(separator: "/").dropLast() {
+            url.appendPathComponent(String(part))
+            switch DrillCopies.kind(url) {
+            case nil: return true
+            case S_IFDIR: continue
+            default: return false
+            }
+        }
+        return true
+    }
+
     /// Replaces the items in a backup with their saved copies. The server must be stopped. Returns the top-level
     /// items the archive had that were kept as they are, because they now hold only backups.
     @discardableResult
@@ -1016,6 +1111,19 @@ public enum Backups {
                 }
                 moved.append((item, target, saved))
                 try FileOps.move(item, to: target)
+            }
+            // A backup that left BlueMap's drawn maps out has none to put back, so the server's own maps are kept where
+            // they were, and BlueMap draws what's missing or changed (K1023 part F). Only a name the switch can leave
+            // out is honoured, never one an edited sidecar adds, and nothing restored is ever replaced.
+            if record.scope == .everything {
+                for path in keptMapFolders(record) {
+                    let saved = replaced.appendingPathComponent(path)
+                    let target = root.appendingPathComponent(path)
+                    guard realFolders(path, under: replaced), DrillCopies.kind(target) == nil, roomFor(path, under: root) else { continue }
+                    try FileOps.moveNew(saved, to: target)
+                    // Undone first, so the folder goes back inside its saved parent before that parent moves back.
+                    moved.append((target, saved, target))
+                }
             }
         } catch {
             // Put back whatever already moved, so a failed restore changes nothing. If a step can't be undone, say so

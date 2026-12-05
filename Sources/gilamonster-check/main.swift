@@ -349,6 +349,7 @@ if CommandLine.arguments.contains("--backup-pause") {
     await backupCloneSpaceChecks()
     await savePauseLockChecks()
     await trialCopyChecks()
+    await mapTileChecks()
     if let jdk = await JavaManager.discover().first(where: { FileManager.default.isExecutableFile(atPath: URL(fileURLWithPath: $0.path).deletingLastPathComponent().appendingPathComponent("javac").path) }) {
         let jar = folder("pause-jar").appendingPathComponent("standin.jar")
         do { try await buildStandIn(jdk: jdk, into: jar) } catch { failures.append("stand-in: \(error)") }
@@ -5149,6 +5150,7 @@ func makePack(_ name: String, _ files: [String: String], inside: String? = nil) 
     await backupCloneSpaceChecks()
     await savePauseLockChecks()
     await trialCopyChecks()
+    await mapTileChecks()
     drillCopyChecks()
     quitReasonChecks()
     await sessionAccessChecks()
