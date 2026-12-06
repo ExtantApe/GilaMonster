@@ -177,6 +177,11 @@ if let flag = CommandLine.arguments.firstIndex(of: "--demo-invites"), flag + 1 <
 
 let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("gilamonster-check-\(UUID().uuidString)", isDirectory: true)
 try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+// Line by line, so a crash doesn't take the last lines of output with it (K980: a crash log ended sections early).
+setvbuf(stdout, nil, _IOLBF, 0)
+// A rebuild during the run makes Keychain checks fail, so the run notes its own file now and checks it at the end,
+// and the Keychain never shows a password window to this run (K980).
+ProgramFile.begin()
 // Every PrivacyKey made in this run uses a stand-in vault, so the login Keychain is never touched. The real helper
 // program gets a throwaway keychain file instead (see KeyVaultChecks.swift).
 PrivacyKey.defaultVault = { CheckVault.shared }
@@ -302,6 +307,7 @@ if CommandLine.arguments.contains("--connections") {
     await trialCopyChecks()
     drillCopyChecks()
     quitReasonChecks()
+    programFileChecks()
     await sessionAccessChecks()
     await keychainWaitChecks()
     bannerRowChecks()
@@ -329,6 +335,7 @@ if CommandLine.arguments.contains("--connections") {
     exemptionRuleChecks()
     await lockExemptionAudit()
     scratchDefaultsChecks()
+    programFileUnchangedCheck()
     // --live: also asks this Mac's own playit agent, read-only, and prints only health and summaries.
     if CommandLine.arguments.contains("--live") {
         section("Connections: this Mac's real agents (read-only)")
@@ -400,6 +407,7 @@ if CommandLine.arguments.contains("--with-ports") {
     loopbackOnlyAudit()
     try? await Task.sleep(for: .seconds(1))
     scratchDefaultsChecks()
+    programFileUnchangedCheck()
     ProcessWatch.shared.killLeftovers()
     cleanUpScratch()
     print("\n\(passed) passed, \(failures.count) failed")
@@ -5153,6 +5161,7 @@ func makePack(_ name: String, _ files: [String: String], inside: String? = nil) 
     await mapTileChecks()
     drillCopyChecks()
     quitReasonChecks()
+    programFileChecks()
     await sessionAccessChecks()
     await keychainWaitChecks()
     bannerRowChecks()
@@ -6481,6 +6490,7 @@ await standInOnRealPortChecks()
 exemptionRuleChecks()
 await lockExemptionAudit()
 scratchDefaultsChecks()
+programFileUnchangedCheck()
 cleanUpScratch()
 printPortSkips()
 print("\n\(passed) passed, \(failures.count) failed")

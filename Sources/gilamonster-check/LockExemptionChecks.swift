@@ -302,6 +302,13 @@ enum ExemptionAudit {
         jvm.tool == "java" && !jvm.arguments.dropFirst().isEmpty && jvm.arguments.dropFirst().allSatisfy { ["-version", "--version", "-fullversion", "-XshowSettings:properties"].contains($0) }
     }
 
+    /// Server JVMs the watch saw, and launches it should have seen as one. Only a launch that ran java counts: the
+    /// snapshot check launches /usr/bin/true, which is never a JVM, and in `--connections` it was the only launch,
+    /// so the audit failed every time (K980).
+    static func serverSightings(launches: [SeenJVM], jvms: [SeenJVM]) -> (seen: Int, launched: Int) {
+        (jvms.filter { $0.tool == "java" && !isVersionProbe($0) }.count, launches.filter { $0.tool == "java" }.count)
+    }
+
     /// What breaks the exemption, in plain words. Empty means the run kept to it.
     static func problems(jvms: [SeenJVM], listeners: [SeenListener], scratch: String, limitMB: Int = exemptHeapMB) -> [String] {
         var out: [String] = []
@@ -394,6 +401,14 @@ func adoptStandInPorts() {
     check(bound("::").count == 1 && bound("192.168.1.20").count == 1 && bound("").count == 1, "and so is one on every IPv6 interface, on a network address, or on an address that can't be read")
     check(CheckMode.needsLock(["--with-ports"]) && CheckMode.needsLock(["--real-paper", "--i-accept-the-minecraft-eula"]) && CheckMode.needsLock(["--sandbox"]), "port and real-server runs are marked as needing the lock")
     check(!CheckMode.needsLock([]) && !CheckMode.needsLock(["--connections"]) && !CheckMode.needsLock(["--live"]), "the default suite and --connections aren't")
+    // What the audit expects the watch to have seen (K980).
+    let trueLaunch = SeenJVM(pid: 0, path: "/usr/bin/true", arguments: ["java", "-Xmx64m"], directory: home)
+    let javaLaunch = SeenJVM(pid: 0, path: "/made-up/jdk/bin/java", arguments: ["java", "-Xmx64m", "-jar", "standin.jar"], directory: home)
+    let probe = SeenJVM(pid: 7, path: "/made-up/jdk/bin/java", arguments: ["java", "-version"], directory: home)
+    let server = SeenJVM(pid: 8, path: "/made-up/jdk/bin/java", arguments: ["java", "-Xmx64m", "-jar", "standin.jar"], directory: home)
+    check(ExemptionAudit.serverSightings(launches: [trueLaunch], jvms: [probe]) == (0, 0), "a launch of a program that isn't java isn't looked for among the JVMs")
+    check(ExemptionAudit.serverSightings(launches: [javaLaunch], jvms: [probe]) == (0, 1), "a java launch with only a version probe seen is a server the watch missed")
+    check(ExemptionAudit.serverSightings(launches: [javaLaunch, trueLaunch], jvms: [probe, server]) == (1, 1), "and one seen running counts")
 
     // Made-up ports: a claim is seen only while another process holds it.
     let claims = folder("claims-\(UUID().uuidString)")
@@ -437,8 +452,8 @@ func adoptStandInPorts() {
     equal(listeners.map { "\($0.program) pid \($0.pid) port \($0.port)" }, [], "nothing this run started listened on a TCP port")
     equal(launchProblems, [], "every server launch asked for \(exemptHeapMB) MB or less, in the scratch folder")
     equal(problems, [], "every JVM seen running kept to \(exemptHeapMB) MB and the scratch folder")
-    let servers = jvms.filter { $0.tool == "java" && !ExemptionAudit.isVersionProbe($0) }
-    check(launches.isEmpty || !servers.isEmpty, "the watch saw the servers the launcher started (\(servers.count) seen, \(launches.count) launched)")
+    let servers = ExemptionAudit.serverSightings(launches: launches, jvms: jvms)
+    check(servers.launched == 0 || servers.seen > 0, "the watch saw the servers the launcher started (\(servers.seen) seen, \(servers.launched) java launches)")
     // The evidence, for whoever reads the run.
     var heaps: [String: Int] = [:]
     for jvm in jvms where !ExemptionAudit.isVersionProbe(jvm) {
