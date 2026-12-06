@@ -44,6 +44,9 @@ public final class ServerController: Identifiable {
     // What a connection check found belongs to the state it was run in. A start or stop clears it, so the
     // Overview's Needs you never repeats an old answer; the connections card checks again.
     public private(set) var state: ServerState = .stopped { didSet { if state != oldValue { connectionProblems = [] } } }
+    /// For offline checks only: puts a made-up server that never started in a state, so a refusal that depends on it
+    /// can be tested without a server process. Internal, so the app can't reach it.
+    func setStateForChecks(_ s: ServerState) { state = s }
     public private(set) var startedAt: Date?
     public private(set) var players: Set<String> = []
     /// Who is connected, from the server's own login and disconnect lines. Plugins that hide or rewrite the join

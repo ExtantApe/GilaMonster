@@ -46,7 +46,8 @@ import Security
 
     section("Console tiers: aliases in commands.yml")
     let block = "settings:\n  x: 1\naliases:\n  icanhasbukkit:\n  - version $1-\n  tps:\n  - stop\n  halt: [ \"minecraft:stop\" ]\n  greet: say hello\ncommand-block-overrides: []\n"
-    let parsed = ConsoleTiers.parseAliases(block)
+    check(ConsoleTiers.parseAliases(block) != nil, "the usual commands.yml shape is read")
+    let parsed = ConsoleTiers.parseAliases(block) ?? [:]
     equal(parsed["icanhasbukkit"], ["version $1-"], "a block list is read")
     equal(parsed["halt"], ["minecraft:stop"], "an inline list is read, quotes taken off")
     equal(parsed["greet"], ["say hello"], "a single value is read")
@@ -61,6 +62,37 @@ import Security
     equal(ConsoleTiers.aliases(root: aliasRoot), .known([:]), "no commands.yml: no aliases")
     try? Data([0x61, 0x6C, 0x69, 0x61, 0x73, 0x65, 0x73, 0x3A, 0x0A, 0xFF, 0xFE, 0x0A]).write(to: aliasRoot.appendingPathComponent("commands.yml"))
     equal(ConsoleTiers.aliases(root: aliasRoot), .unreadable, "a commands.yml that isn't UTF-8 is unreadable")
+
+    section("Console tiers: alias shapes and chains (F6)")
+    for (text, label) in [("aliases: {halt: [stop]}\n", "a flow mapping on the aliases line"),
+                          ("aliases:\n  halt: {run: stop}\n", "a flow mapping as a value"),
+                          ("aliases:\n  halt: [[stop]]\n", "a list inside an inline list"),
+                          ("aliases:\n  halt: &x\n  - stop\n", "an anchor"),
+                          ("aliases:\n  halt: *x\n", "an alias reference"),
+                          ("aliases:\n  halt: !!seq\n", "a tag"),
+                          ("aliases:\n  halt: |\n    stop\n", "a block scalar"),
+                          ("aliases:\n  halt:\n  - say hi\n    stop\n", "an item carried onto the next line"),
+                          ("aliases:\n  ? halt\n  : [stop]\n", "a complex key"),
+                          ("aliases:\n  halt:\n  - *x\n", "an alias reference as an item")] {
+        check(ConsoleTiers.parseAliases(text) == nil, "unreadable, so nothing runs: \(label)")
+    }
+    equal(ConsoleTiers.parseAliases("aliases: {}\nother: 1\n"), [:], "aliases: {} reads as no aliases")
+    equal(ConsoleTiers.parseAliases("aliases: # none yet\n"), [:], "and so does an empty section with a comment")
+    write("aliases: {halt: [stop]}\n", aliasRoot.appendingPathComponent("commands.yml"))
+    equal(ConsoleTiers.aliases(root: aliasRoot), .unreadable, "a commands.yml with a flow-style aliases section is unreadable")
+    check(ConsoleTiers.aliasProblem("halt", tier: .askFirst, aliases: ConsoleTiers.aliases(root: aliasRoot)) != nil, "so an ask-first halt isn't sent")
+    let chain = ConsoleTiers.Aliases.known(["halt": ["pause now"], "pause": ["shutdown"], "shutdown": ["minecraft:stop"]])
+    check(ConsoleTiers.aliasProblem("halt", tier: .askFirst, aliases: chain)?.contains("stop or restart") == true, "an alias of an alias of stop is refused (nested)")
+    let loop = ConsoleTiers.Aliases.known(["ping": ["pong"], "pong": ["ping", "say hi"]])
+    check(ConsoleTiers.aliasProblem("ping", tier: .askFirst, aliases: loop) == nil, "aliases that call each other are followed once each and end")
+    func chainOf(_ n: Int) -> ConsoleTiers.Aliases {
+        var map: [String: [String]] = [:]
+        for i in 0..<n { map["a\(i)"] = [i == n - 1 ? "say done" : "a\(i + 1)"] }
+        return .known(map)
+    }
+    check(ConsoleTiers.aliasProblem("a0", tier: .askFirst, aliases: chainOf(ConsoleTiers.maxAliasDepth)) == nil, "a chain \(ConsoleTiers.maxAliasDepth) aliases long that ends in something else is allowed")
+    check(ConsoleTiers.aliasProblem("a0", tier: .askFirst, aliases: chainOf(ConsoleTiers.maxAliasDepth + 1))?.contains("levels deep") == true, "one longer is refused")
+    try? FileManager.default.removeItem(at: aliasRoot.appendingPathComponent("commands.yml"))
 
     section("Console tiers: the seal (C1)")
     let sealFile = folder("console-seal-2").appendingPathComponent("session-access.json")
@@ -106,6 +138,34 @@ import Security
     let reencoded = (try? JSONEncoder().encode(legacy ?? SessionAccessSettings())).flatMap { String(data: $0, encoding: .utf8) } ?? ""
     check(!reencoded.contains("\"commands\""), "the old key isn't written back")
 
+    section("Console tiers: From the old list only from a file GilaMonster can vouch for (F5)")
+    let oldList = folder("console-old-list").appendingPathComponent("session-access.json")
+    write(#"{"enabled":false,"commands":["whitelist reload","save-all"],"waitingToMove":["op MadeUpKid"]}"#, oldList)
+    equal(SessionAccess.loadSettings(from: oldList).waitingToMove, ["whitelist reload"], "an unsealed file keeps only its old single list waiting, never a planted waitingToMove")
+    var moving = SessionAccessSettings(); moving.waitingToMove = ["whitelist reload"]
+    try? SessionAccess.saveSettings(moving, to: oldList)
+    equal(SessionAccess.loadSettings(from: oldList).waitingToMove, ["whitelist reload"], "a sealed file's waiting entries are shown")
+    write(((try? String(contentsOf: oldList, encoding: .utf8)) ?? "").replacingOccurrences(of: "whitelist reload", with: "op MadeUpKid"), oldList)
+    equal(SessionAccess.loadSettings(from: oldList).waitingToMove, [], "a file changed outside GilaMonster shows nothing under From the old list")
+    try? SessionAccess.saveSettings(moving, to: oldList)
+    SettingsSeal.useKey(nil)
+    equal(SessionAccess.loadSettings(from: oldList).waitingToMove, [], "and without the key, nothing either")
+    SettingsSeal.useKey(Data(repeating: 7, count: 32))
+
+    section("Console tiers: a copied-back sealed file (F4, a known limit)")
+    let current = folder("console-copied-back").appendingPathComponent("session-access.json")
+    var older = SessionAccessSettings(); older.enabled = true; older.askFirst = ["whitelist reload"]
+    try? SessionAccess.saveSettings(older, to: current)
+    let saved = try? Data(contentsOf: current)
+    older.enabled = false; older.askFirst = []
+    try? SessionAccess.saveSettings(older, to: current)
+    check(!SessionAccess.loadSettings(from: current).enabled, "the owner turned access off and cleared the list")
+    try? saved?.write(to: current)
+    let back = SessionAccess.loadChecked(from: current)
+    // There's no counter, so an earlier sealed file still passes. The README says so; this pins it, so a change is seen.
+    check(back.settings.enabled && back.settings.askFirst == ["whitelist reload"] && back.notice == nil,
+          "an earlier file GilaMonster sealed, copied back, still passes as it was (known limit, in the README)")
+
     section("Console tiers: the record of calls (M5)")
     let logDir = folder("console-log")
     let log = logDir.appendingPathComponent("calls.jsonl")
@@ -142,6 +202,22 @@ import Security
     for n in 0..<40 { try? SessionAccess.appendStrict(entry(now, n), to: capped, cap: 3000) }
     let cappedSize = ((try? FileManager.default.attributesOfItem(atPath: capped.path))?[.size] as? NSNumber)?.intValue ?? 0
     check(cappedSize <= 3000, "writing past the cap trims as it goes (\(cappedSize) bytes)")
+
+    // F9: a small record still keeps only 90 days, trimmed at least once a day while calls come in.
+    SessionAccess.resetTrimDates()
+    let quiet = logDir.appendingPathComponent("quiet.jsonl")
+    SessionAccess.noteTrimmed(quiet, at: Date())
+    try? SessionAccess.appendStrict(entry(now.addingTimeInterval(-120 * 86_400), 0), to: quiet, cap: SessionAccess.logCap)
+    try? SessionAccess.appendStrict(entry(now, 1), to: quiet, cap: SessionAccess.logCap)
+    equal(SessionAccess.recentLog(10, from: quiet).map(\.note), ["entry 1", "entry 0"], "within a day of the last trim, nothing is trimmed on append")
+    SessionAccess.noteTrimmed(quiet, at: Date().addingTimeInterval(-86_401))
+    try? SessionAccess.appendStrict(entry(now, 2), to: quiet, cap: SessionAccess.logCap)
+    equal(SessionAccess.recentLog(10, from: quiet).map(\.note), ["entry 2", "entry 1"], "a day on, the next call trims entries older than 90 days from a small record")
+    check(!SessionAccess.trimDue(quiet, at: Date()), "and the next trim waits another day")
+    try? SessionAccess.appendStrict(entry(now.addingTimeInterval(-120 * 86_400), 3), to: quiet, cap: SessionAccess.logCap)
+    SessionAccess.trimRecords(quiet)
+    equal(SessionAccess.recentLog(10, from: quiet).map(\.note), ["entry 2", "entry 1"], "the trim GilaMonster runs at launch drops them too")
+    SessionAccess.resetTrimDates()
 
     SessionAccess.resetRefusalWindow()
     let refusalLog = logDir.appendingPathComponent("refused.jsonl")
@@ -235,6 +311,23 @@ import Security
           "the refusals are gathered into one summary: \(service.refusedSummary ?? "none")")
     service.refusedTimer?.cancel()
 
+    // F7: a steady trickle of refusals can't hold the summary back, and only a few names are shown.
+    service.refusedTimer = nil
+    service.dismissRefusedSummary()
+    service.refusedSummaryDelay = 3600
+    service.noteRefused("Made-up Caller 0")
+    let firstTimer = service.refusedTimer
+    for n in 1...7 { for _ in 0...n { service.noteRefused("Made-up Caller \(n)") } }
+    check(firstTimer != nil && service.refusedTimer == firstTimer, "later refusals join the batch without starting its timer again")
+    service.flushRefused()
+    let summary = service.refusedSummary ?? ""
+    check(summary.contains("Made-up Caller 7") && summary.contains("Made-up Caller 3") && !summary.contains("Made-up Caller 2")
+          && !summary.contains("Made-up Caller 0"), "the \(SessionAccessService.refusedNamesShown) callers refused most are named: \(summary)")
+    check(summary.contains("and 3 other caller names"), "and the rest are counted")
+    check(service.refusedTimer == nil, "the batch ends with the summary, so the next refusal starts a new one")
+    service.dismissRefusedSummary()
+    service.refusedSummaryDelay = 20
+
     service.onAsk = { a in asked.append(a); service.resolve(a.id, allow: false) }
     reset()
     r = await ask()
@@ -250,6 +343,22 @@ import Security
     service.askTimes = Array(repeating: service.clock(), count: SessionAccessService.askBudget)
     r = await ask()
     check(error(r).contains("\(SessionAccessService.askBudget) times in the last hour") && asked.count == askedBefore + 1, "past the hourly budget, nobody is asked: \(error(r))")
+
+    // F8: asks waiting at once, in total and per caller name.
+    reset()
+    func waitingAsk(_ who: String) -> SessionApproval {
+        SessionApproval(id: UUID(), caller: who, action: .runCommand, server: "Made-up Console", recipe: nil, asked: Date(), deadline: Date().addingTimeInterval(60))
+    }
+    service.waiting = [waitingAsk("Made-up Session")]
+    r = await ask("whitelist reload")
+    check(error(r).contains("already waiting for the owner") && error(r).contains("Made-up Session") && asked.count == askedBefore + 1,
+          "a second ask from a caller name that already has one waiting isn't shown: \(error(r))")
+    service.waiting = (0..<SessionAccessService.maxWaiting).map { waitingAsk("Made-up Other \($0)") }
+    r = await ask("whitelist reload")
+    check(error(r).contains("\(SessionAccessService.maxWaiting) requests are already waiting") && asked.count == askedBefore + 1,
+          "with \(SessionAccessService.maxWaiting) asks waiting, the next isn't shown, whatever name it gives: \(error(r))")
+    service.waiting = []
+    check(service.askTimes.isEmpty, "a refused ask doesn't use up the hourly budget")
 
     reset()
     try? server.setChildrenMayPlay(false)
@@ -307,6 +416,75 @@ import Security
     service.onAsk = nil
     reset()
 
+    section("Console tiers: save-all during a backup, and an alias added while an ask waits")
+    // The made-up server never starts; it's only marked running, so nothing could reach a server process.
+    server.setStateForChecks(.running)
+    func commandsSent() -> Int { server.console.filter { $0.origin == .command }.count }
+    let sentBefore = commandsSent()
+    let backupJob = UUID()
+    Backups.inFlight.with { $0[backupJob] = Backups.Job(process: nil, partial: folder("console-backup").appendingPathComponent("x.part"), server: "Made-up Console", started: Date(), expected: 1) }
+    r = await call("run", ["command": "save-all"])
+    check(error(r).contains("A backup is being written") && commandsSent() == sentBefore, "save-all isn't sent while a backup is being written: \(error(r))")
+    r = await call("run", ["command": "welcomewagon reload"])
+    check(error(r).contains("A backup is being written") && commandsSent() == sentBefore, "nor is the other reversible command")
+    Backups.inFlight.with { $0[backupJob] = nil }
+    service.runTimes.removeAll()
+    let commandsYml = root.appendingPathComponent("commands.yml")
+    service.onAsk = { a in asked.append(a); write("aliases:\n  say:\n  - minecraft:stop\n", commandsYml); service.resolve(a.id, allow: true) }
+    reset()
+    r = await ask()
+    check(error(r).contains("stop or restart") && commandsSent() == sentBefore, "an alias written into commands.yml while the ask waited is caught after Allow: \(error(r))")
+    write("aliases: {say: [minecraft:stop]}\n", commandsYml)
+    service.onAsk = { a in asked.append(a); service.resolve(a.id, allow: true) }
+    reset()
+    r = await ask()
+    check(error(r).contains("couldn't be read") && commandsSent() == sentBefore, "and a commands.yml in a shape GilaMonster can't read sends nothing: \(error(r))")
+    try? FileManager.default.removeItem(at: commandsYml)
+    service.onAsk = nil
+    server.setStateForChecks(.stopped)
+    reset()
+
+    section("Console tiers: Turn Off without the settings key (F11) and the menu's switch (F12)")
+    final class Count: @unchecked Sendable { let lock = NSLock(); var n = 0; func add() { lock.lock(); n += 1; lock.unlock() }; var value: Int { lock.lock(); defer { lock.unlock() }; return n } }
+    let rereads = Count()
+    SettingsSeal.onNoKey = { rereads.add() }
+    let offFile = folder("console-turn-off").appendingPathComponent("session-access.json")
+    var onWithList = SessionAccessSettings(); onWithList.enabled = true; onWithList.askFirst = ["whitelist reload"]
+    try? SessionAccess.saveSettings(onWithList, to: offFile)
+    SettingsSeal.dismissNotices()
+    SettingsSeal.useKey(nil)
+    service.turnOff(settingsFile: offFile)
+    check(!FileOps.exists(offFile), "with no key to save it as off, Turn Off removes the settings file, so access stays off after a relaunch")
+    check(service.sealNotices.contains { $0.contains("removed the settings file") && $0.contains("ask-first list") }, "and tells the owner the list went with it: \(service.sealNotices)")
+    equal(rereads.value, 1, "the failed save asks the app to read the key again")
+    var noKeyAgain = false
+    do { try SessionAccess.saveSettings(onWithList, to: offFile) } catch { noKeyAgain = true }
+    check(noKeyAgain && rereads.value == 1, "while that read is under way, another failed save doesn't start a second one")
+    SettingsSeal.rereadDone()
+    try? SessionAccess.saveSettings(onWithList, to: offFile)
+    equal(rereads.value, 2, "once it's done, the next failed save asks again")
+    SettingsSeal.rereadDone()
+    SettingsSeal.onNoKey = nil
+    SettingsSeal.useKey(Data(repeating: 7, count: 32))
+    SettingsSeal.dismissNotices()
+    service.refreshSealNotices()
+    check(!SessionAccess.loadSettings(from: offFile).enabled, "and with the key back, the missing file reads as off")
+
+    let menuService = SessionAccessService()
+    menuService.keychainWait = KeychainWait()
+    menuService.tokenReader = { _ in .denied }
+    menuService.logFile = folder("console-menu-log").appendingPathComponent("calls.jsonl")
+    let menuSocket = "/private/tmp/lj-ct-menu-\(getpid()).sock"
+    defer { unlink(menuSocket) }
+    var switchOn = SessionAccessSettings(); switchOn.enabled = true
+    await menuService.apply(switchOn, path: menuSocket)
+    check(menuService.switchedOn && !menuService.isListening, "switched on but not listening (the token was refused), the menu still has the switch as on")
+    menuService.turnOff(settingsFile: folder("console-menu").appendingPathComponent("session-access.json"))
+    check(!menuService.switchedOn, "Turn Off sets it off")
+    let appModel = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("GilaMonster/AppModel.swift"), encoding: .utf8)) ?? ""
+    check(appModel.contains("SessionAccessService.shared.switchedOn ||"), "the menu bar shows Turn Off whenever the switch is on (source check)")
+
     section("Console tiers: the socket (L1, M4)")
     let socketPath = "/private/tmp/lj-ct-\(getpid()).sock"
     defer { unlink(socketPath) }
@@ -336,8 +514,14 @@ import Security
     check(busy.contains("busy") && busy.contains("\"ok\":false"), "the next one hears GilaMonster is busy: \(busy)")
     close(extra)
     for fd in held { close(fd) }
+    check(slow.loopsRunning == 1, "one accept loop runs while listening")
     slow.stop()
     check(!FileOps.exists(URL(fileURLWithPath: socketPath)), "stopping removes the socket")
+    await checkUntil(5, "and its accept loop ends (F10)") { slow.loopsRunning == 0 }
+    // F10: an accept that fails for a moment doesn't end the loop; only a closed socket does.
+    for code in [EINTR, ECONNABORTED, EAGAIN, EPROTO] { equal(SessionSocket.acceptFailure(code), .again, "accept error \(code) is tried again at once") }
+    for code in [EMFILE, ENFILE, ENOBUFS, ENOMEM] { equal(SessionSocket.acceptFailure(code), .pause, "accept error \(code) (out of descriptors or memory) is tried again after a pause") }
+    for code in [EBADF, EINVAL, ENOTSOCK] { equal(SessionSocket.acceptFailure(code), .end, "accept error \(code) (the socket is gone) ends the loop") }
     // A socket left by a crash: bound, then closed without unlinking.
     let stale = socket(AF_UNIX, SOCK_STREAM, 0)
     var address = sockaddr_un()

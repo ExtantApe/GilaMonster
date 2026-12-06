@@ -251,11 +251,28 @@ final class AppModel {
         if !AdvisorTrial.isOn {
             // After the window is up, so a Keychain prompt can't hold up the launch. The settings key comes first: until
             // it's read, the settings and children marks count as off and on (K1024).
+            // A save that fails for want of the key asks for it again (F11): once it's in hand, the settings are
+            // read again and followed.
+            SettingsSeal.onNoKey = {
+                Task.detached(priority: .userInitiated) {
+                    let got = SettingsSeal.readKey(create: true)
+                    SettingsSeal.rereadDone()
+                    guard got else { return }
+                    await MainActor.run {
+                        Task {
+                            await SessionAccessService.shared.apply(SessionAccess.loadSettings())
+                            SessionAccessService.shared.refreshSealNotices()
+                        }
+                    }
+                }
+            }
             Task {
                 _ = await Task.detached(priority: .userInitiated) { SettingsSeal.readKey(create: true) }.value
                 await SessionAccessService.shared.apply(SessionAccess.loadSettings())
                 SessionAccessService.shared.refreshSealNotices()
             }
+            // Entries older than 90 days go at launch, as well as daily while calls come in (F9).
+            Task.detached(priority: .utility) { SessionAccess.trimRecords() }
         }
         if !AdvisorTrial.isOn { Alerts.ask() }
         if checkAppUpdates, !AdvisorTrial.isOn { Task { await lookForAppUpdate() } }
@@ -1082,7 +1099,8 @@ struct StatusMenu: View {
             Button("Requests Waiting for You (\(SessionAccessService.shared.waiting.count))…") { SessionAskWindow.shared.show(activate: true) }
             Divider()
         }
-        if SessionAccessService.shared.isListening || SessionAccessService.shared.waitingForKeychain {
+        // Whenever the switch is on, even if the connection couldn't open (F12).
+        if SessionAccessService.shared.switchedOn || SessionAccessService.shared.isListening || SessionAccessService.shared.waitingForKeychain {
             Button("Turn Off Session Access") { SessionAccessService.shared.turnOff() }
                 .help("Closes the connection, says no to every waiting ask and ends every allow. Turn it back on in Settings.")
             Divider()

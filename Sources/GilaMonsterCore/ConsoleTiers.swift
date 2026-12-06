@@ -115,18 +115,21 @@ public enum ConsoleTiers {
         case unreadable
     }
 
-    /// Reads the `aliases:` section of a server's `commands.yml`. No file means no aliases. Aliases a plugin
-    /// registers in its own plugin.yml aren't read here; the README says so.
+    /// Reads the `aliases:` section of a server's `commands.yml`. No file means no aliases. A file that can't be read,
+    /// or whose aliases are written in a shape the reader below doesn't know, is unreadable, so nothing runs on that
+    /// server. Aliases a plugin registers in its own plugin.yml aren't read here; the README says so.
     public static func aliases(root: URL) -> Aliases {
         let file = root.appendingPathComponent("commands.yml")
         guard FileManager.default.fileExists(atPath: file.path) else { return .known([:]) }
-        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return .unreadable }
-        return .known(parseAliases(text))
+        guard let text = try? String(contentsOf: file, encoding: .utf8), let map = parseAliases(text) else { return .unreadable }
+        return .known(map)
     }
 
-    /// A small reader for the one shape commands.yml uses: `aliases:` at the top, each alias a key under it, and its
-    /// commands as `- item` lines or an inline `[a, b]` list.
-    static func parseAliases(_ text: String) -> [String: [String]] {
+    /// A small reader for the shape commands.yml uses: `aliases:` at the top, each alias a key under it, and its
+    /// commands as `- item` lines, an inline `[a, b]` list or a single value. Anything else in the aliases section (a
+    /// flow mapping like `aliases: {halt: [stop]}`, anchors, tags, block scalars, a list split over lines) gives nil,
+    /// so the caller fails closed instead of reading it as no aliases.
+    static func parseAliases(_ text: String) -> [String: [String]]? {
         var out: [String: [String]] = [:]
         var inside = false, current: String?
         func unquote(_ s: Substring) -> String {
@@ -134,46 +137,88 @@ public enum ConsoleTiers {
             if t.count >= 2, let f = t.first, (f == "\"" || f == "'"), t.last == f { t = String(t.dropFirst().dropLast()) }
             return t
         }
+        /// Starts a YAML value this reader doesn't follow.
+        func unknownShape(_ value: String) -> Bool {
+            guard let f = value.first else { return false }
+            return "{[&*!|>?%@`".contains(f)
+        }
+        /// An inline `[a, b]` list's items, or nil when one of them is itself a list or mapping.
+        func inlineList(_ value: String) -> [String]? {
+            let items = value.dropFirst().dropLast().split(separator: ",").map(unquote).filter { !$0.isEmpty }
+            return items.contains(where: unknownShape) ? nil : items
+        }
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = rawLine.replacingOccurrences(of: "\r", with: "")
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
             let indent = line.prefix { $0 == " " || $0 == "\t" }.count
             if indent == 0 {
-                inside = trimmed.hasPrefix("aliases:")
                 current = nil
+                inside = false
+                guard trimmed.hasPrefix("aliases:") else { continue }
+                var rest = trimmed.dropFirst("aliases:".count).trimmingCharacters(in: .whitespaces)
+                if let hash = rest.range(of: " #") { rest = rest[..<hash.lowerBound].trimmingCharacters(in: .whitespaces) }
+                if rest.hasPrefix("#") { rest = "" }
+                if rest.isEmpty { inside = true } else if rest != "{}" { return nil }
                 continue
             }
             guard inside else { continue }
             if trimmed.hasPrefix("- ") || trimmed == "-" {
-                if let current { out[current, default: []].append(unquote(trimmed.dropFirst())) }
+                let item = unquote(trimmed.dropFirst())
+                if unknownShape(item) { return nil }
+                if let current { out[current, default: []].append(item) }
             } else if let colon = trimmed.firstIndex(of: ":") {
                 let key = unquote(trimmed[..<colon]).lowercased()
+                if unknownShape(key) { return nil }
                 current = key
                 out[key, default: []] += []
                 let rest = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 if rest.hasPrefix("["), rest.hasSuffix("]") {
-                    out[key, default: []] += rest.dropFirst().dropLast().split(separator: ",").map(unquote).filter { !$0.isEmpty }
+                    guard let items = inlineList(rest) else { return nil }
+                    out[key, default: []] += items
+                } else if unknownShape(rest) {
+                    return nil
                 } else if !rest.isEmpty {
                     out[key, default: []].append(unquote(Substring(rest)))
                 }
+            } else {
+                // A value carried onto the next line, or something else this reader doesn't follow.
+                return nil
             }
         }
         return out
     }
 
+    /// How many aliases deep a command is followed before GilaMonster gives up and refuses it.
+    static let maxAliasDepth = 8
+
     /// Why this command can't run on a server with these aliases, or nil. A fixed command whose root is an alias isn't
-    /// the command the owner's set names, so it's refused. An ask-first command whose alias runs stop or restart is
-    /// refused too. When commands.yml can't be read, nothing runs.
+    /// the command the owner's set names, so it's refused. An ask-first command is followed through every alias it
+    /// leads to (an alias of an alias included), and refused when any of them runs stop or restart, or when the chain
+    /// goes deeper than `maxAliasDepth`. When commands.yml can't be read, nothing runs.
     public static func aliasProblem(_ command: String, tier: ConsoleTier, aliases: Aliases) -> String? {
         guard case let .known(map) = aliases else { return "This server's commands.yml couldn't be read, so GilaMonster can't tell what a command really runs. Nothing was sent." }
-        guard let expansions = map[root(command)] else { return nil }
+        let first = root(command)
+        guard map[first] != nil else { return nil }
         switch tier {
         case .read, .reversible:
-            return "This server's commands.yml makes \(root(command)) an alias, so it may not be the command GilaMonster allows. Nothing was sent."
+            return "This server's commands.yml makes \(first) an alias, so it may not be the command GilaMonster allows. Nothing was sent."
         case .askFirst:
-            if expansions.contains(where: isPower) { return "This server's commands.yml makes \(root(command)) stop or restart the server, so it can't run here. Nothing was sent." }
-            return nil
+            var seen: Set<String> = [first]
+            var level: [String] = [first]
+            for _ in 0..<maxAliasDepth {
+                var next: [String] = []
+                for name in level {
+                    for expansion in map[name] ?? [] {
+                        if isPower(expansion) { return "This server's commands.yml makes \(first) stop or restart the server, so it can't run here. Nothing was sent." }
+                        let r = root(expansion)
+                        if map[r] != nil, seen.insert(r).inserted { next.append(r) }
+                    }
+                }
+                if next.isEmpty { return nil }
+                level = next
+            }
+            return "This server's commands.yml makes \(first) an alias more than \(maxAliasDepth) levels deep, so GilaMonster can't tell what it runs. Nothing was sent."
         }
     }
 

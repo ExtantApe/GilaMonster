@@ -275,10 +275,14 @@ letter or an invisible character can't pass for a listed command. Line breaks, a
 Commands with slots like `{player}` aren't offered here.
 
 Anything else is refused and recorded: a command on no list, extra words after a listed command, a second command,
-unknown calls, a wrong token. A refused command is never turned into an ask. Once a batch of refusals settles,
-GilaMonster shows one notice saying how many it refused and who asked. If a server's `commands.yml` makes a listed
-command an alias, it isn't sent, and if that file can't be read, nothing is sent to that server. Aliases a plugin makes
-in its own files aren't read.
+unknown calls, a wrong token. A refused command is never turned into an ask. 20 seconds after the first refusal of a
+batch, GilaMonster shows one notice saying how many it refused and who asked, naming the 5 callers refused most and
+counting the rest. If a server's `commands.yml` makes a read or save command an alias, it isn't sent. An ask-first
+command is followed through its aliases, an alias of an alias included, and isn't sent if any of them stops or restarts
+the server or the chain goes more than 8 deep. It's checked again after you press Allow. GilaMonster reads the usual
+shape of that file: each alias as a key under `aliases:`, with a list or a single command. If the file can't be read,
+or its aliases section uses any other YAML shape (`{...}` on one line, anchors, block text), nothing is sent to that
+server. Aliases a plugin makes in its own files aren't read.
 
 What comes back from a command is cut down to the lines that look like that command's own reply: the player count from
 `list` with the names replaced by a count, the numbers from `tps`, the two save lines from `save-all`. An ask-first
@@ -290,17 +294,23 @@ Each window says "Run a command on Made-up Server", the command in a fixed-width
 calling itself “Server lead”". It has **Allow**, **Deny**, **Need More Time** and **Deny and Turn Off**. The Mac
 notification for a command has no buttons and doesn't show the command: it only says to open GilaMonster's window.
 After you say no to a command, the same command on the same server isn't asked again for 10 minutes. Sessions can ask
-you at most 20 times an hour, and send at most 30 commands a minute. When an Allow comes in, the server, the list and
+you at most 20 times an hour, with at most 5 asks waiting at once and one per caller name, and send at most 30
+commands a minute. A caller's name is whatever the session says it is, so the hourly limit covers every session together.
+When an Allow comes in, the server, the list and
 the switch are checked again, so a command taken off the list, a server that stopped, or access turned off while you
 were deciding means nothing is sent. The 2 minutes keep counting while the Mac sleeps, changing the Mac's clock doesn't
 stretch them, and an ask that ran out during sleep can't be allowed from a window left on screen.
 
-**Turn Off Session Access** is in the menu bar leaf and in Settings. It closes the connection, says no to every waiting
-ask, ends today's allows and refuses anything not yet sent. Turning it back on is in Settings only.
+**Turn Off Session Access** is in the menu bar leaf whenever the switch is on, even if the connection couldn't open,
+and in Settings. It closes the connection, says no to every waiting ask, ends today's allows and refuses anything not
+yet sent. Turning it back on is in Settings only. If GilaMonster doesn't have its settings key from the Keychain at that
+moment, it can't save the switch as off, so it removes the settings file instead and tells you. Access stays off after
+a relaunch, and the ask-first list goes with the file, so you add those commands again.
 
 Every call is recorded with who said they were calling and when, and a command a session runs shows in the console
 too. The record is written and flushed to disk before a command is sent, and if it can't be written, the command isn't
-sent. It keeps 90 days and is capped at about 2 MB. Refusals go in a file of their own, at most 30 a minute, with a note
+sent. Entries older than 90 days are removed at launch, on Turn Off, and at least once a day while calls come in, so
+an older entry can stay until the next of those. The record is capped at about 2 MB. Refusals go in a file of their own, at most 30 a minute, with a note
 of how many more there were. Both files are private to your macOS account (0600), and they keep only the first word of
 a refused command, so a name typed into one doesn't end up in the record.
 
@@ -313,11 +323,17 @@ GilaMonster is busy. If another copy of GilaMonster is already answering, a seco
 The settings and each server's children mark are sealed with a key GilaMonster keeps in your login Keychain. If a
 sealed file was changed outside GilaMonster, or has no seal, GilaMonster reads it on the safe side: session access off,
 the ask-first list set aside, children may play, no standing permission. It tells you in Settings and under the menu bar
-leaf. The ask-first list is checked again on every load, so a hand-edited entry Settings would refuse is left out. The
-tiers rely on this seal and on the sessions' own sandbox: a program that can read your Keychain could also make a valid
-seal. Settings saved by GilaMonster 0.7.0 or earlier have no seal, so after the update session access starts off, any
+leaf. The ask-first list is checked again on every load, so a hand-edited entry Settings would refuse is left out.
+
+The seal has limits, so the tiers rely on it and on the sessions' own sandbox together. A program running as your macOS
+account that can read your Keychain, or add or replace an item in it, can make a valid seal: it could put its own key
+under GilaMonster's item name before GilaMonster makes one, or delete the item and add its own, and GilaMonster can't
+tell who made the item. A settings file GilaMonster sealed earlier also still passes if it's copied back over a newer
+one, since there's no counter, so an old ask-first list or an old switch setting can come back that way. Settings saved by GilaMonster 0.7.0 or earlier have no seal, so after the update session access starts off, any
 cleared children mark reads as on, and you turn them back in Settings. Commands from the old single list wait under
-**From the old list** and don't run until you move each to Ask first or remove it.
+**From the old list** and don't run until you move each to Ask first or remove it. That list is only read from a file
+with no seal, from the old single list. A file changed outside GilaMonster, or read without the key, shows nothing
+there.
 
 The client is inside the app:
 

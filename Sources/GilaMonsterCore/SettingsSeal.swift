@@ -9,8 +9,13 @@ import Security
 // item only GilaMonster reads without asking. A file whose seal is missing or wrong is read as the safe side: session
 // access off, its ask-first list empty, children may play, no standing permission. The owner is told.
 //
-// This is one layer. A program that can drive the owner's Keychain, or GilaMonster itself, isn't stopped by it, so the
-// README says the tiers rely on this plus the sessions' own sandbox.
+// This is one layer, and the README says what it doesn't stop (F3, F4):
+// - A program running as this account that can add or replace a Keychain item can plant a key it knows, before
+//   GilaMonster makes its own or by deleting and re-adding the item, and then seal files of its own. `readKey` takes
+//   any 32-byte item under this name; it can't tell who made it.
+// - A file GilaMonster sealed earlier still passes when it's copied back. There's no counter.
+// - GilaMonster itself, or anything that can drive it, isn't stopped either.
+// So the tiers rely on this plus the sessions' own sandbox.
 
 public enum SettingsSeal {
     public static let keychainService = "GilaMonster settings seal"
@@ -20,6 +25,24 @@ public enum SettingsSeal {
     nonisolated(unsafe) private static var key: SymmetricKey?
     nonisolated(unsafe) private static var noticeSet: [String] = []
     nonisolated(unsafe) private static var attempted = false
+    nonisolated(unsafe) private static var rereading = false
+
+    /// Set by the app: starts another read of the key, off the main thread, and calls `rereadDone` when it ends. Called
+    /// when a save fails for want of the key, so one dismissed password window or locked Keychain at launch doesn't
+    /// leave every later save failing (F11). Never more than one read at a time.
+    nonisolated(unsafe) public static var onNoKey: (@Sendable () -> Void)?
+
+    /// Asks the app to read the key again, unless a read is already under way.
+    static func askForKeyAgain() {
+        lock.lock()
+        let hook = onNoKey
+        let start = hook != nil && !rereading
+        if start { rereading = true }
+        lock.unlock()
+        if start { hook?() }
+    }
+
+    public static func rereadDone() { lock.lock(); rereading = false; lock.unlock() }
 
     /// True once the Keychain has been asked, so a file read before then isn't reported as a missing key.
     public static var keyAttempted: Bool { lock.lock(); defer { lock.unlock() }; return attempted }
@@ -80,6 +103,7 @@ public enum SettingsSeal {
         guard !AdvisorTrial.isOn else { throw AppError("The Advisor trial doesn't save anything.") }
         guard let body = payload(value), let mac = seal(body, purpose: purpose),
               var object = try JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+            if !hasKey { askForKeyAgain() }
             throw AppError("GilaMonster doesn't have its settings key from the Keychain yet, so nothing was saved. Try again in a moment.")
         }
         object["seal"] = mac
