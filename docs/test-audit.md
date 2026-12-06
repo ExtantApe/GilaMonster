@@ -12,6 +12,17 @@ Three sets, and which needs the test-server lock (K817, 2026-11-27):
 
 A full run before a release is the default set and then the ports set.
 
+Don't rebuild while a run is going (K980, 2026-12-06). macOS ties Keychain items to the program that made them, so once `swift build` replaces the check's file, the Keychain checks fail. The run says so at the end and fails. Run it again once the build is done.
+
+## 2026-12-06: a rebuild during a run, and the crash at the session actions check (K980)
+
+- Promises: the self-test reports a failure instead of crashing when the owner is never asked; a session check whose throwaway keychain won't give back its token stops with the reason; a run whose own program file changed fails and says why; the check never lets the Keychain show a password window; output isn't lost to a crash; the lock audit only looks for servers that were launched as java.
+- Cause, shown by experiment: a run whose program file is replaced mid-run (a new file renamed over it, as a relink does) gets nil or a refusal back from its throwaway keychain, every session call is refused as a wrong token, and `SessionActionChecks.swift:149` crashed on `asked.last!`. It happened on the first try. With the first fix, a later Keychain read in the same kind of run sat waiting on a password prompt, which is why Keychain password windows are now off for the check. 12 narrowed runs and 14 runs of the checks leading up to the crash, under 24 busy CPU workers with no swap, all passed.
+- Covered: `ProgramFileChecks` (default set and `--connections`) checks the file stamp (unchanged, renamed over, written in place, gone, unreadable at start), the token read-back words for each way a read can end (none of them include the token), a fresh throwaway keychain giving its token back, and that Keychain password windows are off. `programFileUnchangedCheck` runs at the end of the default, `--connections` and `--with-ports` sets. Three rule checks cover `ExemptionAudit.serverSightings`: a `/usr/bin/true` launch isn't looked for, a java launch with only a version probe seen is a miss, and a server seen running counts.
+- Also found: `--connections` failed on every run, 0.7.0 included, because the lock audit counted the snapshot check's `/usr/bin/true` stand-in as a server launch. Fixed in the same change.
+- Results: the swapped run on the fixed code ended with exit 1 and failures that name the rebuild, with no crash and no wait. The default set: 6717 passed, 0 failed. `--connections`: 2585 passed.
+- Gaps skipped (and why): the swap itself has no automated check. Replacing the running program means rebuilding the check under itself, so it was done by hand from a copy of the binary and is written up here and in the CHANGELOG. `--with-ports` wasn't run, because it needs the test-server lock. Other flag runs (`--backup-pause`, `--install-guard` and the like) don't use the Keychain and don't get the end check.
+
 
 ## 2026-12-04: a switch to leave BlueMap's drawn maps out of backups (K1023 part F)
 

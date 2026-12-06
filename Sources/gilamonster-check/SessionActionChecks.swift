@@ -49,7 +49,7 @@ import Security
     var on = SessionAccessSettings(); on.enabled = true
     try? SessionAccess.saveSettings(on)
     defer { try? SessionAccess.saveSettings(SessionAccessSettings()) }
-    let token = SessionAccess.token(create: true, keychain: kc) ?? ""
+    guard let token = checkedSessionToken(kc, for: "Session actions") else { return }
     func call(_ name: String, _ extra: [String: Any] = [:]) async -> [String: Any] {
         var body: [String: Any] = ["token": token, "caller": "Made-up Session", "call": name, "server": "Made-up Actions"]
         body.merge(extra) { $1 }
@@ -145,9 +145,14 @@ import Security
     check(r["ok"] as? Bool == true && server.packHostSettings.recipes["made-up-recipe"] != nil, "allowed, it's done")
 
     // A late answer for a request that's already over does nothing.
-    let before = asked.count
-    service.resolve(asked.last!.id, allow: true)
-    equal(asked.count, before, "a second answer to the same request is ignored")
+    // A failure here, not a crash, if nothing was asked (K980): the run goes on and reports everything else.
+    if let last = asked.last {
+        let before = asked.count
+        service.resolve(last.id, allow: true)
+        equal(asked.count, before, "a second answer to the same request is ignored")
+    } else {
+        check(false, "the owner was asked about the hosting-add calls above, so a late answer has a request to go to")
+    }
 
     section("Session actions: refused before asking")
     asked.removeAll()

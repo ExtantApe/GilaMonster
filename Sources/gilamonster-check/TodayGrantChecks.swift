@@ -80,7 +80,7 @@ import Security
     var on = SessionAccessSettings(); on.enabled = true
     try? SessionAccess.saveSettings(on)
     defer { try? SessionAccess.saveSettings(SessionAccessSettings()) }
-    let token = SessionAccess.token(create: true, keychain: kc) ?? ""
+    guard let token = checkedSessionToken(kc, for: "Allow for today") else { return }
     let zip = await makePack("Today Pack", ["pack.mcmeta": #"{"pack":{"pack_format":75,"description":"today"}}"#, "assets/madeup/t.json": "{}"])
     func call(_ name: String, _ server: String, _ extra: [String: Any] = [:]) async -> [String: Any] {
         var body: [String: Any] = ["token": token, "caller": "Made-up Session", "call": name, "server": server]
@@ -108,7 +108,8 @@ import Security
     r = await call("hosting-add", "Made-up Today A", ["recipe": "today-one", "allowForToday": true, "today": true, "grant": "address"])
     check(r["ok"] as? Bool == false && asked.count == 1 && service.today.active(now: clock).isEmpty, "fields in a request asking for it are ignored: it still asks, and lapses unanswered")
     service.resolveForToday(UUID())
-    service.resolveForToday(asked.last!.id)
+    // No force unwraps on what was asked (K980): with nothing asked, the check above already failed.
+    if let last = asked.last { service.resolveForToday(last.id) }
     check(service.today.active(now: clock).isEmpty, "a click for a request that isn't waiting makes nothing")
     answer = { q in if q.action == .hostingRemove { service.resolveForToday(q.id) } }
     r = await call("hosting-remove", "Made-up Today A", ["recipe": "today-one"])
@@ -133,7 +134,7 @@ import Security
     check(r["ok"] as? Bool == false && asked.count == 2 && asked.last?.action == .hostingStart, "another kind of action still asks (and lapses unanswered)")
     r = await call("hosting-remove", "Made-up Today B", ["recipe": "today-one"])
     check(r["ok"] as? Bool == false && asked.count == 3 && asked.last?.canAllowForToday == false, "a removal asks, with no Allow for today offered")
-    service.resolveForToday(asked.last!.id)
+    if let last = asked.last { service.resolveForToday(last.id) }
     check(b.packHostSettings.recipes["today-one"] != nil, "and a click for it can't allow it (it lapsed)")
 
     section("Allow for today: nobody online, and refusing when that can't be told")
