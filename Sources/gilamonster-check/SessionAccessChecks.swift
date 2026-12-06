@@ -12,7 +12,8 @@ import Security
     }
     func ok(_ extra: String) -> String { #"{"token":"\#(token)","caller":"Made-up Session",\#(extra)}"# }
 
-    equal(SessionAccessSettings(), { var d = SessionAccessSettings(); d.enabled = false; d.commands = ["welcomewagon reload", "save-all", "list"]; return d }(), "off by default, with the three starting commands")
+    let defaults = SessionAccessSettings()
+    check(!defaults.enabled && defaults.askFirst.isEmpty && defaults.waitingToMove.isEmpty, "off by default, with nothing on the ask-first list")
     equal(decide(ok(#""call":"status""#), SessionAccessSettings()), .failure(.off), "off: refused, even with the right token")
     equal(decide("not json"), .failure(.unreadable), "unreadable: refused")
     equal(decide(String(repeating: "x", count: SessionAccess.maxRequestBytes + 1)), .failure(.tooLong), "too long: refused")
@@ -27,12 +28,13 @@ import Security
     equal(decide(ok(#""call":"status""#)), .success(.status), "status: allowed")
     equal(decide(ok(#""call":"log","lines":100000"#)), .success(.log(lines: 200)), "log is capped at 200 lines")
     equal(decide(ok(#""call":"log","lines":-5"#)), .success(.log(lines: 1)), "and at least one")
-    equal(decide(ok(#""call":"run","command":"save-all""#)), .success(.run(command: "save-all")), "a listed command: allowed")
-    equal(decide(ok(#""call":"run","command":"  /welcomewagon   reload ""#)), .success(.run(command: "welcomewagon reload")), "with a slash and extra spaces, it's the same command")
+    equal(decide(ok(#""call":"run","command":"save-all""#)), .success(.run(command: "save-all", tier: .reversible)), "a reversible command: allowed")
+    equal(decide(ok(#""call":"run","command":"  /welcomewagon   reload ""#)), .success(.run(command: "welcomewagon reload", tier: .reversible)), "with a slash and extra spaces, it's the same command")
     for (bad, label) in [("save-all flush", "a listed command with arguments added"), ("op MadeUpPlayer", "a command that isn't listed"),
-                         ("SAVE-ALL", "a listed command in other letters"), ("stop", "stop"), ("", "nothing"), ("welcomewagon", "part of a listed command")] {
+                         ("SAVE-ALL", "a listed command in other letters"), ("", "nothing"), ("welcomewagon", "part of a listed command")] {
         if case .failure(.notOnList) = decide(ok(#""call":"run","command":"\#(bad)""#)) { check(true, "refused: \(label)") } else { check(false, "refused: \(label)") }
     }
+    equal(decide(ok(#""call":"run","command":"stop""#)), .failure(.power), "stop: refused as a console command")
     equal(decide(ok(#""call":"run","command":"list\nop MadeUp""#)), .failure(.lineBreak), "a second command after a line break: refused")
     equal(decide(ok(#""call":"run","command":"list\u0000""#)), .failure(.lineBreak), "a control character: refused")
     check(SessionAccess.problem(adding: "stop") != nil && SessionAccess.problem(adding: " /STOP now") != nil, "stop can't be put on the list")
@@ -52,25 +54,30 @@ import Security
         ConsoleLine(id: 6, text: "[12:00:05] [Server thread/INFO]: Saved the game", level: .info, origin: .server),
     ]
     let shown = SessionAccess.shareable(lines, players: ["MadeUpKid", "MadeUpKidTwo"])
-    equal(shown.count, 5, "chat is left out")
+    // K1024 H3: the log is allowlist-style now, so chat, joins and lines it doesn't know are all left out, with a count.
+    equal(shown, ["[INFO] Saved the game", "(5 lines left out, 0 of them warnings or errors. Only known server lines are shown.)"], "chat, joins and unknown lines are left out, and counted")
     check(!shown.joined().lowercased().contains("madeupkid"), "player names are taken out, in any case, longest first")
     check(!shown.joined().contains("203.0.113.9") && !shown.joined().contains("2001:db8"), "addresses are taken out")
     check(!shown.joined().contains("0b1c2d3e"), "and UUIDs")
     check(shown.contains { $0.contains("Saved the game") }, "the rest is kept")
     equal(SessionAccess.redact("Samantha joined", players: ["Sam"]), "Samantha joined", "a name inside a longer word is left alone")
-    check(shown.first?.hasPrefix("[12:00:01]") == true, "log times aren't mistaken for addresses: \(shown.first ?? "")")
+    equal(SessionAccess.redact("[12:00:01] [Server thread/INFO]: Saved the game", players: []), "[12:00:01] [Server thread/INFO]: Saved the game", "log times aren't mistaken for addresses")
     equal(SessionAccess.redact("from [fe80::1%en0]:25565 and 2001:0db8:0000:0000:0000:0000:0000:0001", players: []), "from [[address]]:25565 and [address]", "IPv6 in its other shapes too")
 
     section("Session access: the record of calls")
     let logFile = folder("session-log").appendingPathComponent("calls.jsonl")
     let req = SessionAccess.Request(token: token, caller: "Made-up\nSession" + String(repeating: "x", count: 100), call: "run", command: "op MadeUp")
-    SessionAccess.record(req, outcome: .failure(.notOnList("op MadeUp")), server: "Made-up Server", to: logFile)
-    SessionAccess.record(SessionAccess.Request(token: token, caller: "Made-up Session", call: "status"), outcome: .success(.status), server: "Made-up Server", to: logFile)
-    let text = (try? String(contentsOf: logFile, encoding: .utf8)) ?? ""
+    SessionAccess.resetRefusalWindow()
+    let t0 = Date()
+    SessionAccess.record(req, outcome: .failure(.notOnList("op MadeUp")), server: "Made-up Server", at: t0, to: logFile)
+    SessionAccess.record(SessionAccess.Request(token: token, caller: "Made-up Session", call: "status"), outcome: .success(.status), server: "Made-up Server", at: t0.addingTimeInterval(1), to: logFile)
+    let text = ((try? String(contentsOf: logFile, encoding: .utf8)) ?? "") + ((try? String(contentsOf: SessionAccess.refusalsFile(for: logFile), encoding: .utf8)) ?? "")
     check(!text.contains(token), "the token is never written to the record")
     let entries = SessionAccess.recentLog(10, from: logFile)
     equal(entries.count, 2, "both calls are recorded, refused and allowed")
-    check(entries.last?.allowed == false && entries.last?.command == "op MadeUp" && entries.last?.note.contains("isn't on") == true, "a refusal says what and why")
+    check(entries.last?.allowed == false && entries.last?.command == "op (+1 word)" && entries.last?.note.contains("isn't in a tier") == true, "a refusal says why, and keeps only a safe form of what (\(entries.last?.command ?? "none"))")
+    check(!text.contains("MadeUp\""), "a refused command's other words aren't written down")
+    check(((try? String(contentsOf: logFile, encoding: .utf8)) ?? "").contains("status") && !((try? String(contentsOf: logFile, encoding: .utf8)) ?? "").contains("op "), "refusals go in their own file")
     check(entries.last.map { $0.caller.count <= 64 && !$0.caller.contains("\n") } == true, "a caller can't bloat or break the record")
     equal(entries.first?.allowed, true, "newest first")
 
@@ -136,7 +143,7 @@ import Security
     r = await ask(["--as", "Made-up Session", "run", "save-all"])
     check(r.code == 1 && (r.json["error"] as? String)?.contains("isn't running") == true, "a listed command on a stopped server: refused, nothing sent")
     r = await ask(["--as", "Made-up Session", "run", "op", "MadeUp"])
-    check(r.code == 1 && (r.json["error"] as? String)?.contains("isn't on the owner's list") == true, "an unlisted command: refused")
+    check(r.code == 1 && (r.json["error"] as? String)?.contains("isn't in a tier") == true, "an unlisted command: refused")
     r = await ask(["--as", "Made-up Session", "status"], token: "wrong")
     check(r.code == 1 && (r.json["error"] as? String)?.contains("token") == true, "the wrong token: refused")
     r = await ask(["--as", "Made-up Session", "log", "--server", "No Such Server"])
@@ -201,7 +208,7 @@ import Security
         answer = await ask(["run", "list"])
         let output = (answer["output"] as? [String]) ?? []
         check(answer["ok"] as? Bool == true && output.contains { $0.contains("1 of a max") || $0.contains("1 of") }, "list runs, and its answer comes back: \(output)")
-        check(!output.joined().contains("MadeUpSessionBot") && output.joined().contains("[player]"), "with the player's name taken out")
+        check(!output.joined().contains("MadeUpSessionBot") && output.joined().contains("[1 player]"), "with the player's name left out, only a count")
         answer = await ask(["run", "save-all"])
         check(answer["ok"] as? Bool == true && ((answer["output"] as? [String]) ?? []).contains { $0.lowercased().contains("sav") }, "save-all runs: \(answer["output"] ?? "")")
         answer = await ask(["run", "op", "MadeUpSessionBot"])

@@ -83,6 +83,9 @@ import Security
     guard let token = checkedSessionToken(kc, for: "Allow for today") else { return }
     let zip = await makePack("Today Pack", ["pack.mcmeta": #"{"pack":{"pack_format":75,"description":"today"}}"#, "assets/madeup/t.json": "{}"])
     func call(_ name: String, _ server: String, _ extra: [String: Any] = [:]) async -> [String: Any] {
+        // These checks predate the ask limits and the refusal rate limit (K1024 M4, M5), which ConsoleTierChecks
+        // covers, so each call starts with them cleared.
+        service.deniedUntil.removeAll(); service.askTimes.removeAll(); SessionAccess.resetRefusalWindow()
         var body: [String: Any] = ["token": token, "caller": "Made-up Session", "call": name, "server": server]
         body.merge(extra) { $1 }
         let reply = await service.answer(try! JSONSerialization.data(withJSONObject: body))
@@ -173,8 +176,11 @@ import Security
 
     service.onAsk = { q in asked.append(q) }
     var body: [String: Any] = ["token": token, "caller": "Made\u{202E}up\u{0007} Session", "call": "hosting-start", "server": "Made-up Today A"]
-    _ = await service.answer(try! JSONSerialization.data(withJSONObject: body))
-    check(asked.last?.caller == "Madeup Session", "control and bidi characters are taken out of the caller's name: \(asked.last?.caller ?? "")")
+    let before = asked.count
+    let refused = (try? JSONSerialization.jsonObject(with: await service.answer(try! JSONSerialization.data(withJSONObject: body)))) as? [String: Any] ?? [:]
+    // K1024 M7: a caller's name is printable ASCII or the call is refused, so control and bidi characters never reach a prompt.
+    check(refused["ok"] as? Bool == false && (refused["error"] as? String ?? "").contains("printable ASCII") && asked.count == before,
+          "a caller's name with control or bidi characters is refused before anyone is asked")
     body = [:]
     service.onAsk = { q in asked.append(q); answer?(q) }
 
@@ -185,7 +191,7 @@ import Security
           "the record says which went ahead on the click and which without asking")
     check(calls.contains { !$0.allowed && $0.note.contains("couldn't tell") }, "and the refusal")
     let written = (try? FileManager.default.subpathsOfDirectory(atPath: logDir.path)) ?? []
-    equal(written, ["calls.jsonl"], "nothing but the record is written beside it")
+    equal(written.sorted(), ["calls.jsonl", "calls.refusals.jsonl"], "nothing but the record and its refusals file is written beside it")
     let metaFiles = [rootA, rootB].flatMap { (try? FileManager.default.subpathsOfDirectory(atPath: $0.path)) ?? [] }
     check(!metaFiles.contains { $0.lowercased().contains("today") || $0.lowercased().contains("grant") }, "and no grant file in either server's folder")
 }

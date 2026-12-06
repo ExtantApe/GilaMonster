@@ -16,6 +16,7 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
     static let shared = SessionPrompts()
     static let category = "gilamonster.session.ask"
     static let categoryToday = "gilamonster.session.ask.today"
+    static let categoryCommand = "gilamonster.session.ask.command"
     static let allowToday = "allow-today"
     static let allow = "allow"
     static let deny = "deny"
@@ -55,8 +56,11 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
         let allow = UNNotificationAction(identifier: Self.allow, title: "Allow", options: [.authenticationRequired])
         let deny = UNNotificationAction(identifier: Self.deny, title: "Deny", options: [.destructive])
         let today = UNNotificationAction(identifier: Self.allowToday, title: "Allow for Today", options: [.authenticationRequired])
+        // A console command is answered only in GilaMonster's window, where the whole command shows (owner, 2026-12-06),
+        // so its notification has no buttons.
         center.setNotificationCategories([UNNotificationCategory(identifier: Self.category, actions: [allow, deny], intentIdentifiers: []),
-                                          UNNotificationCategory(identifier: Self.categoryToday, actions: [allow, today, deny], intentIdentifiers: [])])
+                                          UNNotificationCategory(identifier: Self.categoryToday, actions: [allow, today, deny], intentIdentifiers: []),
+                                          UNNotificationCategory(identifier: Self.categoryCommand, actions: [], intentIdentifiers: [])])
     }
 
     @MainActor static func post(_ approval: SessionApproval) {
@@ -73,10 +77,17 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
         // The title is only GilaMonster's part, the action and the server, so a long session name can't push the
         // server's name out of it. The session's words go in the body (K903 review).
         content.title = approval.words.trusted
-        let reach = approval.action.todayFamily.map { " Allow for Today covers \($0.words) on every server until midnight." } ?? ""
-        content.body = "\(approval.words.untrusted), through gilamonster-session. The name is the session's own. No answer in \(Int(approval.deadline.timeIntervalSince(approval.asked) / 60)) minutes means no.\(reach)"
+        let minutes = Int(approval.deadline.timeIntervalSince(approval.asked) / 60)
+        if approval.action == .runCommand {
+            // No command text here: a notification can be read on a locked screen or a mirrored display.
+            content.body = "Open GilaMonster's window to see the command and answer. No answer in \(minutes) minutes means no."
+            content.categoryIdentifier = categoryCommand
+        } else {
+            let reach = approval.canAllowForToday ? approval.action.todayFamily.map { " Allow for Today covers \($0.words) on every server until midnight." } ?? "" : ""
+            content.body = "\(approval.words.untrusted), through gilamonster-session. The name is the session's own. No answer in \(minutes) minutes means no.\(reach)"
+            content.categoryIdentifier = approval.canAllowForToday ? categoryToday : category
+        }
         content.sound = .default
-        content.categoryIdentifier = approval.canAllowForToday ? categoryToday : category
         content.interruptionLevel = .timeSensitive
         center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
             if let error { log.error("Session ask \(id, privacy: .public): notification not added: \(error.localizedDescription, privacy: .public)") }
@@ -84,10 +95,10 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
     }
 
     /// A plain notice, no buttons: an action went ahead under Allow for today.
-    @MainActor static func notice(_ text: String) {
+    @MainActor static func notice(_ text: String, title: String = "Allowed for today") {
         guard Bundle.main.bundleIdentifier != nil else { return }
         let content = UNMutableNotificationContent()
-        content.title = "Allowed for today"
+        content.title = title
         content.body = text
         content.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)) { error in
@@ -101,10 +112,12 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let content = response.notification.request.content
-        guard [Self.category, Self.categoryToday].contains(content.categoryIdentifier), let id = UUID(uuidString: response.notification.request.identifier) else { return }
+        guard [Self.category, Self.categoryToday, Self.categoryCommand].contains(content.categoryIdentifier), let id = UUID(uuidString: response.notification.request.identifier) else { return }
         let action = response.actionIdentifier
+        let windowOnly = content.categoryIdentifier == Self.categoryCommand
         await MainActor.run {
             switch action {
+            case _ where windowOnly: SessionAskWindow.shared.show(activate: true)
             case Self.allow: SessionAccessService.shared.resolve(id, allow: true)
             case Self.allowToday: SessionAccessService.shared.resolveForToday(id)
             case Self.deny: SessionAccessService.shared.resolve(id, allow: false)
@@ -389,8 +402,15 @@ struct AskSentence: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6 * Theme.grow) {
-            Text(words.heading).type(.prompt).fixedSize(horizontal: false, vertical: true)
-            (Text("Server: ").foregroundStyle(Theme.muted) + Text(words.shownServer).bold()).type(.prompt).fixedSize(horizontal: false, vertical: true)
+            if let command = words.command {
+                // "Run a command on <server>", then the command exactly as it will be sent.
+                (Text(words.heading + " ") + Text(words.shownServer).bold()).type(.prompt).fixedSize(horizontal: false, vertical: true)
+                Text(command).type(.mono).foregroundStyle(Theme.ink).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    .padding(6).background(Theme.muted.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+            } else {
+                Text(words.heading).type(.prompt).fixedSize(horizontal: false, vertical: true)
+                (Text("Server: ").foregroundStyle(Theme.muted) + Text(words.shownServer).bold()).type(.prompt).fixedSize(horizontal: false, vertical: true)
+            }
             if let recipe = words.shownRecipe {
                 (Text("Recipe: ").foregroundStyle(Theme.muted) + Text(AskWords.quoted(recipe))).type(.prompt).fixedSize(horizontal: false, vertical: true)
             }
@@ -507,7 +527,7 @@ struct SessionAskList: View {
                 AskRow {
                     VStack(alignment: .leading, spacing: 2) {
                         AskSentence(words: ask.words)
-                        if let family = ask.action.todayFamily {
+                        if ask.canAllowForToday, let family = ask.action.todayFamily {
                             Text("Allow for Today covers \(family.words) on every server until midnight.")
                                 .type(.body).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                         }
@@ -528,7 +548,7 @@ struct SessionAskList: View {
                                 .accessibilityLabel("Deny: \(ask.words.spoken)").opacity(dropped ? 0.4 : 1)
                             Button("Allow") { if settled() { service.resolve(ask.id, allow: true) } }.buttonStyle(.themedPrimary).fixedSize()
                                 .accessibilityLabel("Allow: \(ask.words.spoken)").opacity(dropped ? 0.4 : 1)
-                            if let family = ask.action.todayFamily {
+                            if ask.canAllowForToday, let family = ask.action.todayFamily {
                                 Button("Allow for Today") { if settled() { service.resolveForToday(ask.id) } }.buttonStyle(.themed).fixedSize()
                                     .padding(.leading, 20 * Theme.grow)   // kept apart from Allow
                                     .helped("Allows \(family.words) on every server without asking again until midnight. Each one still checks nobody is online.")
@@ -547,6 +567,10 @@ struct SessionAskList: View {
                         .disabled(left <= 0)
                         .help("Waits another minute before the answer becomes no. Nothing is allowed by this.")
                         .accessibilityLabel("Need more time for: \(ask.words.spoken). Adds a minute, \(left) left. Nothing is allowed.")
+                        Button("Deny and Turn Off") { if settled() { service.denyAndTurnOff(ask.id) } }
+                            .buttonStyle(.disclosureLink("power")).type(.body).fixedSize()
+                            .help("Says no, then turns session access off: every waiting ask is denied and nothing more is sent. Turn it back on in Settings.")
+                            .accessibilityLabel("Deny and turn off session access: \(ask.words.spoken)")
                         if left <= 0 {
                             Text("No more time can be added. No answer means no.").type(.body).foregroundStyle(Theme.muted)
                                 .fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.trailing)

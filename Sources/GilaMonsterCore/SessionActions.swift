@@ -10,6 +10,10 @@ import Foundation
 // The owner can give a server standing permission, so its asks go ahead without a prompt. A server marked
 // "Children may play here" can never have it. The mark is on unless the owner cleared it in the app, and a mark
 // file that can't be read counts as on. gilamonster-session has no call that changes either.
+//
+// Since K1024 the mark file carries the tamper seal (SettingsSeal): a file that clears the mark or gives standing
+// permission counts only when its seal is good. An ask-first console command is the run-command action. It always
+// asks, whatever standing permission or Allow for today says, and only from GilaMonster's own window.
 
 public enum SessionAction: String, CaseIterable, Sendable {
     case backupStatus = "backup-status"
@@ -23,6 +27,11 @@ public enum SessionAction: String, CaseIterable, Sendable {
     case hostingStop = "hosting-stop"
     case hostingAdd = "hosting-add"
     case hostingRemove = "hosting-remove"
+    /// An ask-first console command (K1024). Reached only through the run call, never by its own name.
+    case runCommand = "run-command"
+
+    /// The actions a session may name in `call`.
+    public static var callable: [SessionAction] { allCases.filter { $0 != .runCommand } }
 
     public enum Kind: Sendable { case read, build, ask }
 
@@ -30,7 +39,7 @@ public enum SessionAction: String, CaseIterable, Sendable {
         switch self {
         case .backupStatus, .hostingStatus, .gateCheck: .read
         case .packAdd, .recipeSet, .recipeBuild: .build
-        case .start, .stop, .restart, .publish, .handoff, .hostingStart, .hostingStop, .hostingAdd, .hostingRemove: .ask
+        case .start, .stop, .restart, .publish, .handoff, .hostingStart, .hostingStop, .hostingAdd, .hostingRemove, .runCommand: .ask
         }
     }
 
@@ -51,6 +60,7 @@ public enum SessionAction: String, CaseIterable, Sendable {
         case .hostingAdd: return "give\(r) a pack address on"
         case .hostingRemove: return "remove\(r)'s pack address from"
         case .gateCheck: return "check whether a named player would get a pack from"
+        case .runCommand: return "run a command on"
         default: return rawValue
         }
     }
@@ -88,22 +98,34 @@ public struct SessionPermission: Codable, Equatable, Sendable {
 
     public static func file(meta: URL) -> URL { meta.appendingPathComponent("session-permission.json") }
 
-    /// Missing or unreadable is the safe default: children may play, no standing permission.
-    public static func load(meta: URL) -> SessionPermission {
-        guard let data = try? Data(contentsOf: file(meta: meta)) else { return SessionPermission() }
-        return (try? JSONDecoder().decode(SessionPermission.self, from: data)) ?? SessionPermission()
+    /// The seal's purpose names the folder, so one server's file can't be copied over another's.
+    static func sealPurpose(meta: URL) -> String { "session-permission|" + meta.standardizedFileURL.path }
+
+    /// Missing or unreadable is the safe default: children may play, no standing permission. A file that says
+    /// otherwise counts only with a good seal (C1); without one the default holds and the owner is told.
+    public static func load(meta: URL, name: String? = nil) -> SessionPermission {
+        guard let (p, verdict) = SettingsSeal.read(SessionPermission.self, purpose: sealPurpose(meta: meta), from: file(meta: meta)) else {
+            return SessionPermission()
+        }
+        let loosens = !p.childrenMayPlay || p.standing
+        guard verdict != .good, loosens else { return p.standing && p.childrenMayPlay ? SessionPermission() : p }
+        if verdict != .noKey || SettingsSeal.keyAttempted {
+            let what = "The children mark for \(name ?? meta.deletingLastPathComponent().lastPathComponent)"
+            SettingsSeal.tell(SettingsSeal.words(verdict, what: what, safe: "it counts as on, with no standing permission"))
+        }
+        return SessionPermission()
     }
 
     public static func save(_ p: SessionPermission, meta: URL) throws {
         guard p.standing == false || p.childrenMayPlay == false else {
             throw AppError("A server where children may play can't have standing permission.")
         }
-        try JSONStore.save(p, to: file(meta: meta))
+        try SettingsSeal.write(p, purpose: sealPurpose(meta: meta), to: file(meta: meta))
     }
 }
 
 extension ServerController {
-    public var sessionPermission: SessionPermission { SessionPermission.load(meta: paths.meta) }
+    public var sessionPermission: SessionPermission { SessionPermission.load(meta: paths.meta, name: profile.name) }
 
     /// For the app only, after the owner confirms. Marking a server also takes away its standing permission.
     public func setChildrenMayPlay(_ on: Bool) throws {
@@ -147,16 +169,20 @@ public struct SessionApproval: Identifiable, Equatable, Sendable {
     public var deadline: Date
     /// How many times the owner asked for more time (SessionAccessService.extend).
     public var extensions = 0
+    /// For run-command: the exact command, from the owner's ask-first list.
+    public var command: String? = nil
+    /// When the ask lapses, on the service's monotonic clock (M2), which keeps counting while the Mac sleeps.
+    public var expires: TimeInterval = 0
 
     /// "Stop Made-up Server. Asked by a session calling itself “Head of Games”". The caller's name is their own claim.
     public var sentence: String { words.spoken }
 
     /// The ask in its pieces, built apart: what GilaMonster knows (the action and the server) and what the session
     /// says (its name, and any recipe), so the prompt says the first before the second (K903).
-    public var words: AskWords { AskWords(caller: caller, action: action, recipe: recipe, server: server) }
+    public var words: AskWords { AskWords(caller: caller, action: action, recipe: recipe, server: server, command: command) }
 
-    /// Whether the prompt offers Allow for today.
-    public var canAllowForToday: Bool { action.todayFamily != nil }
+    /// Whether the prompt offers Allow for today. Never for a console command.
+    public var canAllowForToday: Bool { action != .runCommand && action.todayFamily != nil }
 }
 
 extension PackGate {
@@ -178,14 +204,32 @@ extension PackGate {
 extension SessionAccessService {
     public enum Answer: Sendable { case allowed, denied, noAnswer }
 
-    /// The owner's Allow or Deny, from the notification or Settings. An id that's already answered is ignored.
-    public func resolve(_ id: UUID, allow: Bool) { finish(id, allow ? .allowed : .denied) }
+    /// The owner's Allow or Deny, from the notification or Settings. An id that's already answered is ignored, and an
+    /// Allow that arrives after the ask lapsed (a click on a window left open over sleep, say) counts as no answer.
+    public func resolve(_ id: UUID, allow: Bool) {
+        if allow, let ask = waiting.first(where: { $0.id == id }), clock() >= ask.expires { finish(id, .noAnswer); return }
+        finish(id, allow ? .allowed : .denied)
+    }
+
+    /// "Deny and Turn Off" (M4): says no to this ask, then turns session access off.
+    public func denyAndTurnOff(_ id: UUID) {
+        resolve(id, allow: false)
+        turnOff()
+    }
+
+    /// Ends every ask whose time ran out. The app calls it when the Mac wakes, so an ask that lapsed in sleep can't be
+    /// answered from a window left on screen.
+    public func lapseWaiting() {
+        let t = clock()
+        for ask in waiting where t >= ask.expires { finish(ask.id, .noAnswer) }
+    }
 
     /// The owner's Allow for today, from the ask window, Settings or the notification. It allows this request and adds
     /// a grant for its kind of action on every server until local midnight. Only a request that's waiting, and whose
     /// action can be covered, adds one; anything else does nothing.
     public func resolveForToday(_ id: UUID) {
-        guard let ask = waiting.first(where: { $0.id == id }), let family = ask.action.todayFamily else { return }
+        guard let ask = waiting.first(where: { $0.id == id }), ask.canAllowForToday, let family = ask.action.todayFamily else { return }
+        guard clock() < ask.expires else { finish(id, .noAnswer); return }
         _ = today.add(family, now: now(), calendar: calendar)
         lastToday.insert(id)
         finish(id, .allowed)
@@ -199,9 +243,10 @@ extension SessionAccessService {
     @discardableResult
     public func extend(_ id: UUID) -> Bool {
         guard answers[id] != nil, let i = waiting.firstIndex(where: { $0.id == id }), waiting[i].extensions < Self.maxExtensions else { return false }
+        guard clock() < waiting[i].expires else { return false }
         waiting[i].extensions += 1
         waiting[i].deadline = waiting[i].deadline.addingTimeInterval(approvalExtension)
-        extraWait[id, default: 0] += approvalExtension
+        waiting[i].expires += approvalExtension
         return true
     }
 
@@ -210,7 +255,6 @@ extension SessionAccessService {
 
     func finish(_ id: UUID, _ answer: Answer) {
         guard let c = answers.removeValue(forKey: id) else { return }
-        extraWait[id] = nil
         if let ask = waiting.first(where: { $0.id == id }) { onOutcome?(ask, answer) }
         waiting.removeAll { $0.id == id }
         onAnswered?(id)
@@ -218,21 +262,25 @@ extension SessionAccessService {
         lastAnswer[id] = answer
     }
 
-    /// Waits for the owner. With nobody to ask, the answer is no.
+    /// Waits for the owner. With nobody to ask, the answer is no. The deadline is on the monotonic clock (M2), checked
+    /// at least every second, so sleep or a changed wall clock can't stretch an ask.
     func askOwner(_ approval: SessionApproval) async -> Answer {
         guard let onAsk else { return .noAnswer }
-        let wait = approvalWait
+        var approval = approval
+        approval.expires = clock() + approvalWait
+        let ask = approval
         let allowed = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
-            answers[approval.id] = c
-            waiting.append(approval)
-            onAsk(approval)
+            answers[ask.id] = c
+            waiting.append(ask)
+            onAsk(ask)
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
-                // "Need more time" adds to extraWait while this sleeps; each addition is waited out before the no.
-                while let self, self.answers[approval.id] != nil, let more = self.extraWait.removeValue(forKey: approval.id), more > 0 {
-                    try? await Task.sleep(nanoseconds: UInt64(more * 1_000_000_000))
+                while let self, self.answers[ask.id] != nil {
+                    guard let expires = self.waiting.first(where: { $0.id == ask.id })?.expires else { break }
+                    let left = expires - self.clock()
+                    if left <= 0 { break }
+                    try? await Task.sleep(nanoseconds: UInt64(min(left, 1) * 1_000_000_000))
                 }
-                self?.finish(approval.id, .noAnswer)
+                self?.finish(ask.id, .noAnswer)
             }
         }
         let answer = lastAnswer.removeValue(forKey: approval.id) ?? (allowed ? .allowed : .denied)
@@ -251,19 +299,21 @@ extension SessionAccessService {
         return out
     }
 
-    func act(_ action: SessionAction, request: SessionAccess.Request, server: ServerController?, log: URL) async -> Data {
+    func act(_ action: SessionAction, request: SessionAccess.Request, server: ServerController?, log: URL, command: String? = nil, since: Int? = nil) async -> Data {
+        let startEpoch = since ?? epoch
         // The caller's name is shown in prompts, notices, the menu and the server's log, so control and format
         // characters (line breaks, bidi overrides) are taken out.
         let caller = String(String(String.UnicodeScalarView((request.caller ?? "?").unicodeScalars.filter {
             !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
         })).prefix(64))
         var note: String?
+        var recorded = false
         func refuse(_ why: String) -> Data {
             SessionAccess.record(request, outcome: .failure(.server(why)), server: server?.profile.name, to: log)
             return Self.reply(["ok": false, "error": why])
         }
         func done(_ body: [String: Any]) -> Data {
-            SessionAccess.record(request, outcome: .success(.act(action)), server: server?.profile.name, note: note, to: log)
+            if !recorded { SessionAccess.record(request, outcome: .success(.act(action)), server: server?.profile.name, note: note, to: log) }
             var out = body
             out["ok"] = true
             if let server { out["server"] = server.profile.name }
@@ -311,9 +361,10 @@ extension SessionAccessService {
             if Backups.writing { return refuse("A backup is being written, so nothing was changed. Try again when it's done.") }
             let family = action.todayFamily
             var coveredToday = false
-            if server.sessionPermission.skipsPrompt {
+            // A console command always asks: standing permission and Allow for today never cover it (owner, 2026-12-06).
+            if action != .runCommand, server.sessionPermission.skipsPrompt {
                 note = "Standing permission"
-            } else if let family, today.covers(family, now: now()) {
+            } else if action != .runCommand, let family, today.covers(family, now: now()) {
                 // Allowed for today: still only with nobody on this server, and never when that can't be told.
                 let who: Online
                 if let online { who = await online(server) } else { who = await server.whoIsOnline() }
@@ -330,27 +381,52 @@ extension SessionAccessService {
                 }
             }
             if note == nil {
+                // Asks are limited (M4): so many an hour, and none for a few minutes after the owner said no to the same thing.
+                let key = Self.cooldownKey(action, server: server.profile.name, detail: command ?? recipeKey)
+                let t = clock()
+                askTimes.removeAll { t - $0 >= 3600 }
+                if let until = deniedUntil[key], t < until {
+                    return refuse("The owner said no to this a few minutes ago, so it wasn't asked again. Try again in \(Int((until - t) / 60) + 1) minutes.")
+                }
+                guard askTimes.count < Self.askBudget else {
+                    return refuse("Sessions have asked the owner \(Self.askBudget) times in the last hour, which is the most GilaMonster allows. Nothing was done. Try again later.")
+                }
+                askTimes.append(t)
                 let now = Date()
                 let approval = SessionApproval(id: UUID(), caller: caller, action: action, server: server.profile.name,
-                                               recipe: recipe.isEmpty ? nil : recipe, asked: now, deadline: now.addingTimeInterval(approvalWait))
+                                               recipe: recipe.isEmpty ? nil : recipe, asked: now, deadline: now.addingTimeInterval(approvalWait),
+                                               command: command)
                 switch await askOwner(approval) {
                 case .allowed where lastToday.remove(approval.id) != nil:
                     note = "Allowed for today by the owner, until midnight"
                 case .allowed: note = "Allowed by the owner"
-                case .denied: return refuse("The owner said no.")
+                case .denied:
+                    deniedUntil[key] = clock() + Self.denyCooldown
+                    return refuse("The owner said no.")
                 case .noAnswer:
                     return refuse(onAsk == nil ? "GilaMonster couldn't ask the owner, so nothing was done."
                                                : "The owner didn't answer within \(Int(approvalWait)) seconds, so nothing was done.")
                 }
+            }
+            // Turned off while waiting (M1): nothing goes ahead, whatever the answer was.
+            guard epoch == startEpoch, SessionAccess.loadSettings().enabled else {
+                return refuse("Session access was turned off while waiting, so nothing was done.")
             }
             if Backups.writing { return refuse("A backup started while waiting, so nothing was changed.") }
             if [.start, .stop, .restart].contains(action), let busy = server.busyWith {
                 return refuse("\(busy) started on \(server.profile.name) while waiting, so nothing was changed.")
             }
             switch action {
-            case .start where !server.canStartNow, .stop where server.state != .running, .restart where server.state != .running:
+            case .start where !server.canStartNow, .stop where server.state != .running, .restart where server.state != .running,
+                 .runCommand where server.state != .running:
                 return refuse("\(server.profile.name) became \(server.state.title.lowercased()) while waiting, so nothing was changed.")
             default: break
+            }
+            // The owner may have taken the entry off the list while the ask waited.
+            if action == .runCommand {
+                guard let command, case .success((_, .askFirst)) = ConsoleTiers.decide(command, askFirst: SessionAccess.loadSettings().askFirst) else {
+                    return refuse("That command came off the ask-first list while waiting, so it wasn't sent.")
+                }
             }
             if coveredToday, let family {
                 // Said as the prompt says it: the action and the server first, the session's own words last (K903 review).
@@ -360,10 +436,19 @@ extension SessionAccessService {
                 server.appendWrapper("Allowed for today, and nobody was online: \(words.spoken).", level: .info)
                 onAutoAllowed?(AskWords.wentAhead(words, family: family.words))
             }
+            // Written and flushed before anything is done; no record, no action.
+            let outcome: Result<SessionAccess.Call, SessionAccess.Refusal> = command.map { .success(.run(command: $0, tier: .askFirst)) } ?? .success(.act(action))
+            guard SessionAccess.record(request, outcome: outcome, server: server.profile.name, note: note, to: log) else {
+                return Self.reply(["ok": false, "error": SessionAccessService.noRecord])
+            }
+            recorded = true
         }
 
         do {
             switch action {
+            case .runCommand:
+                guard let server, let command else { return refuse("No command was sent.") }
+                return Self.reply(await sendCommand(command, tier: .askFirst, to: server, caller: caller))
             case .backupStatus:
                 let server = server!
                 let running = Backups.running().filter { $0.server == server.profile.name }
@@ -525,13 +610,15 @@ public struct AskWords: Equatable, Sendable {
     public let recipe: String?
     /// The name the session gave itself. The session's words.
     public let caller: String
+    /// For a console command: the exact words, which matched an entry the owner typed on the ask-first list.
+    public let command: String?
 
-    public init(doing: String, server: String, recipe: String? = nil, caller: String) {
-        self.doing = doing; self.server = server; self.recipe = recipe; self.caller = caller
+    public init(doing: String, server: String, recipe: String? = nil, caller: String, command: String? = nil) {
+        self.doing = doing; self.server = server; self.recipe = recipe; self.caller = caller; self.command = command
     }
 
-    public init(caller: String, action: SessionAction, recipe: String?, server: String) {
-        self.init(doing: action.doing, server: server, recipe: recipe, caller: caller)
+    public init(caller: String, action: SessionAction, recipe: String?, server: String, command: String? = nil) {
+        self.init(doing: action.doing, server: server, recipe: recipe, caller: caller, command: command)
     }
 
     /// The server's name as shown and spoken. A name that is empty or only spaces would show nothing and be heard as
@@ -567,8 +654,9 @@ public struct AskWords: Equatable, Sendable {
         return shownRecipe.map { "Recipe: \(Self.quoted($0)). \(asked)" } ?? asked
     }
 
-    /// What VoiceOver hears, and what notices and logs say: GilaMonster's part, a stop, then the session's part.
-    public var spoken: String { "\(trusted). \(untrusted)" }
+    /// What VoiceOver hears, and what notices and logs say: GilaMonster's part, a stop, then the session's part. A
+    /// console command is said between them.
+    public var spoken: String { command.map { "\(trusted). Command: \($0). \(untrusted)" } ?? "\(trusted). \(untrusted)" }
 
     /// The Allow for Today notice: the same order, so the session's name never comes before the server's.
     public static func wentAhead(_ words: AskWords, family: String) -> String {

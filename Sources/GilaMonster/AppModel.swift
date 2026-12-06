@@ -152,6 +152,22 @@ final class AppModel {
         return NSRunningApplication.runningApplications(withBundleIdentifier: id).contains { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
     }
 
+    /// Hooks only, nothing started (K1024): a settings file read on the safe side because its seal was missing or wrong
+    /// is shown in Settings and the menu and as one notice each, refused commands get their summary, and an ask that
+    /// lapsed while the Mac slept ends as soon as it wakes, so a window left open can't answer it.
+    private static func wireSessionNotices() {
+        SettingsSeal.onNotice = { text in
+            Task { @MainActor in
+                SessionAccessService.shared.refreshSealNotices()
+                SessionPrompts.notice(text, title: "A setting was read on the safe side")
+            }
+        }
+        SessionAccessService.shared.onRefusedSummary = { text in SessionPrompts.notice(text, title: "Session commands refused") }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { SessionAccessService.shared.lapseWaiting() }
+        }
+    }
+
     init() {
         let paths: [String] = JSONStore.load(AppPaths.registry, defaults: [])
         var opened = paths.compactMap { ServerController.open(root: URL(fileURLWithPath: $0, isDirectory: true)) }
@@ -164,6 +180,7 @@ final class AppModel {
         // Session access: off until the owner turns it on in Settings, and never in a snapshot or the Advisor trial.
         SessionAccessService.shared.servers = { [weak self] in self?.servers ?? [] }
         SessionPrompts.shared.install()
+        Self.wireSessionNotices()
         // A Keychain call that waits on the owner says so (K809): spoken, and as one Mac notification.
         KeychainWait.shared.onShown = { purposes in
             Announcer.say("\(Tone.warning.announcement.prefix): \(KeychainWait.spokenWait)", urgent: true, always: true)
@@ -232,8 +249,13 @@ final class AppModel {
             }
         }
         if !AdvisorTrial.isOn {
-            // After the window is up, so a Keychain prompt can't hold up the launch.
-            Task { await SessionAccessService.shared.apply(SessionAccess.loadSettings()) }
+            // After the window is up, so a Keychain prompt can't hold up the launch. The settings key comes first: until
+            // it's read, the settings and children marks count as off and on (K1024).
+            Task {
+                _ = await Task.detached(priority: .userInitiated) { SettingsSeal.readKey(create: true) }.value
+                await SessionAccessService.shared.apply(SessionAccess.loadSettings())
+                SessionAccessService.shared.refreshSealNotices()
+            }
         }
         if !AdvisorTrial.isOn { Alerts.ask() }
         if checkAppUpdates, !AdvisorTrial.isOn { Task { await lookForAppUpdate() } }
@@ -671,6 +693,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let noTime = SessionAccessService.preview(caller: "helper", action: .stop, server: "Made-up Survival World - Season Two Creative", wait: 107, extensions: SessionAccessService.maxExtensions)
             quitDialogs.append(("allow-prompt-no-time", AnyView(AskPanelLook(widest: 1280) { SessionAskList(service: noTime, focusFirst: true) })))
             quitDialogs.append(("allow-prompt-no-time-narrow-screen", AnyView(AskPanelLook(widest: 440) { SessionAskList(service: noTime, focusFirst: true) })))
+            let command = SessionAccessService.preview(caller: "helper", action: .runCommand, server: "Made-up Server", wait: 107, command: "rewild scan world")
+            quitDialogs.append(("allow-prompt-command", AnyView(AskPanelLook(widest: 1280) { SessionAskList(service: command, focusFirst: true) })))
             var askLines: [String] = []
             for (label, width) in [("wide", 1280.0), ("narrow", 440.0)] {
                 askLines += await Self.driveAskWindow(label, screen: CGRect(x: -9000, y: -9000, width: width, height: 1200), folder: folder, look: look)
@@ -1056,6 +1080,15 @@ struct StatusMenu: View {
     var body: some View {
         if !SessionAccessService.shared.waiting.isEmpty {
             Button("Requests Waiting for You (\(SessionAccessService.shared.waiting.count))…") { SessionAskWindow.shared.show(activate: true) }
+            Divider()
+        }
+        if SessionAccessService.shared.isListening || SessionAccessService.shared.waitingForKeychain {
+            Button("Turn Off Session Access") { SessionAccessService.shared.turnOff() }
+                .help("Closes the connection, says no to every waiting ask and ends every allow. Turn it back on in Settings.")
+            Divider()
+        }
+        if !SessionAccessService.shared.sealNotices.isEmpty {
+            Text("Settings read on the safe side: see Settings > Session access")
             Divider()
         }
         let today = SessionAccessService.shared.today.active(now: Date())

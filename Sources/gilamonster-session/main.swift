@@ -2,7 +2,7 @@ import Foundation
 
 // gilamonster-session: asks a running GilaMonster for a server's status or recent log, or runs a command from the
 // owner's list. It reads the token from the login Keychain with /usr/bin/security, so the first time macOS asks the
-// owner to allow it. GILAMONSTER_SESSION_TOKEN and GILAMONSTER_HOME override the token and the folder, for checks.
+// owner to allow it. GILAMONSTER_HOME overrides the folder, and in debug builds only GILAMONSTER_SESSION_TOKEN the token, for checks.
 
 let usage = """
 Usage:
@@ -97,7 +97,10 @@ default:
 }
 
 func token() -> String? {
+    // For the check run's throwaway servers only: a release build always reads the Keychain (K1024 L2).
+    #if DEBUG
     if let t = ProcessInfo.processInfo.environment["GILAMONSTER_SESSION_TOKEN"], !t.isEmpty { return t }
+    #endif
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
     p.arguments = ["find-generic-password", "-s", "GilaMonster session access", "-a", "token", "-w"]

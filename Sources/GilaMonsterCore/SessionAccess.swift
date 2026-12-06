@@ -2,25 +2,46 @@ import Foundation
 import Security
 import Observation
 
-// Session access: lets a program on this Mac (such as an assistant session) read a server's status and run a short
-// list of console commands the owner picked. It's a Unix socket in GilaMonster's own folder, readable only by this
-// macOS account, plus a token in the login Keychain. Off until the owner turns it on.
+// Session access: lets a program on this Mac (such as an assistant session) read a server's status and run console
+// commands in three tiers (K1024, see ConsoleTiers.swift). It's a Unix socket in GilaMonster's own folder, readable
+// only by this macOS account, plus a token in the login Keychain. Off until the owner turns it on in Settings.
 //
-// What it can't do, by design: run anything off the list, pass arguments the list doesn't name, run a shell, or see
-// chat. Player names and addresses are taken out of log lines. Every call, allowed or refused, is logged.
+// What it can't do, by design: run anything outside the tiers, pass arguments the owner didn't write, run a shell,
+// stop or restart a server by console command, or see chat. Log and command output are cut down to known server lines,
+// with player names and addresses taken out. Every call is recorded: allowed ones before anything is sent, refused
+// ones in a separate, rate-limited file.
 
 public struct SessionAccessSettings: Codable, Equatable, Sendable {
     public var enabled = false
-    /// Exactly these console commands, with exactly these words. Nothing else is sent.
-    public var commands: [String] = ["welcomewagon reload", "save-all", "list"]
+    /// Commands the owner typed, each sent only after Allow in GilaMonster's window. Exact words only.
+    public var askFirst: [String] = []
+    /// Entries from the old single list that aren't in a fixed tier. They run nowhere until the owner moves each to
+    /// the ask-first list or removes it (L4).
+    public var waitingToMove: [String] = []
     public init() {}
 
-    enum CodingKeys: String, CodingKey { case enabled, commands }
+    enum CodingKeys: String, CodingKey { case enabled, askFirst, waitingToMove, commands }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
-        commands = try c.decodeIfPresent([String].self, forKey: .commands) ?? SessionAccessSettings().commands
+        askFirst = try c.decodeIfPresent([String].self, forKey: .askFirst) ?? []
+        waitingToMove = try c.decodeIfPresent([String].self, forKey: .waitingToMove) ?? []
+        // The single list before K1024: anything outside the fixed tiers waits for the owner to move it.
+        for old in try c.decodeIfPresent([String].self, forKey: .commands) ?? [] {
+            let n = SessionAccess.normalize(old)
+            if !n.isEmpty, ConsoleTiers.fixedTier(n) == nil, !askFirst.contains(n), !waitingToMove.contains(n) { waitingToMove.append(n) }
+        }
     }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(askFirst, forKey: .askFirst)
+        try c.encode(waitingToMove, forKey: .waitingToMove)
+    }
+
+    /// Whether these settings let a session do anything a default file wouldn't.
+    var loosens: Bool { enabled || !askFirst.isEmpty }
 }
 
 public enum SessionAccess {
@@ -32,9 +53,42 @@ public enum SessionAccess {
     public static let keychainAccount = "token"
     public static let maxRequestBytes = 8 << 10
     public static let maxLogLines = 200
+    static let sealPurpose = "session-access"
 
-    public static func loadSettings() -> SessionAccessSettings { JSONStore.load(settingsFile, defaults: SessionAccessSettings()) }
-    public static func saveSettings(_ s: SessionAccessSettings) throws { try JSONStore.save(s, to: settingsFile) }
+    /// The settings as GilaMonster may act on them (C1). A file whose seal is missing or wrong, or read without the
+    /// key, counts as off with an empty ask-first list, and the owner is told. A good file still has every ask-first
+    /// entry checked again, so one Settings would refuse is dropped.
+    public static func loadSettings(from file: URL? = nil) -> SessionAccessSettings { loadChecked(from: file).settings }
+
+    public static func loadChecked(from file: URL? = nil) -> (settings: SessionAccessSettings, notice: String?) {
+        guard let (read, verdict) = SettingsSeal.read(SessionAccessSettings.self, purpose: sealPurpose, from: file ?? settingsFile) else {
+            return (SessionAccessSettings(), nil)
+        }
+        var s = read
+        var notice: String?
+        if verdict != .good {
+            if s.loosens {
+                if verdict != .noKey || SettingsSeal.keyAttempted {
+                    notice = SettingsSeal.words(verdict, what: "Session access's settings file", safe: "session access is off and its ask-first list was set aside")
+                }
+                s.enabled = false
+                s.askFirst = []
+            }
+        } else {
+            let bad = s.askFirst.filter { ConsoleTiers.problem(addingAskFirst: $0) != nil }
+            if !bad.isEmpty {
+                s.askFirst.removeAll { bad.contains($0) }
+                notice = "\(bad.count) ask-first entr\(bad.count == 1 ? "y" : "ies") couldn't be used and \(bad.count == 1 ? "was" : "were") left out: a hand-edited entry is checked the same way Settings checks one."
+            }
+        }
+        if let notice { SettingsSeal.tell(notice) }
+        return (s, notice)
+    }
+
+    /// Writes the settings sealed. Throws until GilaMonster has its settings key from the Keychain.
+    public static func saveSettings(_ s: SessionAccessSettings, to file: URL? = nil) throws {
+        try SettingsSeal.write(s, purpose: sealPurpose, to: file ?? settingsFile)
+    }
 
     /// One command as the list keeps it: trimmed, single spaces, no leading slash.
     public static func normalize(_ command: String) -> String {
@@ -43,25 +97,8 @@ public enum SessionAccess {
         return t.split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
     }
 
-    /// Why a command can't go on the list, or nil when it can.
-    public static func problem(adding command: String) -> String? {
-        if command.contains(where: { $0.isNewline || $0.asciiValue.map { $0 < 0x20 } == true }) { return "A command can't contain a line break or control characters." }
-        let n = normalize(command)
-        if n.isEmpty { return "Type a command." }
-        if n.count > 100 { return "That's longer than any console command needs." }
-        if n.lowercased() == "stop" || n.lowercased().hasPrefix("stop ") { return "Stopping the server stays in the app, so it can stop cleanly and keep its records." }
-        if CommandPattern.isPattern(n) { return CommandPattern.problem(n) }
-        return nil
-    }
-
-    /// Whether the list allows this normalized command: an exact entry, or a pattern it fills (K679). Without
-    /// `worlds`, a {world} only has to look like a world's folder name; the server's real worlds are checked later.
-    public static func allows(_ command: String, entries: [String], worlds: [String]?) -> Bool {
-        guard !command.isEmpty else { return false }
-        let normalized = entries.map(normalize)
-        if normalized.contains(where: { !CommandPattern.isPattern($0) && $0 == command }) { return true }
-        return normalized.contains { CommandPattern.isPattern($0) && CommandPattern.matches(command, pattern: $0, worlds: worlds) }
-    }
+    /// Why a command can't go on the ask-first list, or nil when it can.
+    public static func problem(adding command: String) -> String? { ConsoleTiers.problem(addingAskFirst: command) }
 
     // MARK: Requests
 
@@ -89,13 +126,15 @@ public enum SessionAccess {
 
     public enum Call: Equatable, Sendable {
         case status
+        case whoami
         case log(lines: Int)
-        case run(command: String)
+        case run(command: String, tier: ConsoleTier)
         case act(SessionAction)
     }
 
     public enum Refusal: Error, Equatable, Sendable {
         case off, unreadable, noToken, badToken, keychainWait, noCaller, unknownCall(String), notOnList(String), lineBreak, tooLong, server(String)
+        case characters, power
         public var message: String {
             switch self {
             case .off: "Session access is off. The owner turns it on in GilaMonster's Settings."
@@ -103,14 +142,23 @@ public enum SessionAccess {
             case .noToken: "No token was sent."
             case .badToken: "The token is wrong. A new one may have been made."
             case .keychainWait: "GilaMonster is waiting for Keychain access on the Mac, so it can't check your token yet. Someone at the Mac needs to answer the macOS password window. Nothing was done. Try again after that."
-            case .noCaller: "Say who's asking, in caller."
-            case let .unknownCall(c): "\(c.isEmpty ? "No call" : "\"\(c)\"") isn't a call. Use status, log, run, or one of: \(SessionAction.allCases.map(\.rawValue).joined(separator: ", "))."
-            case let .notOnList(c): "\"\(c)\" isn't on the owner's list of commands, so it wasn't sent."
+            case .noCaller: "Say who's asking, in caller: 1 to 64 plain printable ASCII characters."
+            case let .unknownCall(c): "\(c.isEmpty ? "No call" : "\"\(c)\"") isn't a call. Use status, whoami, log, run, or one of: \(SessionAction.callable.map(\.rawValue).joined(separator: ", "))."
+            case .notOnList: "That command isn't in a tier the owner allows, so it wasn't sent. Ask whoami for the lists."
             case .lineBreak: "A command can't contain a line break or control characters."
+            case .characters: "A command can only use plain printable ASCII, without ; | & $ ` \\ < or >."
+            case .power: "Stop and restart aren't console commands here. Use the stop or restart call, which asks the owner."
             case .tooLong: "The request is too long."
             case let .server(why): why
             }
         }
+    }
+
+    /// Who's asking, as the record, prompts and notices may show it: 1 to 64 printable ASCII characters (M7).
+    public static func validCaller(_ raw: String?) -> String? {
+        guard let c = raw?.trimmingCharacters(in: .whitespaces), (1...64).contains(c.unicodeScalars.count),
+              c.unicodeScalars.allSatisfy({ (0x20...0x7E).contains($0.value) }) else { return nil }
+        return c
     }
 
     /// Decides whether a request may go ahead. Only this decides; the listener and the app follow it.
@@ -120,19 +168,18 @@ public enum SessionAccess {
         guard settings.enabled else { return (request, .failure(.off)) }
         guard let sent = request.token, !sent.isEmpty else { return (request, .failure(.noToken)) }
         guard let expected, !expected.isEmpty, constantTimeEqual(sent, expected) else { return (request, .failure(.badToken)) }
-        guard let caller = request.caller?.trimmingCharacters(in: .whitespaces), !caller.isEmpty, caller.count <= 64,
-              !caller.contains(where: { $0.isNewline }) else { return (request, .failure(.noCaller)) }
+        guard validCaller(request.caller) != nil else { return (request, .failure(.noCaller)) }
         switch request.call ?? "" {
         case "status": return (request, .success(.status))
+        case "whoami": return (request, .success(.whoami))
         case "log": return (request, .success(.log(lines: min(max(request.lines ?? 50, 1), maxLogLines))))
         case "run":
-            let raw = request.command ?? ""
-            if raw.contains(where: { $0.isNewline || $0.asciiValue.map { $0 < 0x20 } == true }) { return (request, .failure(.lineBreak)) }
-            let command = normalize(raw)
-            guard allows(command, entries: settings.commands, worlds: nil) else { return (request, .failure(.notOnList(String(command.prefix(100))))) }
-            return (request, .success(.run(command: command)))
+            switch ConsoleTiers.decide(request.command ?? "", askFirst: settings.askFirst) {
+            case let .success((command, tier)): return (request, .success(.run(command: command, tier: tier)))
+            case let .failure(why): return (request, .failure(why))
+            }
         case let other:
-            if let action = SessionAction(rawValue: other) { return (request, .success(.act(action))) }
+            if let action = SessionAction(rawValue: other), SessionAction.callable.contains(action) { return (request, .success(.act(action))) }
             return (request, .failure(.unknownCall(String(other.prefix(40)))))
         }
     }
@@ -146,9 +193,10 @@ public enum SessionAccess {
 
     // MARK: What comes back
 
-    /// Log lines as a session may see them: no chat, no network addresses, and known player names replaced.
+    /// Log lines as a session may see them: only known server lines (ConsoleTiers.log), with names, addresses and
+    /// UUIDs taken out.
     public static func shareable(_ lines: [ConsoleLine], players: [String]) -> [String] {
-        lines.filter { !$0.isChat }.map { redact($0.text, players: players) }
+        ConsoleTiers.log(lines, players: players)
     }
 
     static let ipv4 = try! NSRegularExpression(pattern: #"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b"#)
@@ -190,31 +238,129 @@ public enum SessionAccess {
         public var note: String
     }
 
-    /// Never records the token. Fields are cut short so a caller can't fill the log with one request.
-    public static func record(_ request: Request?, outcome: Result<Call, Refusal>, server: String?, note: String? = nil, at: Date = Date(), to file: URL = logFile) {
-        func cut(_ s: String?, _ n: Int) -> String? { s.map { String($0.filter { !$0.isNewline }.prefix(n)) } }
-        let entry: LogEntry
+    /// The file refusals go in, beside the record of calls.
+    public static func refusalsFile(for file: URL) -> URL {
+        file.deletingPathExtension().appendingPathExtension("refusals").appendingPathExtension("jsonl")
+    }
+    /// Entries older than this go when the record is trimmed.
+    public static let keepDays = 90
+    public static let logCap = 2 << 20
+    public static let refusalsCap = 1 << 20
+    /// Refusals written per minute; the rest are counted and noted in one line.
+    public static let refusalsPerMinute = 30
+
+    /// A refused command as the record keeps it (M5): its first word only when that looks like a command's name, and
+    /// how many words followed. A session's words can hold a player's name or a message, so they aren't kept.
+    public static func safeForm(_ command: String?) -> String? {
+        guard let command, !command.isEmpty else { return nil }
+        let words = command.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard let first = words.first else { return nil }
+        let word = String(first)
+        let head = word.range(of: #"^/?[A-Za-z0-9_:.\-]{1,32}$"#, options: .regularExpression) != nil ? word : "[unreadable]"
+        return words.count > 1 ? "\(head) (+\(words.count - 1) word\(words.count == 2 ? "" : "s"))" : head
+    }
+
+    /// Never records the token. Allowed calls are written and flushed to disk before anything is sent, and false means
+    /// the entry couldn't be written, so the caller must refuse. Refusals go to their own file, best effort and
+    /// rate-limited, and always return true.
+    @discardableResult
+    public static func record(_ request: Request?, outcome: Result<Call, Refusal>, server: String?, note: String? = nil, at: Date = Date(), to file: URL = logFile) -> Bool {
+        func cut(_ s: String?, _ n: Int) -> String? {
+            s.map { String(String(String.UnicodeScalarView($0.unicodeScalars.filter { (0x20...0x7E).contains($0.value) })).prefix(n)) }
+        }
+        let caller = cut(request?.caller, 64).flatMap { $0.isEmpty ? nil : $0 } ?? "?"
         switch outcome {
         case let .success(call):
             let name: String, command: String?
             switch call {
             case .status: name = "status"; command = nil
+            case .whoami: name = "whoami"; command = nil
             case .log: name = "log"; command = nil
-            case let .run(c): name = "run"; command = c
-            case let .act(a): name = a.rawValue; command = request?.recipe.map { String($0.prefix(60)) }
+            // The owner's own fixed or listed words, so they're kept as sent (M5). They can name a player when the
+            // owner wrote one into an ask-first entry; the README says so.
+            case let .run(c, _): name = "run"; command = c
+            case let .act(a): name = a.rawValue; command = cut(request?.recipe, 60)
             }
-            entry = LogEntry(at: at, caller: cut(request?.caller, 64) ?? "?", call: name, server: cut(server, 80), command: command, allowed: true, note: cut(note, 200) ?? "")
+            let entry = LogEntry(at: at, caller: caller, call: name, server: cut(server, 80), command: command, allowed: true, note: cut(note, 200) ?? "")
+            return (try? appendStrict(entry, to: file, cap: logCap)) != nil
         case let .failure(refusal):
-            entry = LogEntry(at: at, caller: cut(request?.caller, 64) ?? "?", call: cut(request?.call, 40) ?? "?", server: cut(server ?? request?.server, 80),
-                             command: cut(request?.command, 100), allowed: false, note: refusal.message)
+            let entry = LogEntry(at: at, caller: caller, call: cut(request?.call, 40) ?? "?", server: cut(server ?? request?.server, 80),
+                                 command: safeForm(request?.command), allowed: false, note: refusal.message)
+            recordRefusal(entry, to: refusalsFile(for: file))
+            return true
         }
-        // Kept to the last 5,000 calls.
-        History.append(entry, to: file, limit: 5000)
     }
 
+    private static let refusalLock = NSLock()
+    nonisolated(unsafe) private static var refusalWindow: (start: Date, written: Int, dropped: Int) = (.distantPast, 0, 0)
+
+    static func recordRefusal(_ entry: LogEntry, to file: URL) {
+        refusalLock.lock()
+        var w = refusalWindow
+        var note: LogEntry?
+        if entry.at.timeIntervalSince(w.start) >= 60 || entry.at < w.start {
+            if w.dropped > 0 {
+                note = LogEntry(at: entry.at, caller: "GilaMonster", call: "refusals", server: nil, command: nil, allowed: false,
+                                note: "\(w.dropped) more refusal\(w.dropped == 1 ? " wasn't" : "s weren't") recorded in the minute before, to keep this file small.")
+            }
+            w = (entry.at, 0, 0)
+        }
+        let write = w.written < refusalsPerMinute
+        if write { w.written += 1 } else { w.dropped += 1 }
+        refusalWindow = w
+        refusalLock.unlock()
+        if let note { try? appendStrict(note, to: file, cap: refusalsCap) }
+        if write { try? appendStrict(entry, to: file, cap: refusalsCap) }
+    }
+
+    /// For checks: starts a fresh refusal minute.
+    static func resetRefusalWindow() { refusalLock.lock(); refusalWindow = (.distantPast, 0, 0); refusalLock.unlock() }
+
+    /// Appends one line and flushes it to disk. The file is made 0600, and a link in its place is refused.
+    static func appendStrict(_ entry: LogEntry, to file: URL, cap: Int) throws {
+        try FileOps.ensureDir(file.deletingLastPathComponent())
+        var line = try JSONStore.compactEncoder.encode(entry)
+        line.append(0x0A)
+        let fd = open(file.path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw AppError("Couldn't open the record of calls (\(String(cString: strerror(errno)))).") }
+        defer { close(fd) }
+        fchmod(fd, 0o600)
+        let wrote = line.withUnsafeBytes { raw -> Int in write(fd, raw.baseAddress, raw.count) }
+        guard wrote == line.count else { throw AppError("Couldn't write the record of calls.") }
+        guard fsync(fd) == 0 else { throw AppError("Couldn't flush the record of calls to disk.") }
+        var info = stat()
+        if fstat(fd, &info) == 0, Int(info.st_size) > cap { trim(file, cap: cap) }
+    }
+
+    /// Drops entries older than `keepDays`, then the oldest until the file is under half its cap. Written to a temporary
+    /// file, flushed and renamed over, so a crash leaves the old file or the new one.
+    public static func trim(_ file: URL, cap: Int, now: Date = Date()) {
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return }
+        let oldest = now.addingTimeInterval(-Double(keepDays) * 86_400)
+        var lines = text.split(separator: "\n").filter { line in
+            (try? JSONStore.decoder.decode(LogEntry.self, from: Data(line.utf8))).map { $0.at >= oldest } ?? false
+        }
+        var size = lines.reduce(0) { $0 + $1.utf8.count + 1 }
+        while size > cap / 2, !lines.isEmpty { size -= lines.removeFirst().utf8.count + 1 }
+        let out = lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
+        let temp = file.deletingLastPathComponent().appendingPathComponent(".\(file.lastPathComponent).trim-\(getpid())")
+        let fd = open(temp.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        let data = Data(out.utf8)
+        let ok = data.withUnsafeBytes { raw in raw.count == 0 || write(fd, raw.baseAddress, raw.count) == raw.count } && fsync(fd) == 0
+        close(fd)
+        if ok, rename(temp.path, file.path) == 0 { return }
+        unlink(temp.path)
+    }
+
+    /// Both files, newest first.
     public static func recentLog(_ count: Int = 100, from file: URL = logFile) -> [LogEntry] {
-        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
-        return text.split(separator: "\n").suffix(count).compactMap { try? JSONStore.decoder.decode(LogEntry.self, from: Data($0.utf8)) }.reversed()
+        func read(_ url: URL) -> [LogEntry] {
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+            return text.split(separator: "\n").suffix(count).compactMap { try? JSONStore.decoder.decode(LogEntry.self, from: Data($0.utf8)) }
+        }
+        let all = read(file) + read(refusalsFile(for: file))
+        return Array(all.enumerated().sorted { a, b in a.element.at != b.element.at ? a.element.at > b.element.at : a.offset > b.offset }.map(\.element).prefix(count))
     }
 
     // MARK: The token
@@ -303,9 +449,11 @@ public final class SessionSocket: @unchecked Sendable {
         guard path.utf8.count < 104 else { throw AppError("The socket's path is too long for macOS.") }
         let dir = (path as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        // Only one listener: an old socket from a crash is removed, but only if it's a socket.
+        // Only one listener: an old socket from a crash is removed, but only if it's a socket and nothing answers on
+        // it (L1). A live one belongs to another copy of GilaMonster, and is left alone.
         if let type = try? FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType {
             guard type == .typeSocket else { throw AppError("Something that isn't a socket is in the way at \(path).") }
+            guard !Self.answers(path) else { throw AppError("Another copy of GilaMonster is already answering sessions on this Mac, so this one won't. Quit the other copy, then turn this off and on.") }
             unlink(path)
         }
         let s = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -338,6 +486,27 @@ public final class SessionSocket: @unchecked Sendable {
         unlink(path)
     }
 
+    /// Most connections answered at once (M4). Past this, a new one hears that GilaMonster is busy.
+    public static let maxInFlight = 8
+    private var inFlight = 0
+    private let workers = DispatchQueue(label: "GilaMonster session connections", attributes: .concurrent)
+
+    /// Whether something answers on a socket at this path.
+    static func answers(_ path: String) -> Bool {
+        let s = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard s >= 0 else { return false }
+        defer { close(s) }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else { return false }
+        withUnsafeMutableBytes(of: &address.sun_path) { raw in
+            for (i, b) in bytes.enumerated() { raw[i] = b }
+            raw[bytes.count] = 0
+        }
+        return withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } } == 0
+    }
+
     private func acceptLoop(_ s: Int32) {
         while true {
             let client = accept(s, nil, nil)
@@ -350,22 +519,49 @@ public final class SessionSocket: @unchecked Sendable {
             guard getpeereid(client, &uid, &gid) == 0, uid == getuid() else { close(client); continue }
             var timeout = timeval(tv_sec: 3, tv_usec: 0)
             setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            // Without this a reply to a caller that already hung up would end GilaMonster with SIGPIPE. macOS refuses
+            // the option on a connection whose other end is already gone (a probe that connects and closes, L1), so
+            // such a connection is dropped unanswered: nobody is there to read the answer.
             var one: Int32 = 1
-            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            let request = Self.readLine(client)
-            let handle = self.handle
-            Task.detached {
-                var reply = await handle(request)
-                reply.append(0x0A)
-                reply.withUnsafeBytes { raw in
-                    var sent = 0
-                    while sent < raw.count {
-                        let n = write(client, raw.baseAddress!.advanced(by: sent), raw.count - sent)
-                        if n <= 0 { break }
-                        sent += n
-                    }
-                }
+            guard setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0 else { close(client); continue }
+            lock.lock()
+            let room = inFlight < Self.maxInFlight
+            if room { inFlight += 1 }
+            lock.unlock()
+            guard room else {
+                Self.send(Data(#"{"error":"GilaMonster is busy answering other sessions. Nothing was done. Try again in a moment.","ok":false}"#.utf8), to: client)
                 close(client)
+                continue
+            }
+            // Each connection is read on its own, so one slow sender can't hold up the rest.
+            let handle = self.handle
+            workers.async { [weak self] in
+                let request = Self.readLine(client)
+                Task.detached {
+                    let reply = await handle(request)
+                    Self.send(reply, to: client)
+                    close(client)
+                    self?.finished()
+                }
+            }
+        }
+    }
+
+    private func finished() { lock.lock(); inFlight -= 1; lock.unlock() }
+
+    /// For checks: connections being answered now.
+    var answering: Int { lock.lock(); defer { lock.unlock() }; return inFlight }
+
+    static func send(_ body: Data, to client: Int32) {
+        var reply = body
+        reply.append(0x0A)
+        reply.withUnsafeBytes { raw in
+            var sent = 0
+            while sent < raw.count {
+                let n = write(client, raw.baseAddress!.advanced(by: sent), raw.count - sent)
+                if n <= 0 { break }
+                sent += n
             }
         }
     }
@@ -411,7 +607,31 @@ public final class SessionAccessService {
     public var approvalWait: TimeInterval = 120
     /// What "Need More Time" adds.
     public var approvalExtension: TimeInterval = 60
-    var extraWait: [UUID: TimeInterval] = [:]
+    /// The clock ask deadlines, budgets and cooldowns run on (M2): monotonic, and still counting while the Mac sleeps.
+    /// Checks swap in their own.
+    @ObservationIgnored var clock: () -> TimeInterval = { SessionAccessService.monotonic() }
+    public nonisolated static func monotonic() -> TimeInterval { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000 }
+    /// Bumped each time session access goes off, so anything that started before can tell and send nothing (M1).
+    public internal(set) var epoch = 0
+    /// Asks shown to the owner in the last hour, and how many are allowed (M4).
+    @ObservationIgnored var askTimes: [TimeInterval] = []
+    public static let askBudget = 20
+    /// After a Deny, the same thing isn't asked again for this long (M4).
+    @ObservationIgnored var deniedUntil: [String: TimeInterval] = [:]
+    public static let denyCooldown: TimeInterval = 600
+    static func cooldownKey(_ action: SessionAction, server: String, detail: String) -> String { "\(action.rawValue)|\(server)|\(detail)" }
+    /// Console commands sent in the last minute, and how many are allowed.
+    @ObservationIgnored var runTimes: [TimeInterval] = []
+    public static let runsPerMinute = 30
+    /// Unlisted commands refused per caller, gathered into one summary a little after the last (owner, 2026-12-06).
+    @ObservationIgnored var refusedNow: [String: Int] = [:]
+    @ObservationIgnored var refusedTimer: Task<Void, Never>?
+    public var refusedSummaryDelay: TimeInterval = 20
+    /// The latest summary, for Settings, until the owner dismisses it.
+    public internal(set) var refusedSummary: String?
+    /// Set by the app: shows the summary as a notice.
+    @ObservationIgnored public var onRefusedSummary: (@MainActor (String) -> Void)?
+    static let noRecord = "The record of calls couldn't be written, so nothing was sent."
     /// Set by the app: shows the Allow notification. Nil means nobody can be asked, so every ask is refused.
     @ObservationIgnored public var onAsk: (@MainActor (SessionApproval) -> Void)?
     /// Set by the app: takes a notification away once its request is answered or lapses.
@@ -457,7 +677,7 @@ public final class SessionAccessService {
     public func apply(_ settings: SessionAccessSettings, path: String = SessionAccess.socketPath) async {
         wanted = settings.enabled
         wantedPath = path
-        guard settings.enabled else { stop(); keychainWait.setDenied(.sessionToken, false); return }
+        guard settings.enabled else { endEverything(); keychainWait.setDenied(.sessionToken, false); return }
         guard !waitingForKeychain else { return }
         guard listen() else { return }
         guard cachedToken == nil else { return }
@@ -495,6 +715,61 @@ public final class SessionAccessService {
     /// Stops listening and removes the socket.
     public func stop() { socket?.stop(); socket = nil }
 
+    /// Off (M1): closes the socket, says no to every waiting ask, ends every grant, and bumps the epoch so a request
+    /// already past its checks sends nothing. Grants don't come back when access is turned on again.
+    func endEverything() {
+        epoch += 1
+        stop()
+        for ask in waiting { finish(ask.id, .denied) }
+        revokeToday()
+        let log = logFile ?? SessionAccess.logFile
+        SessionAccess.trim(log, cap: SessionAccess.logCap)
+        SessionAccess.trim(SessionAccess.refusalsFile(for: log), cap: SessionAccess.refusalsCap)
+    }
+
+    /// Turn Off Session Access, from the menu bar or Settings. Saves the switch as off and ends everything now. When
+    /// the sealed file can't be written it's removed, which also reads as off. Turning back on is in Settings only.
+    public func turnOff(settingsFile: URL? = nil) {
+        let file = settingsFile ?? SessionAccess.settingsFile
+        var s = SessionAccess.loadSettings(from: file)
+        s.enabled = false
+        if (try? SessionAccess.saveSettings(s, to: file)) == nil { try? FileManager.default.removeItem(at: file) }
+        wanted = false
+        endEverything()
+        keychainWait.setDenied(.sessionToken, false)
+    }
+
+    /// Settings files read on the safe side because their seal was missing or wrong (C1), for Settings and the menu.
+    public internal(set) var sealNotices: [String] = []
+    public func refreshSealNotices() { sealNotices = SettingsSeal.notices }
+    public func dismissSealNotices() { SettingsSeal.dismissNotices(); sealNotices = [] }
+
+    /// The owner dismissed the refused-commands summary.
+    public func dismissRefusedSummary() { refusedSummary = nil }
+
+    /// Counts an unlisted command, and a little after the last one, says how many were refused, from whom.
+    func noteRefused(_ caller: String?) {
+        let who = SessionAccess.validCaller(caller) ?? "a session that gave no name"
+        refusedNow[who, default: 0] += 1
+        refusedTimer?.cancel()
+        let delay = refusedSummaryDelay
+        refusedTimer = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.flushRefused()
+        }
+    }
+
+    func flushRefused() {
+        guard !refusedNow.isEmpty else { return }
+        let total = refusedNow.values.reduce(0, +)
+        let who = refusedNow.keys.sorted().map { AskWords.quoted($0) }.joined(separator: ", ")
+        refusedNow.removeAll()
+        let text = "Refused \(total) console command\(total == 1 ? "" : "s") that \(total == 1 ? "isn't" : "aren't") on your lists, asked by \(who). Nothing was sent. The record of calls in Settings has the details."
+        refusedSummary = text
+        onRefusedSummary?(text)
+    }
+
     /// Replaces the token, off the main thread, and remembers the new one.
     public func newToken() async throws {
         let box = KeychainBox(keychain)
@@ -517,6 +792,7 @@ public final class SessionAccessService {
     }
 
     public func answer(_ data: Data) async -> Data {
+        let startEpoch = epoch
         let settings = SessionAccess.loadSettings()
         defer { calls += 1 }
         let log = logFile ?? SessionAccess.logFile
@@ -533,6 +809,7 @@ public final class SessionAccessService {
         let (request, decision) = SessionAccess.authorize(data, settings: settings, token: cachedToken)
         guard case let .success(call) = decision else {
             SessionAccess.record(request, outcome: decision, server: nil, to: log)
+            if case .failure(.notOnList) = decision { noteRefused(request?.caller) }
             if case let .failure(refusal) = decision { return Self.reply(["ok": false, "error": refusal.message]) }
             return Self.reply(["ok": false])
         }
@@ -562,27 +839,41 @@ public final class SessionAccessService {
             }
             SessionAccess.record(request, outcome: decision, server: chosen.map(\.profile.name).joined(separator: ", "), to: log)
             return Self.reply(["ok": true, "servers": chosen.map(Self.status)])
+        case .whoami:
+            SessionAccess.record(request, outcome: decision, server: nil, to: log)
+            // The lists and the caller's own name only. No children marks or standing permission (L3).
+            return Self.reply(["ok": true, "caller": SessionAccess.validCaller(request?.caller) ?? "?",
+                               "read": ConsoleTiers.read, "reversible": ConsoleTiers.reversible, "askFirst": settings.askFirst,
+                               "calls": ["status", "whoami", "log", "run"] + SessionAction.callable.map(\.rawValue)])
         case let .log(lines):
             let (found, why) = pick()
             guard let server = found else { return refuse(request?.server, why ?? "") }
             SessionAccess.record(request, outcome: decision, server: server.profile.name, note: "\(lines) lines", to: log)
-            return Self.reply(["ok": true, "server": server.profile.name, "lines": SessionAccess.shareable(Array(server.console.suffix(lines)), players: Self.names(server))])
-        case let .run(command):
+            return Self.reply(["ok": true, "untrusted": true, "server": server.profile.name,
+                               "lines": SessionAccess.shareable(Array(server.console.suffix(lines)), players: Self.names(server))])
+        case let .run(command, tier):
             let (found, why) = pick()
             guard let server = found else { return refuse(request?.server, why ?? "") }
             guard server.state == ServerState.running else {
                 return refuse(server.profile.name, "\(server.profile.name) isn't running under GilaMonster (it's \(server.state.title.lowercased())), so nothing was sent.")
             }
-            guard SessionAccess.allows(command, entries: settings.commands, worlds: Backups.worldFolders(server.paths.root)) else {
-                return refuse(server.profile.name, "\(server.profile.name) has no world by that name, so nothing was sent.")
+            let t = clock()
+            runTimes.removeAll { t - $0 >= 60 }
+            guard runTimes.count < Self.runsPerMinute else {
+                return refuse(server.profile.name, "Sessions have sent \(Self.runsPerMinute) commands in the last minute, which is the most GilaMonster allows. Nothing was sent. Try again in a minute.")
             }
-            let before = server.console.last?.id ?? -1
-            server.appendWrapper("A session (\(request?.caller ?? "?")) ran: \(command)", level: LogLevel.info)
-            server.send(command, by: .session(caller: request?.caller ?? "?"))
-            SessionAccess.record(request, outcome: decision, server: server.profile.name, to: log)
-            try? await Task.sleep(nanoseconds: UInt64(commandWait * 1_000_000_000))
-            let after = server.console.filter { $0.id > before && $0.origin == .server }
-            return Self.reply(["ok": true, "server": server.profile.name, "sent": command, "output": SessionAccess.shareable(after, players: Self.names(server))])
+            runTimes.append(t)
+            if let why = ConsoleTiers.aliasProblem(command, tier: tier, aliases: ConsoleTiers.aliases(root: server.paths.root)) {
+                return refuse(server.profile.name, why)
+            }
+            if tier == .askFirst {
+                return await act(.runCommand, request: request ?? SessionAccess.Request(token: nil, caller: nil, call: nil), server: server, log: log, command: command, since: startEpoch)
+            }
+            guard epoch == startEpoch else { return refuse(server.profile.name, "Session access was turned off, so nothing was sent.") }
+            guard SessionAccess.record(request, outcome: decision, server: server.profile.name, to: log) else {
+                return Self.reply(["ok": false, "error": Self.noRecord])
+            }
+            return Self.reply(await sendCommand(command, tier: tier, to: server, caller: SessionAccess.validCaller(request?.caller) ?? "?"))
         case let .act(action):
             var server: ServerController?
             if action.needsServer {
@@ -592,6 +883,17 @@ public final class SessionAccessService {
             }
             return await act(action, request: request ?? SessionAccess.Request(token: nil, caller: nil, call: nil), server: server, log: log)
         }
+    }
+
+    /// Sends a command that passed every check and is already in the record, and gathers what plausibly came back.
+    func sendCommand(_ command: String, tier: ConsoleTier, to server: ServerController, caller: String) async -> [String: Any] {
+        let before = server.console.last?.id ?? -1
+        server.appendWrapper("A session (\(caller)) ran: \(command)", level: LogLevel.info)
+        server.send(command, by: .session(caller: caller))
+        try? await Task.sleep(nanoseconds: UInt64(commandWait * 1_000_000_000))
+        let after = server.console.filter { $0.id > before && $0.origin == .server }
+        return ["ok": true, "untrusted": true, "server": server.profile.name, "sent": command, "tier": tier.rawValue,
+                "output": ConsoleTiers.output(after, command: command, tier: tier, players: Self.names(server))]
     }
 
     static func names(_ server: ServerController) -> [String] {

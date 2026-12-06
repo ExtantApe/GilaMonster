@@ -343,7 +343,7 @@ import GilaMonsterCore
     } else { check(false, "the prompt shows the action, the server's name in bold after Server:, and the session's words in quotes") }
     check(prompts.contains("(Text(\"Recipe: \").foregroundStyle(Theme.muted) + Text(AskWords.quoted(recipe)))") && prompts.contains("Text(AskWords.noName).foregroundStyle(Theme.muted)")
           && !prompts.contains("words.lead") && !prompts.contains(".truncationMode(.middle)") && !prompts.contains(".lineLimit(1).truncationMode") && prompts.contains("AskSentence(words: ask.words)"), "the prompt wraps every line, never cuts the name, and quotes the recipe")
-    check(prompts.contains("VStack(alignment: .leading, spacing: 6 * Theme.grow) {\n            Text(words.heading)"), "the lines are set apart with space that grows with the text")
+    check(prompts.contains("VStack(alignment: .leading, spacing: 6 * Theme.grow) {\n            if let command = words.command {"), "the lines are set apart with space that grows with the text")
     check(prompts.contains(".accessibilityElement(children: .ignore)\n        .accessibilityLabel(words.spoken)"), "VoiceOver reads the prompt as one element, in the same order")
     // Every place the ask is said: each button's label, the announcement when it arrives, the outcome, and the
     // notification, whose title holds only the action and the server.
