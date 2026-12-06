@@ -99,7 +99,7 @@ import Foundation
     check(controller.contains("public func stop(by source: StopSource) {") && controller.contains("public func forceStop(by source: StopSource) {")
           && controller.contains("public func restart(reason: String = \"Restart\", by source: StopSource) {") && controller.contains("public func stopExternalServer(by source: StopSource) async {"),
           "stop, force stop, restart and stopping a left-over server can't be called without a source")
-    check(controller.contains("if bare == \"stop\" {\n            noteStopAsked(source)"), "stop typed in the console is noted before it's sent")
+    check(controller.contains("if ConsoleTiers.root(text) == \"stop\" {\n            noteStopAsked(source)"), "stop typed in the console is noted before it's sent")
     check(controller.contains("ask: stopAsk,\n                                     ownShutdown: sawShutdown, crashInLog: sawCrash, note: stopNote)"), "every exit is written with what asked, or as from outside")
     check(source(app, "OverviewPage.swift").contains("server.stop(by: .button(\"Overview\"))") && source(app, "RootView.swift").contains("server.stop(by: .button(\"toolbar\"))"), "the Stop buttons say which they are")
     let model = source(app, "AppModel.swift")

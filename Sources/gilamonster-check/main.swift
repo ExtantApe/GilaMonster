@@ -6,6 +6,7 @@ import ImageIO
 //                                      port and no heap over 512 MB, so it needs no test-server lock. It audits
 //                                      itself for that at the end (LockExemptionChecks.swift).
 //   ... --backup-pause                 Only the K923 backup pause checks (and K943, K935), offline and on the stand-in jar. No TCP port.
+//   ... --console-tiers                Only the K1024 console channel checks, offline and on the stand-in jar. No TCP port.
 //   ... --with-ports                   Only the checks that listen on a real TCP port on 127.0.0.1: serving packs,
 //                                      the players' page, the map gateway, the status ping and the port check.
 //                                      Take the test-server lock first, as for every flag below that boots Paper.
@@ -230,6 +231,8 @@ func cleanUpScratch() {
 setenv("GILAMONSTER_HOME", scratch.appendingPathComponent("home").path, 1)
 setenv("GILAMONSTER_SERVERS", scratch.appendingPathComponent("servers").path, 1)
 defer { try? FileManager.default.removeItem(at: scratch) }
+// A made-up settings seal key (K1024), so checks never touch the real Keychain item.
+SettingsSeal.useKey(Data(repeating: 7, count: 32))
 
 nonisolated(unsafe) var passed = 0
 nonisolated(unsafe) var failures: [String] = []
@@ -314,6 +317,7 @@ if CommandLine.arguments.contains("--connections") {
     commandPatternChecks()
     await sessionActionChecks()
     await todayGrantChecks()
+    await consoleTierChecks()
     await launchStartChecks()
     await snapshotGateChecks()
     await labRunChecks()
@@ -363,6 +367,21 @@ if CommandLine.arguments.contains("--backup-pause") {
         await backupPauseLifecycle(jar: jar, jdk: jdk)
         await savePauseLockLifecycle(jar: jar, jdk: jdk)
         await trialCopyLifecycle(jar: jar, jdk: jdk)
+    } else { print("  skipped the stand-in part: no JDK found") }
+    ProcessWatch.shared.killLeftovers()
+    cleanUpScratch()
+    print("\n\(passed) passed, \(failures.count) failed")
+    for failure in failures { print("  - \(failure)") }
+    exit(failures.isEmpty ? 0 : 1)
+}
+
+// ... --console-tiers  Only the K1024 console channel checks: offline, then on a stand-in server (needs a JDK). No TCP port.
+if CommandLine.arguments.contains("--console-tiers") {
+    await consoleTierChecks()
+    if let jdk = await JavaManager.discover().first(where: { FileManager.default.isExecutableFile(atPath: URL(fileURLWithPath: $0.path).deletingLastPathComponent().appendingPathComponent("javac").path) }) {
+        let jar = folder("console-jar").appendingPathComponent("standin.jar")
+        do { try await buildStandIn(jdk: jdk, into: jar) } catch { failures.append("stand-in: \(error)") }
+        await consoleChannelLifecycle(jar: jar, jdk: jdk)
     } else { print("  skipped the stand-in part: no JDK found") }
     ProcessWatch.shared.killLeftovers()
     cleanUpScratch()
@@ -4310,6 +4329,8 @@ func localAddresses() -> [String] {
         await savePauseLockLifecycle(jar: root.appendingPathComponent("standin.jar"), jdk: jdk)
         // Test copies made the way backups are (K935).
         await trialCopyLifecycle(jar: root.appendingPathComponent("standin.jar"), jdk: jdk)
+        // Console commands sent by sessions, by tier (K1024).
+        await consoleChannelLifecycle(jar: root.appendingPathComponent("standin.jar"), jdk: jdk)
     } catch { failures.append("lifecycle: \(error)") }
 }
 
@@ -5168,6 +5189,7 @@ func makePack(_ name: String, _ files: [String: String], inside: String? = nil) 
     commandPatternChecks()
     await sessionActionChecks()
     await todayGrantChecks()
+    await consoleTierChecks()
     await launchStartChecks()
     await snapshotGateChecks()
     await labRunChecks()

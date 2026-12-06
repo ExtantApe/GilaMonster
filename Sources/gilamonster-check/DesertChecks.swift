@@ -133,7 +133,19 @@ import GilaMonsterCore
     // SessionAskList with its font choices taken out must be exactly the text it was before K786 (fingerprint taken
     // from main at 69f6036). Any change to wording, buttons, order, default, focus, countdown or guard changes it.
     if let start = prompts.range(of: "/// Each waiting ask with Deny and Allow.") {
-        let list = String(prompts[start.lowerBound...])
+        // K1024 added only a Deny and Turn Off button, and keeps Allow for Today off a console command's ask. Each piece
+        // is taken out by its exact text first, so the rest is still held byte for byte.
+        let k1024 = ["""
+
+                        Button("Deny and Turn Off") { if settled() { service.denyAndTurnOff(ask.id) } }
+                            .buttonStyle(.disclosureLink("power")).type(.body).fixedSize()
+                            .help("Says no, then turns session access off: every waiting ask is denied and nothing more is sent. Turn it back on in Settings.")
+                            .accessibilityLabel("Deny and turn off session access: \\(ask.words.spoken)")
+""", "if ask.canAllowForToday, let family"]
+        let k1024Back = ["", "if let family"]
+        let raw = String(prompts[start.lowerBound...])
+        check(k1024.allSatisfy { raw.contains($0) }, "the K1024 changes to the ask list are the ones put back here")
+        let list = zip(k1024, k1024Back).reduce(raw) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
         let fonts = try! NSRegularExpression(pattern: #"\.(?:font|type)\([^()]*(?:\([^()]*\)[^()]*)*\)"#)
         // K800 added layout only, and each piece is taken out by its exact text before hashing: `.fixedSize()` on the
         // four buttons, and the width the words' column asks for.

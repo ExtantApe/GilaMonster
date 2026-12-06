@@ -6,7 +6,12 @@ import Foundation
     section("Session access: commands with typed slots")
     let list = ["rewild why {world} {int} {int}", "rewild scan {world}", "mayor check {player} {player}", "list"]
     let worlds = ["world", "made_up_nether", "Creative-2"]
-    func allowed(_ c: String, worlds w: [String]? = worlds) -> Bool { SessionAccess.allows(SessionAccess.normalize(c), entries: list, worlds: w) }
+    // The slot matcher stays for later slices; the K1024 console channel itself takes exact entries only.
+    func allowed(_ c: String, worlds w: [String]? = worlds) -> Bool {
+        let n = SessionAccess.normalize(c)
+        guard ConsoleTiers.characterProblem(c) == nil else { return false }
+        return list.contains { CommandPattern.isPattern($0) ? CommandPattern.problem($0) == nil && CommandPattern.matches(n, pattern: $0, worlds: w) : $0 == n }
+    }
 
     check(allowed("rewild why world 120 -64"), "a pattern filled with the right types is allowed")
     check(allowed("/rewild   scan made_up_nether"), "with a slash and extra spaces too")
@@ -28,27 +33,33 @@ import Foundation
     check(allowed("rewild scan anything_shaped", worlds: nil), "before a server is chosen, a world only has to look like one")
     check(!allowed("rewild scan anything_shaped"), "and the server's real worlds decide after")
 
-    var on = SessionAccessSettings(); on.enabled = true; on.commands = list
+    var on = SessionAccessSettings(); on.enabled = true; on.askFirst = list
     let token = "made-up-token-0123456789abcdef"
     func decide(_ command: String) -> Result<SessionAccess.Call, SessionAccess.Refusal> {
         let body = try! JSONSerialization.data(withJSONObject: ["token": token, "caller": "Made-up Session", "call": "run", "command": command])
         return SessionAccess.authorize(body, settings: on, token: token).1
     }
-    equal(decide("rewild why world 1 -2"), .success(.run(command: "rewild why world 1 -2")), "authorize lets a filled pattern through")
+    if case .failure(.notOnList) = decide("rewild why world 1 -2") { check(true, "the console channel doesn't fill patterns: a filled pattern is refused") } else { check(false, "the console channel doesn't fill patterns: a filled pattern is refused") }
+    if case .failure(.notOnList) = decide("rewild scan {world}") { check(true, "and a pattern saved by hand allows nothing, not even its own text") } else { check(false, "and a pattern saved by hand allows nothing, not even its own text") }
     equal(decide("rewild why world 1 -2\nop MadeUp"), .failure(.lineBreak), "a second command after a line break: refused")
-    if case .failure(.notOnList) = decide("rewild why world 1 -2 && op MadeUp") { check(true, "refused at authorize: chained commands") } else { check(false, "refused at authorize: chained commands") }
+    if case .failure(.characters) = decide("rewild why world 1 -2 && op MadeUp") { check(true, "refused at authorize: chained commands") } else { check(false, "refused at authorize: chained commands") }
 
     for pattern in ["lp user {player} permission set x", "op {player}", "deop {player}", "whitelist add {player}", "ban {player}",
                     "pardon {player}", "kick {player}", "stop {int}", "rewild approve {world}", "minecraft:op {player}", "luckperms user {player} info",
                     "tp {player} {player}", "give {player} diamond {int}"] {
         check(SessionAccess.problem(adding: pattern) != nil, "a pattern for a write command is refused: \(pattern)")
+        check(CommandPattern.problem(pattern) != nil, "and the slot checker refuses it too: \(pattern)")
     }
     for bad in ["{player} kick", "rewild scan {worlds}", "rewild scan x{world}", "rewild scan {world", "rewild scan"] where bad != "rewild scan" {
         check(SessionAccess.problem(adding: bad) != nil, "a malformed pattern is refused: \(bad)")
     }
     check(SessionAccess.problem(adding: "rewild scan") == nil, "a plain command still goes on as written")
-    for good in list { check(SessionAccess.problem(adding: good) == nil, "allowed on the list: \(good)") }
-    check(!SessionAccess.allows("rewild scan world", entries: ["rewild scan {worlds}"], worlds: nil), "a malformed pattern saved by hand allows nothing")
+    for good in list where CommandPattern.isPattern(good) {
+        check(CommandPattern.problem(good) == nil, "a well-formed read pattern passes the slot checker: \(good)")
+        check(SessionAccess.problem(adding: good) != nil, "but the ask-first list takes exact words only: \(good)")
+    }
+    check(SessionAccess.problem(adding: "list") != nil, "a fixed read command isn't added twice")
+    check(!CommandPattern.matches("rewild scan world", pattern: "rewild scan {worlds}", worlds: nil), "a malformed pattern matches nothing")
     equal(CommandPattern.example("rewild why {world} {int} {int}"), "rewild why world 120 -64", "Settings shows an example")
     equal(CommandPattern.example("mayor check {player} {player}"), "mayor check MadeUp_Fox Sample42", "with two different players")
 

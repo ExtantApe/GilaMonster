@@ -20,7 +20,10 @@ import Security
     do { try SessionPermission.save(SessionPermission(childrenMayPlay: true, standing: true), meta: meta) } catch { refused = true }
     check(refused, "saving standing permission for a marked server is refused")
     write(#"{"childrenMayPlay":false,"standing":true}"#, SessionPermission.file(meta: meta))
-    check(SessionPermission.load(meta: meta).skipsPrompt, "only a cleared mark plus standing permission skips the prompt")
+    p = SessionPermission.load(meta: meta)
+    check(p.childrenMayPlay && !p.skipsPrompt, "a cleared mark written by hand, without GilaMonster's seal, counts as marked (C1)")
+    try? SessionPermission.save(SessionPermission(childrenMayPlay: false, standing: true), meta: meta)
+    check(SessionPermission.load(meta: meta).skipsPrompt, "only a cleared mark plus standing permission, saved by GilaMonster, skips the prompt")
     for (call, kind) in [("start", SessionAction.Kind.ask), ("stop", .ask), ("restart", .ask), ("publish", .ask), ("handoff", .ask),
                          ("hosting-start", .ask), ("hosting-stop", .ask), ("hosting-add", .ask), ("hosting-remove", .ask),
                          ("hosting-status", .read), ("backup-status", .read), ("gate-check", .read),
@@ -51,6 +54,9 @@ import Security
     defer { try? SessionAccess.saveSettings(SessionAccessSettings()) }
     guard let token = checkedSessionToken(kc, for: "Session actions") else { return }
     func call(_ name: String, _ extra: [String: Any] = [:]) async -> [String: Any] {
+        // These checks predate the ask limits and the refusal rate limit (K1024 M4, M5), which ConsoleTierChecks
+        // covers, so each call starts with them cleared.
+        service.deniedUntil.removeAll(); service.askTimes.removeAll(); SessionAccess.resetRefusalWindow()
         var body: [String: Any] = ["token": token, "caller": "Made-up Session", "call": name, "server": "Made-up Actions"]
         body.merge(extra) { $1 }
         let reply = await service.answer(try! JSONSerialization.data(withJSONObject: body))

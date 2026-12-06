@@ -854,7 +854,8 @@ public final class ServerController: Identifiable {
         guard !text.isEmpty, let process else { return }
         append(">\u{00A0}\(text)", level: .info, origin: .command)
         let bare = text.hasPrefix("/") ? String(text.dropFirst()) : text
-        if bare == "stop" {
+        // Any namespace or capitalization counts (K1024 H1): `minecraft:stop` stops the server just the same.
+        if ConsoleTiers.root(text) == "stop" {
             noteStopAsked(source)
             // The person's own command isn't held (K943), but they're told when it cuts another tool's copy short.
             stopWait = nil

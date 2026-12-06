@@ -37,6 +37,9 @@ public enum CommandPattern {
         "stop", "restart", "kick", "kill", "give", "gamemode", "tp", "teleport", "execute", "sudo", "clear", "effect",
         "setblock", "fill", "summon", "data", "attribute", "item", "enchant", "xp", "experience", "tell", "msg", "w", "say",
         "me", "tellraw", "title", "function", "reload", "plugman", "eco", "money", "mute", "unmute", "tempban", "jail",
+        // K1024 security review (H2).
+        "save-off", "transfer", "dialog", "scoreboard", "team", "clone", "place", "spreadplayers", "worldborder", "gamerule",
+        "forceload", "spawnpoint", "tick", "damage", "ride", "loot",
     ]
     static let writePairs: Set<String> = ["rewild approve", "rewild reset", "rewild undo", "mayor set", "mayor grant", "mayor remove", "sheriff set", "sheriff add", "sheriff remove"]
 
