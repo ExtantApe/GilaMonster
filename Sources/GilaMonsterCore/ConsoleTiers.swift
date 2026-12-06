@@ -50,7 +50,15 @@ public enum ConsoleTiers {
     }
 
     /// True for stop and restart under any namespace or capitalization.
-    public static func isPower(_ command: String) -> Bool { powerRoots.contains(root(command)) }
+    /// Any word counts, not only the first, so `execute run stop` and `execute as @p run minecraft:restart` can't carry
+    /// a stop past the lists. A word that merely is stop or restart (a player called Stop) is refused too: failing closed.
+    public static func isPower(_ command: String) -> Bool {
+        command.split(separator: " ").contains { word in
+            var w = word.lowercased()
+            while w.hasPrefix("/") { w.removeFirst() }
+            return powerRoots.contains(w.split(separator: ":", omittingEmptySubsequences: false).last.map(String.init) ?? w)
+        }
+    }
 
     /// The fixed tier this exact, normalized command is in, or nil.
     public static func fixedTier(_ command: String) -> ConsoleTier? {

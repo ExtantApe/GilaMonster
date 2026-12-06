@@ -7,7 +7,7 @@ import Security
 /// servers that never start, a fake clock, a throwaway keychain and a socket under /private/tmp.
 @MainActor func consoleTierChecks() async {
     section("Console tiers: stop and restart are never console commands (H1)")
-    for power in ["stop", "minecraft:stop", "spigot:restart", "restart", "/STOP", "Minecraft:Stop now", "//minecraft:stop", "bukkit:RESTART 5"] {
+    for power in ["stop", "minecraft:stop", "spigot:restart", "restart", "/STOP", "Minecraft:Stop now", "//minecraft:stop", "bukkit:RESTART 5", "execute run stop", "execute as @p run minecraft:stop", "minecraft:execute run restart", "execute run /Minecraft:Stop"] {
         if case .failure(.power) = ConsoleTiers.decide(power, askFirst: [power]) { check(true, "refused as power, even when listed: \(power)") }
         else { check(false, "refused as power, even when listed: \(power)") }
         check(ConsoleTiers.problem(addingAskFirst: power) != nil, "and Settings won't list it: \(power)")

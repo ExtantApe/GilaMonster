@@ -870,6 +870,11 @@ public final class SessionAccessService {
                 return await act(.runCommand, request: request ?? SessionAccess.Request(token: nil, caller: nil, call: nil), server: server, log: log, command: command, since: startEpoch)
             }
             guard epoch == startEpoch else { return refuse(server.profile.name, "Session access was turned off, so nothing was sent.") }
+            // save-all writes region files even while saving is paused, so it waits out a backup or a job on this server.
+            if tier != .read {
+                if Backups.writing { return refuse(server.profile.name, "A backup is being written, so nothing was sent. Try again when it's done.") }
+                if let busy = server.busyWith { return refuse(server.profile.name, "\(busy) is in progress on \(server.profile.name), so nothing was sent. Try again when it's done.") }
+            }
             guard SessionAccess.record(request, outcome: decision, server: server.profile.name, to: log) else {
                 return Self.reply(["ok": false, "error": Self.noRecord])
             }
