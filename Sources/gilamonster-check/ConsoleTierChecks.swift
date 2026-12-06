@@ -323,7 +323,13 @@ import Security
     check(SessionSocket.answers(socketPath), "the first still answers")
     await checkUntil(5, "the probes are done") { slow.answering == 0 }
     var held: [Int32] = []
-    for _ in 0..<SessionSocket.maxInFlight { let fd = unixConnect(socketPath); if fd >= 0 { let n = "x\n".withCString { write(fd, $0, 2) }; check(n == 2, "a held connection was taken: \(n), errno \(errno)"); held.append(fd) } }
+    // A connect can be refused for a moment while the listener's backlog is full, so each one is tried again until it is taken.
+    for _ in 0..<SessionSocket.maxInFlight {
+        var fd: Int32 = -1
+        for _ in 0..<50 { fd = unixConnect(socketPath); if fd >= 0 { break }; try? await Task.sleep(nanoseconds: 20_000_000) }
+        check(fd >= 0, "a connection to hold was made")
+        if fd >= 0 { let n = "x\n".withCString { write(fd, $0, 2) }; check(n == 2, "a held connection was taken: \(n), errno \(errno)"); held.append(fd) }
+    }
     await checkUntil(5, "\(SessionSocket.maxInFlight) connections are being answered") { slow.answering == SessionSocket.maxInFlight }
     let extra = unixConnect(socketPath)
     let busy = unixReadLine(extra)

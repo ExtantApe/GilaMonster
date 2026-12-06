@@ -471,7 +471,7 @@ public final class SessionSocket: @unchecked Sendable {
         umask(old)
         guard bound == 0 else { close(s); throw AppError("Couldn't open the socket (\(String(cString: strerror(errno))))") }
         chmod(path, 0o600)
-        guard listen(s, 8) == 0 else { close(s); unlink(path); throw AppError("Couldn't listen on the socket.") }
+        guard listen(s, 16) == 0 else { close(s); unlink(path); throw AppError("Couldn't listen on the socket.") }
         lock.lock(); fd = s; lock.unlock()
         let thread = Thread { [weak self] in self?.acceptLoop(s) }
         thread.name = "GilaMonster session access"
