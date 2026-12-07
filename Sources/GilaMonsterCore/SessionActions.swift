@@ -266,33 +266,39 @@ extension SessionAccessService {
     public func makeAwayPass(server: ServerController, ends: Date, cap: Int) async throws -> AwayPass {
         func refuse(_ why: String) -> AwayPassRefusal { AwayPassRefusal(why) }
         guard SessionAccess.loadSettings().enabled else { throw refuse("Session access is off, so there's nothing for an away pass to allow. Turn it on in Settings first.") }
-        if let pass = awayPass, lapse(pass) == nil {
-            throw refuse("An away pass for \(pass.serverName) is already running. End it first.")
-        }
+        try endLapsedOrRefuse()
         guard AwayPass.isOfferable(isLab: server.isLab, isTrialCopy: server.isTrialCopy) else {
             throw refuse("An away pass can't be made for the Lab or a test copy.")
         }
         guard servers().contains(where: { $0 === server }) else { throw refuse("That server isn't in GilaMonster any more.") }
         let startEpoch = epoch
-        let print = await JarPrint.readDetached(root: server.paths.root, jarName: server.profile.software.jarName, pending: server.pending.map(\.id))
+        let print = await JarPrint.readDetached(root: server.paths.root, jarName: server.profile.software.jarName, pending: server.pending.map(JarPrint.Waiting.init))
         // Things may have moved while the jars were read.
         guard epoch == startEpoch, SessionAccess.loadSettings().enabled else { throw refuse("Session access was turned off while the jars were read, so no pass was made.") }
-        if let pass = awayPass, lapse(pass) == nil {
-            throw refuse("An away pass for \(pass.serverName) is already running. End it first.")
-        }
+        try endLapsedOrRefuse()
         let pass = try AwayPass.make(serverID: server.profile.id, serverName: server.profile.name, isLab: server.isLab, isTrialCopy: server.isTrialCopy,
                                      ends: ends, cap: cap, print: print, epoch: epoch, now: now(), tick: tick())
         guard SessionAccess.recordPass("away-pass-made", pass: pass, at: now(), to: logFile ?? SessionAccess.logFile) else {
             throw refuse("The record of calls couldn't be written, so no pass was made.")
         }
         awayPass = pass
-        onAwayPass?("Away pass made for \(pass.serverName): up to \(pass.cap) start\(pass.cap == 1 ? "" : "s"), stops or restarts with nobody online, until \(pass.ends.formatted(date: .omitted, time: .shortened)).", false)
+        onAwayPass?("Away pass made for \(AwayPassWords.shown(pass.serverName)): up to \(pass.cap) start\(pass.cap == 1 ? "" : "s"), stops or restarts with nobody online, until \(pass.ends.formatted(date: .omitted, time: .shortened)).", false)
         startLapseTimer()
         return pass
     }
 
-    /// Ends the pass, if there is one: kept for the menu, recorded best effort, and the owner is told.
-    public func endAwayPass(_ why: AwayPassEnd) {
+    /// A pass that has lapsed but not yet been ended (its time ran out between minute checks, say) is ended now, with
+    /// its reason, so it gets its away-pass-ended line and shows as the last pass before a new one replaces it (K1024
+    /// review F5). A live one refuses.
+    private func endLapsedOrRefuse() throws {
+        guard let pass = awayPass else { return }
+        if let why = lapse(pass) { endAwayPass(why); return }
+        throw AwayPassRefusal("An away pass for \(AwayPassWords.shown(pass.serverName)) is already running. End it first.")
+    }
+
+    /// Ends the pass, if there is one: kept for the menu, recorded best effort, and the owner is told unless `tell` is
+    /// false.
+    public func endAwayPass(_ why: AwayPassEnd, tell: Bool = true) {
         guard let pass = awayPass else { return }
         awayPass = nil
         lapseTimer?.cancel()
@@ -300,7 +306,13 @@ extension SessionAccessService {
         let at = now()
         lastAwayPass = EndedAwayPass(pass: pass, why: why, at: at)
         SessionAccess.recordPass("away-pass-ended", pass: pass, ended: why, at: at, to: logFile ?? SessionAccess.logFile)
-        onAwayPass?("The away pass for \(pass.serverName) ended: \(why.words)", why.urgent)
+        if tell { onAwayPass?("The away pass for \(AwayPassWords.shown(pass.serverName)) ended: \(why.words)", why.urgent) }
+    }
+
+    /// Called by the app as it quits (K1024 review F6): a pass lives only in memory, so quitting ends it, and this
+    /// writes its away-pass-ended line, best effort, as turned off. No notice or speech, since the app is going away.
+    public func appWillQuit() {
+        endAwayPass(.turnedOff, tell: false)
     }
 
     /// Why the pass has ended by itself, or nil while it's live: its clocks, the epoch, its cap, or its server gone.
@@ -337,7 +349,7 @@ extension SessionAccessService {
         if action == .runCommand { return .ask }
         passBranch: if AwayPass.covers(action), let pass = awayPass, pass.serverID == server.profile.id {
             if let why = lapse(pass) { endAwayPass(why); break passBranch }
-            let fresh = await JarPrint.readDetached(root: server.paths.root, jarName: server.profile.software.jarName, pending: server.pending.map(\.id))
+            let fresh = await JarPrint.readDetached(root: server.paths.root, jarName: server.profile.software.jarName, pending: server.pending.map(JarPrint.Waiting.init))
             guard let again = awayPass, again.id == pass.id else { break passBranch }
             if let why = lapse(again) ?? again.print.end(comparedWith: fresh) { endAwayPass(why); break passBranch }
             let who: Online
@@ -345,8 +357,15 @@ extension SessionAccessService {
             switch who {
             case .nobody:
                 // Ended while checking: go on as if there were no pass.
+                guard awayPass?.id == pass.id else { break passBranch }
+                // The print is read once more, after the online check, so a jar or staged file swapped in while that
+                // ran is caught (K1024 review F4). This read is the last await before act() uses the slot: from here
+                // to `spend` everything is synchronous on the main actor. What's left is the read itself. Hashing is
+                // off the main thread, so a file changed after it was hashed and before the slot is used goes unseen
+                // until the next covered call, and so does anything that changes after the action is done.
+                let last = await JarPrint.readDetached(root: server.paths.root, jarName: server.profile.software.jarName, pending: server.pending.map(JarPrint.Waiting.init))
                 guard let still = awayPass, still.id == pass.id else { break passBranch }
-                if let why = lapse(still) { endAwayPass(why); break passBranch }
+                if let why = lapse(still) ?? still.print.end(comparedWith: last) { endAwayPass(why); break passBranch }
                 return .pass(pass.id)
             case .someone:
                 return .ask
@@ -589,7 +608,7 @@ extension SessionAccessService {
                 // Told once it's recorded, so the console and the notice never say something went ahead that didn't.
                 let words = AskWords(caller: caller, action: action, recipe: nil, server: server.profile.name)
                 server.appendWrapper("Away pass, and nobody was online: \(words.spoken).", level: .info)
-                onAwayPass?(AskWords.wentAheadOnPass(words, used: pass.used, cap: pass.cap), false)
+                onAwayPass?(AwayPassWords.clean(AskWords.wentAheadOnPass(words, used: pass.used, cap: pass.cap)), false)
             }
         }
 

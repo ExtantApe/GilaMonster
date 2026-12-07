@@ -46,7 +46,9 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
         }
         // The away pass (K1024): made, each action it let through, and how it ended, each said and shown as a notice.
         // An end because something changed under it (a jar, the waiting changes, the clock) is said urgently.
-        service.onAwayPass = { text, urgent in
+        // The text is cleaned once more here (K1024 review F7), so no control or bidi character reaches a notice or speech.
+        service.onAwayPass = { raw, urgent in
+            let text = AwayPassWords.clean(raw)
             SessionPrompts.log.notice("Away pass: \(text, privacy: .public)")
             Announcer.say(text, urgent: urgent, force: true, always: true)
             SessionPrompts.notice(text, title: urgent ? "Away pass ended early" : "Away pass")

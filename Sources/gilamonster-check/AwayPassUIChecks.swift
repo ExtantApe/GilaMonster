@@ -108,6 +108,35 @@ import Foundation
     equal(AwayPassWords.revokeTitle(passLive: false), "Revoke Today's Allows", "Revoke keeps its name with no pass")
     equal(AwayPassWords.revokeTitle(passLive: true), "Revoke Today's Allows and End Away Pass", "and says it ends the pass while there is one")
 
+    section("Away pass words take out control and bidi characters (K1024 review F7)")
+    let bad: (Unicode.Scalar) -> Bool = { [.control, .format, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) }
+    let tricky = "Made-up\u{202E}Server\u{2067}\u{200B}\r\n\u{0000}\u{2029}\u{FEFF}"
+    equal(AwayPassWords.clean(tricky), "Made-upServer", "clean takes out bidi overrides and isolates, zero-width marks, line breaks and controls")
+    equal(AwayPassWords.clean("Made-up Server ünïcode 🌵"), "Made-up Server ünïcode 🌵", "and leaves ordinary letters, spaces and emoji alone")
+    equal(AwayPassWords.shown("\u{202E}\u{2066}\n"), AskWords.unnamed, "a name with nothing readable left is called an unnamed server")
+    let trickyLines = [AwayPassWords.children(server: tricky, mayPlay: true), AwayPassWords.children(server: tricky, mayPlay: false),
+                       AwayPassWords.waiting(server: tricky, summaries: ["Install\u{202E}MadeUp\n"]).line,
+                       AwayPassWords.ended(serverName: tricky, why: .revoked, at: now, calendar: calendar)]
+        + AwayPassWords.waiting(server: tricky, summaries: ["Install\u{202E}MadeUp\n"]).items
+    check(!trickyLines.contains { $0.unicodeScalars.contains(where: bad) }, "the window's context lines and the ended line carry none")
+    if let p = try? AwayPass.make(serverID: UUID(), serverName: tricky, isLab: false, isTrialCopy: false, ends: now.addingTimeInterval(3600), cap: 2,
+                                  print: JarPrint(server: "aa", plugins: [:], pending: []), epoch: 0, now: now, tick: 1) {
+        var q = p
+        _ = q.spend(.start, at: now)
+        let menuLines = [AwayPassWords.status(q, now: now, calendar: calendar)] + AwayPassWords.actionLines(q, calendar: calendar)
+        check(!menuLines.contains { $0.unicodeScalars.contains(where: bad) } && menuLines.allSatisfy { $0.contains("Made-upServer") }, "and so do the menu's status and action lines")
+    } else { check(false, "a made-up pass with an odd name could be made") }
+    let windowFile = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("GilaMonster/AwayPassWindow.swift"), encoding: .utf8)) ?? ""
+    check(windowFile.contains("Text(AwayPassWords.shown(server.displayName))"), "the window's server picker shows names cleaned")
+
+    section("Away pass clock wording says what's true (K1024 review F8)")
+    check(AwayPassWords.earlyEnd.contains("set back past the moment you made it") && AwayPassWords.earlyEnd.contains("never runs longer than you chose"),
+          "the early-end line says a clock set back past the making ends it, and that it never runs longer than chosen")
+    check(AwayPassEnd.clockBack.words.contains("back past the moment you made it"), "and so does the clock-back end")
+    check(AwayPassWords.earlyEnd.contains("plugins update folder") && AwayPassWords.earlyEnd.contains("server.properties aren't checked"),
+          "it names the update folder and says config files aren't checked")
+
     section("Away pass wording is plain")
     var lines = [AwayPassWords.intro, AwayPassWords.earlyEnd, line, offer.make ?? "", AwayPassWords.revokeTitle(passLive: true),
                  AwayPassWords.children(server: name, mayPlay: true), AwayPassWords.children(server: name, mayPlay: false), seven.line,
@@ -135,4 +164,8 @@ import Foundation
     let prompts = (try? String(contentsOf: app.appendingPathComponent("SessionPrompts.swift"), encoding: .utf8)) ?? ""
     check(prompts.contains("service.onAwayPass") && prompts.contains("Announcer.say(text, urgent: urgent"),
           "the app announces each pass notice, urgently when the service says so")
+    check(prompts.contains("let text = AwayPassWords.clean(raw)"), "and cleans the text before it's logged, said or shown")
+    if let quit = appModel.range(of: "func applicationWillTerminate") {
+        check(appModel[quit.upperBound...].prefix(400).contains("SessionAccessService.shared.appWillQuit()"), "the quit hook ends the away pass through the service")
+    } else { check(false, "the app has a quit hook") }
 }

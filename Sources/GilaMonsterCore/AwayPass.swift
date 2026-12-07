@@ -54,46 +54,80 @@ public struct AwayPassRefusal: Error, Equatable, Sendable, CustomStringConvertib
     public var description: String { message }
 }
 
-/// The sha256 of a server's jar and every plugin jar, plus its waiting changes, at the moment a pass is made. A pass
-/// ends when a fresh print differs, or can't be made.
+/// The sha256 of a server's jar, every plugin jar and every jar waiting in `plugins/update`, plus its waiting changes
+/// and the bytes of each file they've staged, at the moment a pass is made. A pass ends when a fresh print differs, or
+/// can't be made. Live config files (server.properties, plugin configs) aren't part of it.
 public struct JarPrint: Sendable, Equatable {
+    /// One waiting change as the print sees it: its id, and the file it staged in `.gilamonster/staged`, if any.
+    public struct Waiting: Sendable, Equatable {
+        public let id: UUID
+        public let stagedFile: String?
+        public init(id: UUID, stagedFile: String? = nil) { self.id = id; self.stagedFile = stagedFile }
+        public init(_ change: PendingChange) {
+            switch change.kind {
+            case let .software(stagedFile, _, _), let .pluginInstall(_, stagedFile, _, _, _): self.init(id: change.id, stagedFile: stagedFile)
+            case .config, .pluginRemove, .pluginToggle, .playerRestore: self.init(id: change.id)
+            }
+        }
+    }
+
     /// The server jar's sha256, in hex.
     public let server: String
     /// Each plugin jar's file name and sha256, in hex.
     public let plugins: [String: String]
-    /// The ids of the waiting changes, sorted, so the order they were added in doesn't matter.
+    /// Each jar in `plugins/update`, which Paper swaps in at the next start, by file name and sha256 (K1024 review F1).
+    public let update: [String: String]
+    /// The waiting changes, sorted, so the order they were added in doesn't matter. Each is its id, and for a change
+    /// with a staged file, the id, a colon and that file's sha256 (K1024 review F2).
     public let pending: [String]
 
-    public init(server: String, plugins: [String: String], pending: [String]) {
+    public init(server: String, plugins: [String: String], update: [String: String] = [:], pending: [String]) {
         self.server = server
         self.plugins = plugins
+        self.update = update
         self.pending = pending.sorted()
     }
 
-    /// Reads the print, or nil when anything can't be read: a missing or unreadable server jar, a jar name that
-    /// isn't a plain file name, a plugins folder that exists but can't be listed, or a plugin jar that can't be read.
-    /// A server with no plugins folder has no plugins. Reads whole jars, so call `read` from off the main thread.
-    public static func read(root: URL, jarName: String, pending: [UUID]) -> JarPrint? {
+    /// Reads the print, or nil when anything can't be read: a missing or unreadable server jar, a jar or staged file
+    /// name that isn't a plain file name, a plugins or update folder that exists but can't be listed, or a plugin jar,
+    /// update jar or staged file that can't be read. A server with no plugins folder has no plugins, and one with no
+    /// update folder has no updates. Reads whole jars, so call `read` from off the main thread.
+    public static func read(root: URL, jarName: String, pending: [Waiting]) -> JarPrint? {
+        let paths = ServerPaths(root: root)
         guard isPlainName(jarName), let server = sha256(of: root.appendingPathComponent(jarName)) else { return nil }
-        let pluginsDir = ServerPaths(root: root).plugins
-        var plugins: [String: String] = [:]
+        guard let plugins = jars(in: paths.plugins) else { return nil }
+        guard let update = jars(in: paths.plugins.appendingPathComponent("update", isDirectory: true)) else { return nil }
+        var waiting: [String] = []
+        for change in pending {
+            guard let file = change.stagedFile else { waiting.append(change.id.uuidString); continue }
+            guard isPlainName(file), let sum = sha256(of: paths.staged.appendingPathComponent(file)) else { return nil }
+            waiting.append("\(change.id.uuidString):\(sum)")
+        }
+        return JarPrint(server: server, plugins: plugins, update: update, pending: waiting)
+    }
+
+    /// The sha256 of each `.jar` directly in `dir`, by file name. Empty when there's nothing at `dir`; nil when
+    /// something is there that can't be listed (a file, a broken link, a folder without permission) or a jar in it
+    /// can't be read.
+    static func jars(in dir: URL) -> [String: String]? {
+        var out: [String: String] = [:]
         var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: pluginsDir.path, isDirectory: &isDir) {
-            guard isDir.boolValue, let names = try? FileManager.default.contentsOfDirectory(atPath: pluginsDir.path) else { return nil }
+        if FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir) {
+            guard isDir.boolValue, let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return nil }
             for name in names where name.lowercased().hasSuffix(".jar") {
-                guard let sum = sha256(of: pluginsDir.appendingPathComponent(name)) else { return nil }
-                plugins[name] = sum
+                guard let sum = sha256(of: dir.appendingPathComponent(name)) else { return nil }
+                out[name] = sum
             }
-        } else if (try? FileManager.default.attributesOfItem(atPath: pluginsDir.path)) != nil {
+        } else if (try? FileManager.default.attributesOfItem(atPath: dir.path)) != nil {
             // Something is there (a broken link, say) that can't be looked into.
             return nil
         }
-        return JarPrint(server: server, plugins: plugins, pending: pending.map(\.uuidString))
+        return out
     }
 
     /// `read`, on a detached task so big jars don't hold up the main thread. The caller rechecks the pass after the
     /// await, since it may have ended meanwhile.
-    public static func readDetached(root: URL, jarName: String, pending: [UUID]) async -> JarPrint? {
+    public static func readDetached(root: URL, jarName: String, pending: [Waiting]) async -> JarPrint? {
         await Task.detached(priority: .userInitiated) { read(root: root, jarName: jarName, pending: pending) }.value
     }
 

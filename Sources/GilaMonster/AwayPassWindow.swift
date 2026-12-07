@@ -129,7 +129,7 @@ struct AwayPassForm: View {
     @ViewBuilder private var choices: some View {
         Picker("Server", selection: $serverID) {
             ForEach(offered, id: \.profile.id) { server in
-                Text(server.displayName).tag(Optional(server.profile.id))
+                Text(AwayPassWords.shown(server.displayName)).tag(Optional(server.profile.id))
             }
         }
         .focused($pickerFocused)

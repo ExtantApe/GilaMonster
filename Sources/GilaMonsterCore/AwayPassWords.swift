@@ -5,6 +5,24 @@ import Foundation
 // AwayPass's and SessionAccessService's, unchanged.
 
 public enum AwayPassWords {
+    /// Takes out control characters, format characters (bidi overrides and isolates, zero-width marks) and line and
+    /// paragraph separators, so a server name or a waiting change's summary can't reorder, hide or break the line it's
+    /// shown or spoken in (K1024 review F7). Every away pass line built from those words goes through here.
+    public static func clean(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.filter { s in
+            switch s.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: false
+            default: true
+            }
+        }))
+    }
+
+    /// A server's name as the away pass shows and says it: cleaned, and "unnamed server" when nothing readable is left.
+    public static func shown(_ name: String) -> String {
+        let c = clean(name)
+        return c.trimmingCharacters(in: .whitespaces).isEmpty ? AskWords.unnamed : c
+    }
+
     /// The quick buttons in the window, in hours.
     public static let quickHours = [1, 4, 8, 12]
 
@@ -75,13 +93,16 @@ public enum AwayPassWords {
 
     /// The children line for the chosen server.
     public static func children(server: String, mayPlay: Bool) -> String {
-        mayPlay
+        let server = shown(server)
+        return mayPlay
             ? "Children may play on \(server). The pass still acts only when nobody is online."
             : "\(server) isn't marked as a server children may play on."
     }
 
     /// The waiting changes line for the chosen server, and up to `shown` of them by name.
     public static func waiting(server: String, summaries: [String], shown: Int = 5) -> (line: String, items: [String]) {
+        let server = AwayPassWords.shown(server)
+        let summaries = summaries.map(clean)
         if summaries.isEmpty { return ("\(server) has no waiting changes.", []) }
         let count = summaries.count
         let line = "\(server) has \(count) waiting change\(count == 1 ? "" : "s"). A start or restart under the pass applies \(count == 1 ? "it" : "them"):"
@@ -91,7 +112,7 @@ public enum AwayPassWords {
     }
 
     /// What ends the pass before its time.
-    public static let earlyEnd = "It ends early if the server jar, any plugin jar or the waiting changes change, when its last action is used, when you end it, and when session access is turned off. It lives only while GilaMonster is open, so quitting ends it, and the Mac has to be awake for it to act."
+    public static let earlyEnd = "It ends early if the server jar, any plugin jar, a jar waiting in the plugins update folder or the waiting changes change, when its last action is used, when you end it, and when session access is turned off. It also ends if the Mac's clock is set back past the moment you made it. However the clock is moved, it never runs longer than you chose, because a timer the clock can't move ends it on time. It lives only while GilaMonster is open, so quitting ends it, and the Mac has to be awake for it to act. Config files such as server.properties aren't checked."
 
     /// The error line's opening words, so it isn't told apart by its colour alone.
     public static func error(_ message: String) -> String { "Couldn't make the pass. \(message)" }
@@ -106,7 +127,7 @@ public enum AwayPassWords {
     public static func status(_ pass: AwayPass, now: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
         let left = pass.ends.timeIntervalSince(now)
         let time = left > 0 ? "\(span(left)) left" : "ending now"
-        return "Away pass on \(pass.serverName) until \(clock(pass.ends, calendar: calendar)), \(time), \(pass.remaining) of \(pass.cap) action\(pass.cap == 1 ? "" : "s") left"
+        return "Away pass on \(shown(pass.serverName)) until \(clock(pass.ends, calendar: calendar)), \(time), \(pass.remaining) of \(pass.cap) action\(pass.cap == 1 ? "" : "s") left"
     }
 
     /// The past tense of an action the pass covers.
@@ -121,12 +142,12 @@ public enum AwayPassWords {
 
     /// One menu line per action the pass let through, newest first, at most `AwayPass.menuLines`.
     public static func actionLines(_ pass: AwayPass, calendar: Calendar = .autoupdatingCurrent) -> [String] {
-        pass.actions.reversed().prefix(AwayPass.menuLines).map { "\(clock($0.at, calendar: calendar)): \(done($0.action)) \(pass.serverName)" }
+        pass.actions.reversed().prefix(AwayPass.menuLines).map { "\(clock($0.at, calendar: calendar)): \(done($0.action)) \(shown(pass.serverName))" }
     }
 
     /// The line for the pass that ended last: "Away pass for Made-up Server ended at 9:40 PM: its time ran out."
     public static func ended(serverName: String, why: AwayPassEnd, at: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
-        "Away pass for \(serverName) ended at \(clock(at, calendar: calendar)): \(why.words)"
+        "Away pass for \(shown(serverName)) ended at \(clock(at, calendar: calendar)): \(why.words)"
     }
 
     /// Revoke Today's Allows ends the pass too (owner, 2026-12-06), so it says so while there is one.

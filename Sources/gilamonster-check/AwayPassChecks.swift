@@ -229,6 +229,79 @@ import Security
     chmod(jarA.path, 0o644)
     check(r["ok"] as? Bool == false && service.lastAwayPass?.why == .jarUnreadable, "a server jar that can't be read ends it")
 
+    section("Away pass: plugins/update and staged files (K1024 review F1, F2)")
+    let updateA = a.paths.plugins.appendingPathComponent("update", isDirectory: true)
+    _ = await make(a)
+    try? FileOps.ensureDir(updateA)
+    write("made-up update jar", updateA.appendingPathComponent("MadeUpUpdate.jar"))
+    r = await call("start", "Made-up Away A")
+    check(r["ok"] as? Bool == false && service.lastAwayPass?.why == .jarChanged && used() == nil, "a jar placed in plugins/update after the pass is made ends it on the next covered call")
+    try? FileManager.default.removeItem(at: updateA)
+    let stagedA = a.paths.staged.appendingPathComponent("MadeUpStaged.jar")
+    try? FileOps.ensureDir(a.paths.staged)
+    write("made-up staged jar", stagedA)
+    let stagedChange = PendingChange(kind: .pluginInstall(name: "MadeUpStaged", stagedFile: "MadeUpStaged.jar", finalName: "MadeUpStaged.jar", replaces: nil, upstreamID: nil), summary: "Install MadeUpStaged")
+    a.enqueue(stagedChange)
+    why = await make(a)
+    check(why == nil, "a pass is made with a staged plugin waiting: \(why ?? "made")")
+    write("made-up staged jar, swapped in place", stagedA)
+    r = await call("start", "Made-up Away A")
+    check(r["ok"] as? Bool == false && service.lastAwayPass?.why == .jarChanged && a.pending.contains { $0.id == stagedChange.id },
+          "a staged file overwritten in place, with the same change id, ends it")
+    try? FileManager.default.removeItem(at: stagedA)
+    why = await make(a)
+    check(why?.contains("couldn't read") == true && service.awayPass == nil, "a staged file that's gone means no pass: \(why ?? "made")")
+    a.discard(stagedChange)
+
+    section("Away pass: a jar swapped in during the online check (K1024 review F4)")
+    _ = await make(a)
+    let swapped = a.paths.plugins.appendingPathComponent("MadeUpSwapped.jar")
+    service.online = { _ in write("made-up plugin swapped in mid-check", swapped); return .nobody }
+    asked.removeAll()
+    r = await call("start", "Made-up Away A")
+    service.online = { _ in .nobody }
+    check(r["ok"] as? Bool == false && service.lastAwayPass?.why == .jarChanged && service.lastAwayPass?.pass.used == 0,
+          "the print is read again after the online check, so the pass ends with its slot unused")
+    check(asked.count == 1, "and the session asks as usual")
+    try? FileManager.default.removeItem(at: swapped)
+
+    section("Away pass: a lapsed pass replaced (K1024 review F5)")
+    _ = await make(a, minutes: 30)
+    let lapsedID = service.awayPass?.id
+    tick += 30 * 60 * 1_000_000_000
+    check(service.awayPass?.id == lapsedID, "a pass whose time ran out between minute checks is still held")
+    why = await make(a, minutes: 30)
+    check(why == nil && service.awayPass != nil && service.awayPass?.id != lapsedID, "a new pass replaces it: \(why ?? "made")")
+    check(service.lastAwayPass?.pass.id == lapsedID && service.lastAwayPass?.why == .timeUp, "the lapsed one is the last pass, with its reason")
+    check(SessionAccess.recentLog(500, from: logFile).contains { $0.call == "away-pass-ended" && $0.pass == lapsedID && $0.endReason == .timeUp },
+          "and its away-pass-ended line is written")
+    service.endAwayPass(.revoked)
+
+    section("Away pass: quitting writes its end (K1024 review F6)")
+    _ = await make(a)
+    let quitID = service.awayPass?.id
+    notices.removeAll()
+    service.appWillQuit()
+    check(service.awayPass == nil && service.lastAwayPass?.why == .turnedOff, "the quit hook's service method ends the pass as turned off")
+    check(SessionAccess.recentLog(500, from: logFile).contains { $0.call == "away-pass-ended" && $0.pass == quitID && $0.endReason == .turnedOff },
+          "with an away-pass-ended line in the record")
+    check(notices.isEmpty, "and no notice or speech as the app goes away")
+    service.appWillQuit()
+    check(service.lastAwayPass?.pass.id == quitID, "with no pass running it does nothing")
+
+    section("Away pass: control and bidi characters in notices (K1024 review F7)")
+    let plainName = a.profile.name
+    a.profile.name = "Made-up\u{202E}Away\u{2066}\nA\u{0007}\u{2028}"
+    notices.removeAll()
+    _ = await make(a)
+    r = await call("start", a.profile.name)
+    check(r["ok"] as? Bool == true, "a start on the oddly named server goes ahead: \(r)")
+    service.endAwayPass(.revoked)
+    a.profile.name = plainName
+    let bad: (Unicode.Scalar) -> Bool = { [.control, .format, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) }
+    check(notices.count == 3 && !notices.contains { $0.text.unicodeScalars.contains(where: bad) }, "made, went ahead and ended notices carry no control or bidi characters")
+    check(notices.first?.text.contains("Made-upAwayA") == true, "and the name is still there, cleaned: \(notices.first?.text ?? "")")
+
     section("Away pass: its server gone")
     _ = await make(a)
     service.servers = { [b] }

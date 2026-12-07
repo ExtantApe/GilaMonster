@@ -14,6 +14,31 @@ A full run before a release is the default set and then the ports set.
 
 Don't rebuild while a run is going (K980, 2026-12-06). macOS ties Keychain items to the program that made them, so once `swift build` replaces the check's file, the Keychain checks fail. The run says so at the end and fails. Run it again once the build is done.
 
+## 2026-12-06: security review fixes for the away pass (K1024, F1, F2, F4 to F8)
+
+`--away-pass` now runs 412 checks, and `--console-tiers` 306, both passing. The default set and `--connections` weren't run locally (the disk was short).
+
+Covered, by the new checks:
+
+- **F1, jars in `plugins/update`:** core "jars waiting in plugins/update" (a missing or empty folder matches; a jar added there or its bytes changing ends the pass; an unreadable jar, an unlistable folder or a file in the folder's place makes the print nil); service "plugins/update and staged files" ends the pass as jarChanged.
+- **F2, staged files by their bytes:** core "staged files by their bytes" (plugin installs and software changes name their staged file, config changes don't; a staged file overwritten in place with the same change id ends the pass; a missing staged file or a name that isn't a plain file name makes the print nil); service check ends the pass as jarChanged.
+- **F4, the print read again after the online check:** service "a jar swapped in during the online check" swaps a plugin jar inside the stand-in online check and expects the pass to end as jarChanged with no slot used, and the session to ask as usual.
+- **F5, a lapsed pass replaced:** service "a lapsed pass replaced" lets a pass run out between minute checks, makes another, and expects the old one as the last pass with its reason and an ended line in the record.
+- **F6, quitting writes its end:** service "quitting writes its end" calls `appWillQuit()` and expects an ended line as turned off, with no notice; UI source check that the quit hook calls it.
+- **F7, control and bidi characters:** UI words checks feed bidi overrides, isolates, newlines, line separators and a bell through every line built from a server name or summary, plus an all-control name that falls back to the unnamed wording; service check renames a made-up server with those characters and reads the three notices; source checks that the window and the notice speaker clean what they show.
+- **F8, clock wording:** UI check on the early end text.
+
+Guard removal: the update and staged hashing, the F4 compare, the F5 end and the F6 quit call were each removed and the checks rerun. Each made named checks fail, and the source was put back.
+
+The remaining F4 window: hashing runs off the main thread, so a file changed after it was hashed and before the slot is used goes unseen by that call, and anything changed after the action has gone ahead is seen only at the next covered call. The comment in `coveredWithoutAsking` says the same.
+
+Gaps skipped:
+
+- Findings 3 (synthetic UI press) and 9 (live config files) are with the owner and weren't changed. The README now says live config files aren't part of the print.
+- Staged config edits under `staged/config` aren't hashed. Only a change's staged jar file is.
+- A non-default update folder name in Paper's settings. Only `plugins/update` is read.
+- A real quit, real notices and VoiceOver reading the cleaned lines. Quit is checked at the service, and the app hook by a source read.
+
 ## 2026-12-06: away pass (K1024 slice 2)
 
 `--away-pass` runs 366 checks (the three away pass files plus the session action and Allow for today checks). All three away pass files are also in the default set and `--connections`.

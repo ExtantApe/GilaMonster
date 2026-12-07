@@ -420,6 +420,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The last stop on every way out: nothing half-written is left behind (D213).
     /// A backup drill's Java is stopped and its copy removed here too, for a quit with no server running (K813).
     func applicationWillTerminate(_ notification: Notification) {
+        // A running away pass ends with the app: its away-pass-ended line is written, best effort (K1024 review F6).
+        MainActor.assumeIsolated { SessionAccessService.shared.appWillQuit() }
         Backups.cancelInFlight(wait: 2)
         DrillCopies.endAll()
     }
