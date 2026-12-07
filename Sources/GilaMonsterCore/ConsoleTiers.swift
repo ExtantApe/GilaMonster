@@ -44,20 +44,14 @@ public enum ConsoleTiers {
     /// The command's root: the first word, lowercased, one leading slash taken off, and any `plugin:` namespace taken
     /// off, so `/minecraft:STOP` and `spigot:restart` read as stop and restart.
     public static func root(_ command: String) -> String {
-        var first = command.split(separator: " ").first.map(String.init)?.lowercased() ?? ""
-        while first.hasPrefix("/") { first.removeFirst() }
-        return first.split(separator: ":", omittingEmptySubsequences: false).last.map(String.init) ?? first
+        command.split(separator: " ").first.map(lookupName) ?? ""
     }
 
     /// True for stop and restart under any namespace or capitalization.
     /// Any word counts, not only the first, so `execute run stop` and `execute as @p run minecraft:restart` can't carry
     /// a stop past the lists. A word that merely is stop or restart (a player called Stop) is refused too: failing closed.
     public static func isPower(_ command: String) -> Bool {
-        command.split(separator: " ").contains { word in
-            var w = word.lowercased()
-            while w.hasPrefix("/") { w.removeFirst() }
-            return powerRoots.contains(w.split(separator: ":", omittingEmptySubsequences: false).last.map(String.init) ?? w)
-        }
+        command.split(separator: " ").contains { powerRoots.contains(lookupName($0)) }
     }
 
     /// The fixed tier this exact, normalized command is in, or nil.
@@ -125,65 +119,98 @@ public enum ConsoleTiers {
         return .known(map)
     }
 
-    /// A small reader for the shape commands.yml uses: `aliases:` at the top, each alias a key under it, and its
-    /// commands as `- item` lines, an inline `[a, b]` list or a single value. Anything else in the aliases section (a
-    /// flow mapping like `aliases: {halt: [stop]}`, anchors, tags, block scalars, a list split over lines) gives nil,
-    /// so the caller fails closed instead of reading it as no aliases.
+    /// A small reader for the shape commands.yml uses: plain `name:` keys at the top, `aliases:` among them, each alias
+    /// a plain key under it, and its commands as `- item` lines, an inline `[a, b]` list or a single value. Anything
+    /// else gives nil, so the caller fails closed instead of reading it as no aliases: a top-level line that isn't a
+    /// plain key (a flow mapping or JSON document, a quoted or spaced key, a merge key `<<:`, a document marker or
+    /// directive), a byte order mark, tabs used as indentation, a second `aliases:`, a quoted alias key, a key nested
+    /// deeper than the others, an escape (any backslash) in a double-quoted value, an unbalanced quote, and anchors,
+    /// tags, block scalars, flow mappings or a list split over lines in the aliases section.
     static func parseAliases(_ text: String) -> [String: [String]]? {
+        if text.unicodeScalars.contains("\u{FEFF}") { return nil }
         var out: [String: [String]] = [:]
-        var inside = false, current: String?
-        func unquote(_ s: Substring) -> String {
-            var t = s.trimmingCharacters(in: .whitespaces)
-            if t.count >= 2, let f = t.first, (f == "\"" || f == "'"), t.last == f { t = String(t.dropFirst().dropLast()) }
-            return t
+        var inside = false, sawAliases = false, current: String?, keyIndent: Int?
+        /// A plain YAML key: letters, digits, `_`, `-` and `.`, nothing quoted, no space before the colon.
+        func plainKey(_ s: Substring) -> Bool {
+            !s.isEmpty && s.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "_-.".contains($0)) }
+        }
+        /// Splits `key: rest` or `key:` into its key and the rest, or nil when the line isn't a plain key.
+        func keyLine(_ trimmed: String) -> (key: String, rest: String)? {
+            guard let colon = trimmed.firstIndex(of: ":"), plainKey(trimmed[..<colon]) else { return nil }
+            let after = trimmed[trimmed.index(after: colon)...]
+            guard after.isEmpty || after.first == " " else { return nil }
+            var rest = after.trimmingCharacters(in: .whitespaces)
+            if rest.hasPrefix("#") { rest = "" }
+            return (String(trimmed[..<colon]), rest)
+        }
+        /// A value with its quotes taken off, or nil when the quotes don't match or a double-quoted value holds an
+        /// escape, which this reader doesn't decode.
+        func unquote(_ s: Substring) -> String? {
+            let t = s.trimmingCharacters(in: .whitespaces)
+            guard let f = t.first, f == "\"" || f == "'" else {
+                return t.contains("\"") ? nil : t
+            }
+            guard t.count >= 2, t.last == f else { return nil }
+            let inner = String(t.dropFirst().dropLast())
+            if f == "\"", inner.contains("\\") || inner.contains("\"") { return nil }
+            if f == "'", inner.contains("'") { return nil }
+            return inner
         }
         /// Starts a YAML value this reader doesn't follow.
         func unknownShape(_ value: String) -> Bool {
             guard let f = value.first else { return false }
             return "{[&*!|>?%@`".contains(f)
         }
-        /// An inline `[a, b]` list's items, or nil when one of them is itself a list or mapping.
+        /// An inline `[a, b]` list's items, or nil when one of them is itself a list or mapping, or badly quoted.
         func inlineList(_ value: String) -> [String]? {
-            let items = value.dropFirst().dropLast().split(separator: ",").map(unquote).filter { !$0.isEmpty }
-            return items.contains(where: unknownShape) ? nil : items
+            var items: [String] = []
+            for raw in value.dropFirst().dropLast().split(separator: ",") {
+                guard let item = unquote(raw), !unknownShape(item) else { return nil }
+                if !item.isEmpty { items.append(item) }
+            }
+            return items
         }
-        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = rawLine.replacingOccurrences(of: "\r", with: "")
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false)
+        for rawLine in lines {
+            let line = String(rawLine)
+            if line.contains("\r") { return nil }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-            let indent = line.prefix { $0 == " " || $0 == "\t" }.count
+            let lead = line.prefix { $0 == " " || $0 == "\t" }
+            if lead.contains("\t") { return nil }
+            let indent = lead.count
             if indent == 0 {
                 current = nil
                 inside = false
-                guard trimmed.hasPrefix("aliases:") else { continue }
-                var rest = trimmed.dropFirst("aliases:".count).trimmingCharacters(in: .whitespaces)
-                if let hash = rest.range(of: " #") { rest = rest[..<hash.lowerBound].trimmingCharacters(in: .whitespaces) }
-                if rest.hasPrefix("#") { rest = "" }
-                if rest.isEmpty { inside = true } else if rest != "{}" { return nil }
+                guard let (key, rest) = keyLine(trimmed) else { return nil }
+                guard key == "aliases" else { continue }
+                if sawAliases { return nil }
+                sawAliases = true
+                var value = rest
+                if let hash = value.range(of: " #") { value = value[..<hash.lowerBound].trimmingCharacters(in: .whitespaces) }
+                if value.isEmpty { inside = true } else if value != "{}" { return nil }
                 continue
             }
             guard inside else { continue }
             if trimmed.hasPrefix("- ") || trimmed == "-" {
-                let item = unquote(trimmed.dropFirst())
-                if unknownShape(item) { return nil }
-                if let current { out[current, default: []].append(item) }
-            } else if let colon = trimmed.firstIndex(of: ":") {
-                let key = unquote(trimmed[..<colon]).lowercased()
-                if unknownShape(key) { return nil }
+                guard let current, indent >= (keyIndent ?? 0), let item = unquote(trimmed.dropFirst()), !unknownShape(item) else { return nil }
+                out[current, default: []].append(item)
+            } else {
+                guard let (rawKey, rest) = keyLine(trimmed) else { return nil }
+                if let keyIndent, keyIndent != indent { return nil }
+                keyIndent = indent
+                let key = rawKey.lowercased()
                 current = key
                 out[key, default: []] += []
-                let rest = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 if rest.hasPrefix("["), rest.hasSuffix("]") {
                     guard let items = inlineList(rest) else { return nil }
                     out[key, default: []] += items
                 } else if unknownShape(rest) {
                     return nil
                 } else if !rest.isEmpty {
-                    out[key, default: []].append(unquote(Substring(rest)))
+                    guard let value = unquote(Substring(rest)) else { return nil }
+                    out[key, default: []].append(value)
                 }
-            } else {
-                // A value carried onto the next line, or something else this reader doesn't follow.
-                return nil
             }
         }
         return out
@@ -192,33 +219,67 @@ public enum ConsoleTiers {
     /// How many aliases deep a command is followed before GilaMonster gives up and refuses it.
     static let maxAliasDepth = 8
 
-    /// Why this command can't run on a server with these aliases, or nil. A fixed command whose root is an alias isn't
-    /// the command the owner's set names, so it's refused. An ask-first command is followed through every alias it
-    /// leads to (an alias of an alias included), and refused when any of them runs stop or restart, or when the chain
-    /// goes deeper than `maxAliasDepth`. When commands.yml can't be read, nothing runs.
+    /// One word as the server would look it up: lowercased, leading slashes and any `plugin:` namespace taken off.
+    static func lookupName(_ word: Substring) -> String {
+        var w = word.lowercased()
+        while w.hasPrefix("/") { w.removeFirst() }
+        return w.split(separator: ":", omittingEmptySubsequences: false).last.map(String.init) ?? w
+    }
+
+    /// Why this command can't run on a server with these aliases, or nil.
+    ///
+    /// A fixed command with any word that's an alias isn't the command the owner's set names, so it's refused. An
+    /// ask-first command is refused when any word after its first is an alias (a command like `execute run halt` can
+    /// reach one), and its first word is followed through every alias it leads to. Along that chain it's refused when
+    /// an expansion runs stop or restart, has any word after its first that's an alias, or holds a `$` placeholder
+    /// (which passes on words GilaMonster can't see from here), when the chain loops back on itself, or when it goes
+    /// deeper than `maxAliasDepth`. When commands.yml can't be read, nothing runs.
     public static func aliasProblem(_ command: String, tier: ConsoleTier, aliases: Aliases) -> String? {
         guard case let .known(map) = aliases else { return "This server's commands.yml couldn't be read, so GilaMonster can't tell what a command really runs. Nothing was sent." }
-        let first = root(command)
-        guard map[first] != nil else { return nil }
+        let words = command.split(separator: " ").map(lookupName)
+        guard let first = words.first else { return nil }
         switch tier {
         case .read, .reversible:
-            return "This server's commands.yml makes \(first) an alias, so it may not be the command GilaMonster allows. Nothing was sent."
+            guard let hit = words.first(where: { map[$0] != nil }) else { return nil }
+            return "This server's commands.yml makes \(hit) an alias, so it may not be the command GilaMonster allows. Nothing was sent."
         case .askFirst:
-            var seen: Set<String> = [first]
-            var level: [String] = [first]
-            for _ in 0..<maxAliasDepth {
-                var next: [String] = []
-                for name in level {
-                    for expansion in map[name] ?? [] {
-                        if isPower(expansion) { return "This server's commands.yml makes \(first) stop or restart the server, so it can't run here. Nothing was sent." }
-                        let r = root(expansion)
-                        if map[r] != nil, seen.insert(r).inserted { next.append(r) }
-                    }
-                }
-                if next.isEmpty { return nil }
-                level = next
+            if let hit = words.dropFirst().first(where: { map[$0] != nil }) {
+                return "This server's commands.yml makes \(hit) an alias, and GilaMonster only follows an alias at the start of a command, so this can't run here. Nothing was sent."
             }
-            return "This server's commands.yml makes \(first) an alias more than \(maxAliasDepth) levels deep, so GilaMonster can't tell what it runs. Nothing was sent."
+            guard map[first] != nil else { return nil }
+            enum Trouble: Error { case power, inner(String), placeholder, loop, deep }
+            var height: [String: Int] = [:]
+            var onPath: Set<String> = []
+            func visit(_ name: String) throws -> Int {
+                if let h = height[name] { return h }
+                guard onPath.insert(name).inserted else { throw Trouble.loop }
+                defer { onPath.remove(name) }
+                if onPath.count > maxAliasDepth { throw Trouble.deep }
+                var h = 1
+                for expansion in map[name] ?? [] {
+                    if isPower(expansion) { throw Trouble.power }
+                    if expansion.contains("$") { throw Trouble.placeholder }
+                    let ws = expansion.split(separator: " ").map(lookupName)
+                    if let hit = ws.dropFirst().first(where: { map[$0] != nil }) { throw Trouble.inner(hit) }
+                    if let r = ws.first, map[r] != nil { h = max(h, 1 + (try visit(r))) }
+                }
+                height[name] = h
+                return h
+            }
+            do {
+                if try visit(first) > maxAliasDepth { throw Trouble.deep }
+                return nil
+            } catch Trouble.power {
+                return "This server's commands.yml makes \(first) stop or restart the server, so it can't run here. Nothing was sent."
+            } catch let Trouble.inner(hit) {
+                return "This server's commands.yml makes \(first) run a command with \(hit), another alias, in the middle, so GilaMonster can't tell what it runs. Nothing was sent."
+            } catch Trouble.placeholder {
+                return "This server's commands.yml makes \(first) pass words on with a $ placeholder, so GilaMonster can't tell what it runs. Nothing was sent."
+            } catch Trouble.loop {
+                return "This server's commands.yml makes \(first) an alias that loops back on itself, so GilaMonster can't tell what it runs. Nothing was sent."
+            } catch {
+                return "This server's commands.yml makes \(first) an alias more than \(maxAliasDepth) levels deep, so GilaMonster can't tell what it runs. Nothing was sent."
+            }
         }
     }
 

@@ -277,12 +277,16 @@ Commands with slots like `{player}` aren't offered here.
 Anything else is refused and recorded: a command on no list, extra words after a listed command, a second command,
 unknown calls, a wrong token. A refused command is never turned into an ask. 20 seconds after the first refusal of a
 batch, GilaMonster shows one notice saying how many it refused and who asked, naming the 5 callers refused most and
-counting the rest. If a server's `commands.yml` makes a read or save command an alias, it isn't sent. An ask-first
-command is followed through its aliases, an alias of an alias included, and isn't sent if any of them stops or restarts
-the server or the chain goes more than 8 deep. It's checked again after you press Allow. GilaMonster reads the usual
-shape of that file: each alias as a key under `aliases:`, with a list or a single command. If the file can't be read,
-or its aliases section uses any other YAML shape (`{...}` on one line, anchors, block text), nothing is sent to that
-server. Aliases a plugin makes in its own files aren't read.
+counting the rest. If a server's `commands.yml` makes any word of a read or save command an alias, it isn't sent. An
+ask-first command isn't sent if any word after its first is an alias, since a command like `execute run halt` can reach
+one. Its first word is followed through its aliases, an alias of an alias included, and it isn't sent if any of them
+stops or restarts the server, has an alias as a later word, passes words on with a `$` placeholder (such as `$1-`),
+loops back on itself, or goes more than 8 deep. It's checked again after you press Allow. GilaMonster reads the usual
+shape of that file: plain `name:` keys at the top, each alias a plain key under `aliases:`, with a list or a single
+command. If the file can't be read, or uses any other YAML shape, nothing is sent to that server. That includes a
+whole file written as `{...}` or JSON, a quoted key or a space before a colon, a byte order mark, a merge key (`<<:`),
+a second `aliases:`, a tab used as indentation, a backslash or unmatched quote in a quoted value, anchors and block
+text. Aliases a plugin makes in its own files aren't read.
 
 What comes back from a command is cut down to the lines that look like that command's own reply: the player count from
 `list` with the names replaced by a count, the numbers from `tps`, the two save lines from `save-all`. An ask-first
@@ -305,7 +309,9 @@ stretch them, and an ask that ran out during sleep can't be allowed from a windo
 and in Settings. It closes the connection, says no to every waiting ask, ends today's allows and refuses anything not
 yet sent. Turning it back on is in Settings only. If GilaMonster doesn't have its settings key from the Keychain at that
 moment, it can't save the switch as off, so it removes the settings file instead and tells you. Access stays off after
-a relaunch, and the ask-first list goes with the file, so you add those commands again.
+a relaunch, and the ask-first list goes with the file, so you add those commands again. If the file can't be removed
+either, access is off for now and the notice says the file is still there. That file may turn access back on once the
+key is back, so turn it off again in Settings then.
 
 Every call is recorded with who said they were calling and when, and a command a session runs shows in the console
 too. The record is written and flushed to disk before a command is sent, and if it can't be written, the command isn't
@@ -331,9 +337,9 @@ under GilaMonster's item name before GilaMonster makes one, or delete the item a
 tell who made the item. A settings file GilaMonster sealed earlier also still passes if it's copied back over a newer
 one, since there's no counter, so an old ask-first list or an old switch setting can come back that way. Settings saved by GilaMonster 0.7.0 or earlier have no seal, so after the update session access starts off, any
 cleared children mark reads as on, and you turn them back in Settings. Commands from the old single list wait under
-**From the old list** and don't run until you move each to Ask first or remove it. That list is only read from a file
-with no seal, from the old single list. A file changed outside GilaMonster, or read without the key, shows nothing
-there.
+**From the old list** and don't run until you move each to Ask first or remove it. That list is only read from a true
+old file: no seal, and no keys but the switch and the old single list. A file with any newer key, a file changed
+outside GilaMonster, or one read without the key shows nothing there.
 
 The client is inside the app:
 

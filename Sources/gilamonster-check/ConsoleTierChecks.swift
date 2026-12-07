@@ -73,18 +73,56 @@ import Security
                           ("aliases:\n  halt: |\n    stop\n", "a block scalar"),
                           ("aliases:\n  halt:\n  - say hi\n    stop\n", "an item carried onto the next line"),
                           ("aliases:\n  ? halt\n  : [stop]\n", "a complex key"),
-                          ("aliases:\n  halt:\n  - *x\n", "an alias reference as an item")] {
+                          ("aliases:\n  halt:\n  - *x\n", "an alias reference as an item"),
+                          ("{aliases: {halt: [stop]}}\n", "a whole-document flow mapping"),
+                          ("{\"aliases\": {\"halt\": [\"stop\"]}}\n", "a JSON document"),
+                          ("\"aliases\":\n  halt: [stop]\n", "a double-quoted aliases key"),
+                          ("'aliases':\n  halt: [stop]\n", "a single-quoted aliases key"),
+                          ("aliases :\n  halt: [stop]\n", "a space before the colon"),
+                          ("\u{FEFF}aliases:\n  halt: [stop]\n", "a byte order mark before aliases:"),
+                          ("settings: {}\n\u{FEFF}aliases:\n  halt: [stop]\n", "a byte order mark further down"),
+                          ("base: &b\n  halt: [stop]\n<<: *b\n", "a top-level merge key"),
+                          ("aliases:\n  <<: *b\n", "a merge key inside aliases"),
+                          ("---\naliases:\n  halt: [stop]\n", "a document marker"),
+                          ("%YAML 1.2\naliases:\n  halt: [stop]\n", "a directive"),
+                          ("aliases:\n  halt: [stop]\naliases:\n  greet: say hi\n", "a second aliases section"),
+                          ("aliases:\n  \"halt\": [stop]\n", "a quoted alias key"),
+                          ("aliases:\n  \"list\": [stop]\n", "a quoted key named like a read command"),
+                          ("aliases:\n  halt: [\"st\\x6fp\"]\n", "an escape in a double-quoted item"),
+                          ("aliases:\n  halt: \"say \\\"hi\\\"\"\n", "an escaped quote in a double-quoted value"),
+                          ("aliases:\n  halt:\n  - \"st\\u006fp\"\n", "a unicode escape in a block item"),
+                          ("aliases:\n  halt: [\"say a, stop\"]\n", "a quoted item holding a comma"),
+                          ("aliases:\n  halt: 'it''s'\n", "a doubled single quote"),
+                          ("aliases:\n  halt:\n    sub: stop\n", "a key nested under an alias"),
+                          ("aliases:\n\thalt: [stop]\n", "a tab used as indentation")] {
         check(ConsoleTiers.parseAliases(text) == nil, "unreadable, so nothing runs: \(label)")
     }
     equal(ConsoleTiers.parseAliases("aliases: {}\nother: 1\n"), [:], "aliases: {} reads as no aliases")
     equal(ConsoleTiers.parseAliases("aliases: # none yet\n"), [:], "and so does an empty section with a comment")
+    equal(ConsoleTiers.parseAliases("settings:\r\n  x: 1\r\naliases:\r\n  halt:\r\n  - stop\r\n"), ["halt": ["stop"]], "Windows line endings are read")
+    equal(ConsoleTiers.parseAliases("aliases:\n  greet: 'say hi'\n  wave: \"say hi\"\n"), ["greet": ["say hi"], "wave": ["say hi"]], "plain quoted values with no escapes are read")
     write("aliases: {halt: [stop]}\n", aliasRoot.appendingPathComponent("commands.yml"))
     equal(ConsoleTiers.aliases(root: aliasRoot), .unreadable, "a commands.yml with a flow-style aliases section is unreadable")
     check(ConsoleTiers.aliasProblem("halt", tier: .askFirst, aliases: ConsoleTiers.aliases(root: aliasRoot)) != nil, "so an ask-first halt isn't sent")
     let chain = ConsoleTiers.Aliases.known(["halt": ["pause now"], "pause": ["shutdown"], "shutdown": ["minecraft:stop"]])
     check(ConsoleTiers.aliasProblem("halt", tier: .askFirst, aliases: chain)?.contains("stop or restart") == true, "an alias of an alias of stop is refused (nested)")
     let loop = ConsoleTiers.Aliases.known(["ping": ["pong"], "pong": ["ping", "say hi"]])
-    check(ConsoleTiers.aliasProblem("ping", tier: .askFirst, aliases: loop) == nil, "aliases that call each other are followed once each and end")
+    check(ConsoleTiers.aliasProblem("ping", tier: .askFirst, aliases: loop)?.contains("loops back") == true, "aliases that call each other are refused, like a chain too deep")
+    check(ConsoleTiers.aliasProblem("ping", tier: .askFirst, aliases: .known(["ping": ["ping now"]]))?.contains("loops back") == true, "and so is an alias of itself")
+    let diamond = ConsoleTiers.Aliases.known(["top": ["left", "right"], "left": ["base"], "right": ["base"], "base": ["say hi"]])
+    check(ConsoleTiers.aliasProblem("top", tier: .askFirst, aliases: diamond) == nil, "two aliases leading to the same third, with no loop, are allowed")
+
+    section("Console tiers: alias words anywhere in a command (BLOCK 2)")
+    let halt = ConsoleTiers.Aliases.known(["halt": ["stop"], "greet": ["say hello"]])
+    check(ConsoleTiers.aliasProblem("execute run halt", tier: .askFirst, aliases: halt) != nil, "execute run halt, with halt an alias of stop, is refused")
+    check(ConsoleTiers.aliasProblem("execute as @a run minecraft:HALT", tier: .askFirst, aliases: halt) != nil, "and so is a namespaced, capitalized halt later on")
+    check(ConsoleTiers.aliasProblem("say greet", tier: .askFirst, aliases: halt) != nil, "any alias word after the first is refused, failing closed")
+    check(ConsoleTiers.aliasProblem("say hello", tier: .askFirst, aliases: halt) == nil, "a command with no alias words is allowed")
+    check(ConsoleTiers.aliasProblem("relay", tier: .askFirst, aliases: .known(["relay": ["execute run halt"], "halt": ["stop"]])) != nil, "an expansion with an alias later in it is refused")
+    check(ConsoleTiers.aliasProblem("relay", tier: .askFirst, aliases: .known(["relay": ["execute run pause"], "pause": ["say hi"]]))?.contains("in the middle") == true, "even when that alias looks harmless")
+    check(ConsoleTiers.aliasProblem("fwd", tier: .askFirst, aliases: .known(["fwd": ["execute run $1-"]]))?.contains("placeholder") == true, "an expansion with a $1- placeholder is refused")
+    check(ConsoleTiers.aliasProblem("fwd", tier: .askFirst, aliases: .known(["fwd": ["hop"], "hop": ["say $1"]]))?.contains("placeholder") == true, "and so is one further down the chain")
+    check(ConsoleTiers.aliasProblem("welcomewagon reload", tier: .reversible, aliases: .known(["reload": ["stop"]])) != nil, "a fixed command with any alias word is refused")
     func chainOf(_ n: Int) -> ConsoleTiers.Aliases {
         var map: [String: [String]] = [:]
         for i in 0..<n { map["a\(i)"] = [i == n - 1 ? "say done" : "a\(i + 1)"] }
@@ -140,8 +178,15 @@ import Security
 
     section("Console tiers: From the old list only from a file GilaMonster can vouch for (F5)")
     let oldList = folder("console-old-list").appendingPathComponent("session-access.json")
-    write(#"{"enabled":false,"commands":["whitelist reload","save-all"],"waitingToMove":["op MadeUpKid"]}"#, oldList)
-    equal(SessionAccess.loadSettings(from: oldList).waitingToMove, ["whitelist reload"], "an unsealed file keeps only its old single list waiting, never a planted waitingToMove")
+    write(#"{"enabled":false,"commands":["whitelist reload","save-all"]}"#, oldList)
+    equal(SessionAccess.loadSettings(from: oldList).waitingToMove, ["whitelist reload"], "a true old file, no seal and only the old keys, keeps its old single list waiting")
+    for (text, label) in [(#"{"enabled":false,"commands":["whitelist reload"],"waitingToMove":["op MadeUpKid"]}"#, "a planted waitingToMove"),
+                          (#"{"enabled":false,"commands":["whitelist reload"],"askFirst":[]}"#, "an askFirst key"),
+                          (#"{"enabled":false,"commands":["whitelist reload"],"seal":null}"#, "a seal key with no seal in it"),
+                          (#"{"enabled":false,"commands":["whitelist reload"],"other":1}"#, "a key GilaMonster never wrote")] {
+        write(text, oldList)
+        equal(SessionAccess.loadSettings(from: oldList).waitingToMove, [], "an unsealed file with \(label) isn't a true old file, so nothing waits under From the old list")
+    }
     var moving = SessionAccessSettings(); moving.waitingToMove = ["whitelist reload"]
     try? SessionAccess.saveSettings(moving, to: oldList)
     equal(SessionAccess.loadSettings(from: oldList).waitingToMove, ["whitelist reload"], "a sealed file's waiting entries are shown")
@@ -469,6 +514,23 @@ import Security
     SettingsSeal.dismissNotices()
     service.refreshSealNotices()
     check(!SessionAccess.loadSettings(from: offFile).enabled, "and with the key back, the missing file reads as off")
+
+    // A settings file that can't be removed either: its folder is made read-only for the run, then put back.
+    let stuckDir = folder("console-turn-off-stuck")
+    let stuckFile = stuckDir.appendingPathComponent("session-access.json")
+    try? SessionAccess.saveSettings(onWithList, to: stuckFile)
+    chmod(stuckDir.path, 0o500)
+    SettingsSeal.useKey(nil)
+    service.turnOff(settingsFile: stuckFile)
+    chmod(stuckDir.path, 0o700)
+    SettingsSeal.rereadDone()
+    SettingsSeal.useKey(Data(repeating: 7, count: 32))
+    check(FileOps.exists(stuckFile), "a settings file in a read-only folder is still there")
+    check(service.sealNotices.contains { $0.contains("couldn't remove the settings file") } && !service.sealNotices.contains { $0.contains("removed the settings file instead") },
+          "and the notice says it couldn't be removed, never that it was: \(service.sealNotices)")
+    check(!service.switchedOn && !service.isListening, "access is off in GilaMonster anyway")
+    SettingsSeal.dismissNotices()
+    service.refreshSealNotices()
 
     let menuService = SessionAccessService()
     menuService.keychainWait = KeychainWait()

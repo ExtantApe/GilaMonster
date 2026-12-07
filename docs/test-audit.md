@@ -14,6 +14,12 @@ A full run before a release is the default set and then the ports set.
 
 Don't rebuild while a run is going (K980, 2026-12-06). macOS ties Keychain items to the program that made them, so once `swift build` replaces the check's file, the Keychain checks fail. The run says so at the end and fails. Run it again once the build is done.
 
+## 2026-12-06: second review round for console tiers (K1024, PR 61)
+
+- Promises added or changed: any top-level line that isn't a plain `name:` key, a byte order mark, a second `aliases:`, a quoted or nested alias key, tab indentation, a backslash in a double-quoted value and unmatched or doubled quotes make `commands.yml` unreadable; an ask-first command is refused when any later word, in it or in any expansion along its chain, is an alias, when an expansion holds `$`, and when the chain loops; a fixed command is refused when any word is an alias; From the old list reads only a true old file; Turn Off without the key says so when the file couldn't be removed; appends and trims share one lock and each trim has its own temporary name.
+- Covered: in `ConsoleTierChecks.swift`, 21 more unreadable shapes, Windows line endings and plain quoted values read, a new section for alias words anywhere (9 checks), loops and self-aliases refused, a diamond allowed, the true old file and four near-misses, and Turn Off with the file in a read-only folder (the folder's mode is put back before the next check). `--console-tiers` went from 247 to 288 checks. The old pinned check that let a loop through now expects a refusal.
+- Gaps skipped: a stress check of trims racing appends (the shared lock is plain to read, and a timing test would be flaky); analyst items 6 and 8, skipped by the head's call.
+
 ## 2026-12-06: security review fixes for console tiers and the seal (K1024, F3 to F12)
 
 - Promises added or changed: ask-first commands are followed through nested aliases (8 deep at most) and refused if any leads to stop or restart; unknown YAML shapes in the aliases section count as unreadable; the alias check runs again after Allow; at most 5 asks wait, one per caller name; the refusal notice comes 20 seconds after a batch's first refusal and names 5 callers; From the old list reads only an unsealed file's old single list; the record drops 90-day-old entries at launch, on Turn Off and at least daily; the accept loop survives short descriptor shortages and ends on stop; a keyless save asks for the key again, once at a time; Turn Off without the key removes the file and says so; the menu's Turn Off follows the switch.

@@ -69,7 +69,8 @@ public enum SessionAccess {
         if verdict != .good {
             // Nothing from a file GilaMonster can't vouch for is offered as something to move to Ask first (F5). The
             // one exception is the old single list, `commands`, which only GilaMonster 0.7.0 and earlier wrote, and
-            // which never had a seal: its entries still wait under From the old list when the file has no seal at all.
+            // which never had a seal: its entries still wait under From the old list only for a true old file, one
+            // with no seal and none of the keys later versions write (`askFirst`, `waitingToMove`).
             s.waitingToMove = verdict == .missing ? legacyWaiting(file ?? settingsFile) : []
             if s.loosens {
                 if verdict != .noKey || SettingsSeal.keyAttempted {
@@ -89,11 +90,15 @@ public enum SessionAccess {
         return (s, notice)
     }
 
-    /// The entries an unsealed file's old single list (`commands`) leaves waiting to move, worked out the same way the
-    /// decoder does it. A `waitingToMove` key in an unsealed file is never read: only a sealed file has one.
+    /// The entries an old file's single list (`commands`) leaves waiting to move, worked out the same way the decoder
+    /// does it. Only a file shaped like one GilaMonster 0.7.0 and earlier wrote counts: an object holding nothing but
+    /// `enabled` and `commands`. Any other key (a seal, `askFirst`, `waitingToMove` or something unknown) means a newer
+    /// file was changed, so nothing is offered.
     static func legacyWaiting(_ file: URL) -> [String] {
-        struct Legacy: Decodable { var commands: [String]? }
-        guard let data = try? Data(contentsOf: file), let old = try? JSONDecoder().decode(Legacy.self, from: data).commands else { return [] }
+        guard let data = try? Data(contentsOf: file),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              Set(object.keys).isSubset(of: ["enabled", "commands"]),
+              let old = object["commands"] as? [String] else { return [] }
         var out: [String] = []
         for entry in old {
             let n = normalize(entry)
@@ -335,6 +340,7 @@ public enum SessionAccess {
 
     /// Appends one line and flushes it to disk. The file is made 0600, and a link in its place is refused.
     static func appendStrict(_ entry: LogEntry, to file: URL, cap: Int) throws {
+        recordLock.lock(); defer { recordLock.unlock() }
         try FileOps.ensureDir(file.deletingLastPathComponent())
         var line = try JSONStore.compactEncoder.encode(entry)
         line.append(0x0A)
@@ -353,6 +359,9 @@ public enum SessionAccess {
     }
 
     private static let trimLock = NSLock()
+    /// Held by every append and every trim, so a trim can't rename an older copy over a line just appended. Recursive,
+    /// because an append trims while holding it.
+    private static let recordLock = NSRecursiveLock()
     nonisolated(unsafe) private static var lastTrim: [String: Date] = [:]
 
     /// True, and noted, when this file hasn't been trimmed in the last day by this copy of GilaMonster.
@@ -370,14 +379,16 @@ public enum SessionAccess {
 
     /// Trims both files now: entries older than `keepDays` go. The app calls this at launch.
     public static func trimRecords(_ file: URL = logFile) {
+        recordLock.lock(); defer { recordLock.unlock() }
         trim(file, cap: logCap); noteTrimmed(file, at: Date())
         let refusals = refusalsFile(for: file)
         trim(refusals, cap: refusalsCap); noteTrimmed(refusals, at: Date())
     }
 
     /// Drops entries older than `keepDays`, then the oldest until the file is under half its cap. Written to a temporary
-    /// file, flushed and renamed over, so a crash leaves the old file or the new one.
+    /// file with a name of its own, flushed and renamed over, so a crash leaves the old file or the new one.
     public static func trim(_ file: URL, cap: Int, now: Date = Date()) {
+        recordLock.lock(); defer { recordLock.unlock() }
         guard let text = try? String(contentsOf: file, encoding: .utf8) else { return }
         let oldest = now.addingTimeInterval(-Double(keepDays) * 86_400)
         var lines = text.split(separator: "\n").filter { line in
@@ -386,7 +397,7 @@ public enum SessionAccess {
         var size = lines.reduce(0) { $0 + $1.utf8.count + 1 }
         while size > cap / 2, !lines.isEmpty { size -= lines.removeFirst().utf8.count + 1 }
         let out = lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
-        let temp = file.deletingLastPathComponent().appendingPathComponent(".\(file.lastPathComponent).trim-\(getpid())")
+        let temp = file.deletingLastPathComponent().appendingPathComponent(".\(file.lastPathComponent).trim-\(getpid())-\(UUID().uuidString)")
         let fd = open(temp.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { return }
         let data = Data(out.utf8)
@@ -807,15 +818,20 @@ public final class SessionAccessService {
 
     /// Turn Off Session Access, from the menu bar or Settings. Saves the switch as off and ends everything now. When
     /// the sealed file can't be written (GilaMonster doesn't have its settings key) it's removed, so access stays off
-    /// after a relaunch too. That loses the ask-first list, and the owner is told so (F11). Turning back on is in
+    /// after a relaunch too. That loses the ask-first list, and the owner is told so (F11). When it can't be removed
+    /// either, access is still off for now and the owner is told the file wasn't removed. Turning back on is in
     /// Settings only.
     public func turnOff(settingsFile: URL? = nil) {
         let file = settingsFile ?? SessionAccess.settingsFile
         var s = SessionAccess.loadSettings(from: file)
         s.enabled = false
         if (try? SessionAccess.saveSettings(s, to: file)) == nil, FileOps.exists(file) {
-            try? FileManager.default.removeItem(at: file)
-            SettingsSeal.tell("GilaMonster couldn't save session access as off, because it doesn't have its settings key from the Keychain, so it removed the settings file instead. Access is off. The ask-first list and anything under From the old list went with it; add them again in Settings once the key is back.")
+            do {
+                try FileManager.default.removeItem(at: file)
+                SettingsSeal.tell("GilaMonster couldn't save session access as off, because it doesn't have its settings key from the Keychain, so it removed the settings file instead. Access is off. The ask-first list and anything under From the old list went with it; add them again in Settings once the key is back.")
+            } catch {
+                SettingsSeal.tell("GilaMonster couldn't save session access as off, because it doesn't have its settings key from the Keychain, and it couldn't remove the settings file either (\(error.localizedDescription)). Access is off now, but the file may still say on, so once the key is back, turn session access off again in Settings, or remove \(file.lastPathComponent) from GilaMonster's settings folder.")
+            }
             refreshSealNotices()
         }
         wanted = false
