@@ -428,6 +428,70 @@ that answers like Paper for `list`, `save-all` and an ask-first command. **Not t
 with VoiceOver, Turn Off in the menu bar, the Keychain prompt for the seal key, and a real Paper server's own aliases
 and replies.
 
+### Away pass
+
+An away pass lets sessions start, stop or restart **one server** without asking you, for a while, while you're out.
+It covers nothing else.
+
+You make it yourself. Choose **Away Pass…** in the menu bar leaf, or **Make an Away Pass…** in Settings under Away
+pass. No session call can make one, change one or make one last longer. Fields in a session's request that ask for a
+pass are ignored. The window lets you pick the server, when it ends and **Most actions**:
+
+- **Ends:** from 5 minutes to 12 hours from now, 4 hours when the window opens. Quick buttons set 1, 4, 8 or 12 hours,
+  and a line under them says the clock time and how long that is. The 5 minutes are checked again when you press
+  **Make Pass**, so a window left open too long says so.
+- **Most actions:** from 1 to 10, 4 to start with. Each start, stop or restart uses one. The last one ends the pass.
+
+One pass runs at a time. It's never offered for the Lab or a test copy, and it's refused when session access is off,
+when the server jar or a plugin jar can't be read, or when the record of calls can't be written.
+
+Each action on the pass still has to get past the same checks as Allow for today:
+
+- **Nobody online.** With someone online, the session asks you as usual and no action is used. When GilaMonster can't
+  tell (the server is starting or stopping, runs outside GilaMonster, or doesn't answer), it's refused.
+- **No backup and nothing busy.** It's refused while a backup is being written or the server is busy with something
+  else, and no action is used.
+- **A stop waits for a copy.** If another backup tool is copying the worlds with saving paused, a stop waits for it,
+  10 minutes at most, the same as any session stop.
+- **The record first.** The action is counted, then recorded, then sent. If the record can't be written, nothing is
+  sent and the action stays used.
+
+Each action shows a notice, a line in the server's console ("Away pass, and nobody was online: ..."), an entry in the
+record and a line under the menu bar leaf. The menu shows the server, the end time, the time and actions left, the last
+5 actions and **End Away Pass**.
+
+It never covers publishing a pack, pack serving or pack addresses, a gate check, ask-first console commands, or
+anything on another server. Those ask as usual. Standing permission still goes first and uses none of the pass.
+
+A server marked **Children may play here** can have a pass. It still acts only when nobody is online.
+
+The pass ends:
+
+- at its end time, on either the Mac's clock or a clock that can't be set, whichever comes first;
+- when the Mac's clock is set back before the pass was made;
+- when its last action is used;
+- when the server jar, any plugin jar or the waiting changes differ from when you made it, or can't be read;
+- when the server is taken out of GilaMonster;
+- on **Turn Off Session Access**, **Revoke Today's Allows** (it reads "Revoke Today's Allows and End Away Pass" while
+  a pass runs) or **End Away Pass**;
+- when GilaMonster quits. A pass lives only in memory and is never written to a file.
+
+GilaMonster has to be open and the Mac awake for a pass to do anything. After the Mac wakes, a pass whose time ran out
+ends before any session can use it. A changed jar, an unreadable jar and a clock set back are said urgently.
+
+Limits:
+
+- A stop already handed to the server can't be called back. Ending the pass stops the next action, not one already
+  going.
+- The online check and the jar print are checks, and a check can't prove every case. Someone could join just after the
+  check, and a change GilaMonster doesn't read (a world file, a config) doesn't end the pass.
+
+**Tested:** making a pass and each refusal, the cap, every way it ends, both clocks and a clock set back, each kind of
+jar change, someone online and not being able to tell, backups and a busy server, the record, and that no session call
+makes one, with made-up servers that never start and stand-in clocks. Each of 14 guards was removed in turn and a
+named check failed. **Not tested:** the window and menu by hand or with VoiceOver, real notices, waking from sleep, and
+a real start, stop or restart on a real Paper server.
+
 ## Staying safe when you're not looking
 
 Every backup can also be copied to a **second location**, ideally another drive, with each copy checked against the original. If the main backups are lost, they can be copied back. GilaMonster also sends a **Mac notification** for crashes, failed backups and low disk space, and you can turn that off in Settings.
