@@ -48,13 +48,15 @@ import Security
     service.approvalWait = 0.3
     service.online = { _ in .nobody }
     func make(_ s: ServerController, minutes: Double = 60, cap: Int = 4) async -> String? {
-        do { try await service.makeAwayPass(server: s, ends: clock.addingTimeInterval(minutes * 60), cap: cap); return nil }
+        // The owner's Mac password first (K1115), from a stand-in; OwnerPasswordChecks covers the check itself.
+        let proof = await standInProof(service)
+        do { try await service.makeAwayPass(server: s, ends: clock.addingTimeInterval(minutes * 60), cap: cap, proof: proof); return nil }
         catch { return "\(error)" }
     }
     func used() -> Int? { service.awayPass?.used }
 
     section("Away pass: no session call makes one")
-    for name in ["away-pass", "make-away-pass", "pass", "awayPass"] {
+    for name in ["away-pass", "make-away-pass", "pass", "awayPass", "password", "check-password", "owner-password"] {
         let r = await call(name, "Made-up Away A")
         check(r["ok"] as? Bool == false && error(r).contains("isn't a call") && service.awayPass == nil, "\"\(name)\" isn't a session call")
     }

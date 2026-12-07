@@ -262,9 +262,13 @@ extension SessionAccessService {
     /// reaches this. Throws in plain words when session access is off, a pass is already running, the server is the
     /// Lab, a test copy or not in GilaMonster, the end or the cap is out of range, the jars or waiting changes can't
     /// be read, or the record can't be written. Every refusal leaves no pass.
+    ///
+    /// `proof` comes from `checkOwnerPassword` (K1115). It's checked first and used up, whatever happens next, so a
+    /// caller without the owner's password, or one replaying a proof, gets no pass.
     @discardableResult
-    public func makeAwayPass(server: ServerController, ends: Date, cap: Int) async throws -> AwayPass {
+    public func makeAwayPass(server: ServerController, ends: Date, cap: Int, proof: OwnerPassProof?) async throws -> AwayPass {
         func refuse(_ why: String) -> AwayPassRefusal { AwayPassRefusal(why) }
+        guard passwordGate.spend(proof, tick: tick()) else { throw refuse(OwnerPasswordWords.noProof) }
         guard SessionAccess.loadSettings().enabled else { throw refuse("Session access is off, so there's nothing for an away pass to allow. Turn it on in Settings first.") }
         try endLapsedOrRefuse()
         guard AwayPass.isOfferable(isLab: server.isLab, isTrialCopy: server.isTrialCopy) else {

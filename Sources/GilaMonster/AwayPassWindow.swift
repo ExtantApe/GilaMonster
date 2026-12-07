@@ -5,7 +5,8 @@ import SwiftUI
 /// The window where the owner makes an away pass (K1024 slice 2). It opens only from the owner's click, in the menu
 /// bar or Settings, and nothing else calls `show`. The pass itself is made by `SessionAccessService.makeAwayPass`,
 /// which checks everything again at the moment of the click; this window only gathers the choices and shows what the
-/// service said.
+/// service said. Make Pass first has macOS check the owner's Mac password (K1115), so another program that can press
+/// buttons for the owner still can't make a pass.
 @MainActor final class AwayPassWindow {
     static let shared = AwayPassWindow()
     private var window: NSWindow?
@@ -50,8 +51,13 @@ struct AwayPassForm: View {
     @State private var cap = AwayPass.defaultCap
     @State private var error: String?
     @State private var making = false
+    @State private var stage = ""
+    /// The Mac password, only until it's checked. Cleared as soon as Make Pass takes it, and when the window closes,
+    /// since each opening builds a new form.
+    @State private var password = ""
     @State private var spoken: Task<Void, Never>?
     @FocusState private var pickerFocused: Bool
+    @FocusState private var passwordFocused: Bool
 
     private var offered: [ServerController] { AwayPass.offerable(service.servers()) }
     private var chosen: ServerController? { offered.first { $0.profile.id == serverID } }
@@ -91,7 +97,7 @@ struct AwayPassForm: View {
                 HStack {
                     if making {
                         ProgressView().controlSize(.small).accessibilityLabel("Making the pass")
-                        Text("Reading the server's jars…").type(.body).foregroundStyle(Theme.muted)
+                        Text(stage).type(.body).foregroundStyle(Theme.muted)
                     }
                     Spacer()
                     Button("Cancel", action: close).buttonStyle(.themed).fixedSize()
@@ -114,6 +120,7 @@ struct AwayPassForm: View {
             serverID = offered.first?.id
             pickerFocused = true
         }
+        .onDisappear { password = "" }
     }
 
     /// Why Make Pass is greyed out, said as its hint. The end isn't checked here: it's checked at the click.
@@ -191,6 +198,26 @@ struct AwayPassForm: View {
             .overlay { RoundedRectangle(cornerRadius: Theme.cardRadius).strokeBorder(Theme.border, lineWidth: 1) }
             .accessibilityElement(children: .contain)
         }
+
+        passwordField
+    }
+
+    /// The Mac password, last before the buttons, so Return in the field presses Make Pass.
+    @ViewBuilder private var passwordField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(OwnerPasswordWords.label).type(.label(.semibold)).foregroundStyle(Theme.ink).accessibilityHidden(true)
+            Text(OwnerPasswordWords.prompt).type(.body).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                .accessibilityHidden(true)
+            // SecureField turns on macOS secure input while it's focused, so other programs can't read the keys typed.
+            SecureField(OwnerPasswordWords.label, text: $password, prompt: ThemedPrompt(OwnerPasswordWords.label))
+                .labelsHidden().textFieldStyle(.themed).frame(maxWidth: 320)
+                .textContentType(.password)
+                .focused($passwordFocused)
+                .disabled(making)
+                .accessibilityLabel(OwnerPasswordWords.label)
+                .accessibilityHint(OwnerPasswordWords.hint)
+                .onChange(of: password) { if !password.isEmpty { error = nil } }
+        }
     }
 
     private func line(_ symbol: String, _ text: String) -> some View {
@@ -215,24 +242,38 @@ struct AwayPassForm: View {
         }
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ message: String, refocusPassword: Bool = false) {
         error = message
         Announcer.say(AwayPassWords.error(message), urgent: true, force: true, always: true)
+        if refocusPassword { passwordFocused = true }
     }
 
-    /// Make Pass. The 5-minute minimum is checked again now, as the service checks it at this moment too. The
-    /// service's own refusals come back in its words.
+    /// Make Pass. The 5-minute minimum is checked again now, as the service checks it at this moment too. Then macOS
+    /// checks the Mac password, the field is cleared, and the proof goes to the service with the choices. The
+    /// service's own refusals come back in its words. A refused password puts the focus back in the field.
     private func make() {
         guard !making else { return }
         guard let server = chosen else { fail("Pick a server first."); return }
         if let problem = AwayPassWords.endProblem(ends: ends, now: Date()) { fail(problem); return }
+        guard !password.isEmpty else { fail(OwnerPasswordWords.needed, refocusPassword: true); return }
         error = nil
         making = true
-        let (end, most) = (ends, cap)
+        stage = OwnerPasswordWords.checking
+        let (end, most, typed) = (ends, cap, password)
+        password = ""
         Task { @MainActor in
             defer { making = false }
+            let proof: OwnerPassProof
             do {
-                try await service.makeAwayPass(server: server, ends: end, cap: most)
+                proof = try await service.checkOwnerPassword(typed)
+            } catch let refusal as AwayPassRefusal {
+                fail(refusal.message, refocusPassword: true); return
+            } catch {
+                fail(OwnerPasswordWords.unavailable, refocusPassword: true); return
+            }
+            stage = "Reading the server's jars…"
+            do {
+                try await service.makeAwayPass(server: server, ends: end, cap: most, proof: proof)
                 close()
             } catch let refusal as AwayPassRefusal {
                 fail(refusal.message)

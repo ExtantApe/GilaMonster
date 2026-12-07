@@ -435,12 +435,19 @@ It covers nothing else.
 
 You make it yourself. Choose **Away Pass…** in the menu bar leaf, or **Make an Away Pass…** in Settings under Away
 pass. No session call can make one, change one or make one last longer. Fields in a session's request that ask for a
-pass are ignored. The window lets you pick the server, when it ends and **Most actions**:
+pass are ignored. The window lets you pick the server, when it ends and **Most actions**, and asks for your Mac
+password:
 
 - **Ends:** from 5 minutes to 12 hours from now, 4 hours when the window opens. Quick buttons set 1, 4, 8 or 12 hours,
   and a line under them says the clock time and how long that is. The 5 minutes are checked again when you press
   **Make Pass**, so a window left open too long says so.
 - **Most actions:** from 1 to 10, 4 to start with. Each start, stop or restart uses one. The last one ends the pass.
+- **Your Mac password:** the one you log in with. Another program running on your Mac as you, with Accessibility
+  permission, could press Make Pass for you, but it can't type a password it doesn't know. It works over a remote
+  desktop sharing app, where Touch ID doesn't. macOS checks it, the field is cleared straight away, and GilaMonster
+  never keeps, logs or shows it. A wrong password, an empty one, or a check macOS can't make means no pass. After 5
+  wrong tries in a row it stops checking for a minute, then twice as long each time, up to 15 minutes, until the right
+  one is typed. A checked password is good for one try at making a pass, within a minute.
 
 One pass runs at a time. It's never offered for the Lab or a test copy, and it's refused when session access is off,
 when the server jar, a plugin jar, a jar in `plugins/update` or a staged file can't be read, or when the record of
@@ -495,13 +502,19 @@ Limits:
   there.
 - The print is read again after the online check, just before the action is counted. Reading takes a moment, so a jar
   changed after it was read and before the action goes ahead is caught only on the next action.
+- The password stops a program that can only press buttons. One that can read your keystrokes before the password
+  field is focused, or that already knows your password, isn't stopped by it. The wrong-try lockout lives in memory, so
+  quitting GilaMonster starts it over; macOS's own lockout for your account still applies.
 
 **Tested:** making a pass and each refusal, the cap, every way it ends, both clocks and a clock set back, each kind of
 jar change (an update jar and a staged file overwritten in place included), a jar swapped in during the online check,
 a lapsed pass replaced, the end written at quit, control and bidi characters in names and summaries, someone online and not being able to tell, backups and a busy server, the record, and that no session call
 makes one, with made-up servers that never start and stand-in clocks. Each of 14 guards was removed in turn and a
-named check failed. **Not tested:** the window and menu by hand or with VoiceOver, real notices, waking from sleep, and
-a real start, stop or restart on a real Paper server.
+named check failed. The password step is tested with a stand-in for macOS's check: wrong, empty and unchecked
+passwords, the lockout, a proof used once, and that neither password turns up in the record, a notice or an error. The
+real check is only given a made-up account name. **Not tested:** the window and menu by hand or with VoiceOver, the
+real password prompt with your own password or over remote sharing, real notices, waking from sleep, and a real start,
+stop or restart on a real Paper server.
 
 ## Staying safe when you're not looking
 

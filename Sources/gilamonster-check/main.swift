@@ -7,7 +7,7 @@ import ImageIO
 //                                      itself for that at the end (LockExemptionChecks.swift).
 //   ... --backup-pause                 Only the K923 backup pause checks (and K943, K935), offline and on the stand-in jar. No TCP port.
 //   ... --console-tiers                Only the K1024 console channel checks, offline and on the stand-in jar. No TCP port.
-//   ... --away-pass                    Only the K1024 away pass checks (model, service, act() and the UI's words) and the session
+//   ... --away-pass                    Only the K1024 away pass checks (model, service, act(), the UI's words and the K1115 password) and the session
 //                                      action and Allow for today checks that share act(), offline. No TCP port.
 //   ... --away-pass-paper --i-accept-the-minecraft-eula  The away pass on one throwaway real Paper server with a bot.
 //                                      Takes the test-server lock itself, and stops if it's held.
@@ -324,6 +324,7 @@ if CommandLine.arguments.contains("--connections") {
     await awayPassCoreChecks()
     await awayPassChecks()
     awayPassUIChecks()
+    await ownerPasswordChecks()
     await consoleTierChecks()
     await launchStartChecks()
     await snapshotGateChecks()
@@ -434,6 +435,7 @@ if CommandLine.arguments.contains("--away-pass") {
     await awayPassCoreChecks()
     await awayPassChecks()
     awayPassUIChecks()
+    await ownerPasswordChecks()
     cleanUpScratch()
     print("\n\(passed) passed, \(failures.count) failed")
     for failure in failures { print("  - \(failure)") }
@@ -5242,6 +5244,7 @@ func makePack(_ name: String, _ files: [String: String], inside: String? = nil) 
     await awayPassCoreChecks()
     await awayPassChecks()
     awayPassUIChecks()
+    await ownerPasswordChecks()
     await consoleTierChecks()
     await launchStartChecks()
     await snapshotGateChecks()

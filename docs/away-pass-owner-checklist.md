@@ -7,6 +7,24 @@ Delete the throwaway server when you're done.
 Before you start: build and open GilaMonster, add Made-up Server, accept its EULA, and turn on session access in
 **Settings > Session access**. Each step says what you should see. Write down any step where you saw something else.
 
+Every time a step below says to make a pass, type your Mac password in **Your Mac password** before pressing Make
+Pass.
+
+## Your Mac password (K1115)
+
+P1. Open **Away Pass…**, pick Made-up Server, leave the password field empty and press Return. It says "Couldn't make
+    the pass." and asks you to type your Mac password, with the focus in the field. No pass is made.
+P2. Type a wrong password and press Return. After a moment it says that isn't the password for this Mac account, the
+    field is empty again, and no pass is made.
+P3. Type your real Mac password and press Return. The window says it's checking your password, then closes, and a
+    notice says the pass was made. End the pass from the menu bar.
+P4. With VoiceOver on, repeat P2. VoiceOver reads the field as "Your Mac password" with its hint, and reads the error.
+P5. Type a wrong password 5 times. The fifth says too many wrong passwords and to try again in 1 minute. Type the
+    right password straight away: still refused. Wait a minute, type the right password, and the pass is made. End it.
+    Each wrong try here also counts toward macOS's own limit for your account, so stop after 5.
+P6. From another Mac, connect with your remote desktop sharing app and repeat P2 and P3 over it. The field takes your
+    typing, a wrong password is refused, and the right one makes the pass. End it.
+
 ## Make a pass by keyboard only
 
 1. Press Control-F8 to reach the menu bar, use the arrow keys to get to the leaf, and press Return.
@@ -17,15 +35,15 @@ Before you start: build and open GilaMonster, add Made-up Server, accept its EUL
 5. Press Esc. The window closes and no pass is made: the menu still shows **Away Pass…**.
 6. Open the window again, set it back to about 5 minutes and 2 actions, wait until under 5 minutes are left, and press
    Return. It says "Couldn't make the pass." and that the end is less than 5 minutes away. No pass is made.
-7. Set the end to 6 minutes away and press Return. The window closes, a notice says the pass was made, and the menu
-   shows the status line, **End Away Pass** and no **Away Pass…**.
+7. Set the end to 6 minutes away, Tab to **Your Mac password**, type it and press Return. The window closes, a notice
+   says the pass was made, and the menu shows the status line, **End Away Pass** and no **Away Pass…**.
 
 ## VoiceOver
 
 8. Turn on VoiceOver (Command-F5) and open the window from Settings with **Make an Away Pass…**.
 9. Move through the window. Check it reads the server picker with its hint, Ends with "Between 5 minutes and 12 hours
    from now", each quick button as "End in 1 hour" and so on, the end line, "Most actions" with its number and hint,
-   the "Before you make it" heading and its lines, and Cancel and Make Pass.
+   the "Before you make it" heading and its lines, "Your Mac password" with its hint, and Cancel and Make Pass.
 10. Press a quick button. VoiceOver says the new end line.
 11. Make the pass fail as in step 6. VoiceOver reads the error, starting "Couldn't make the pass."
 12. Open the menu bar leaf with VoiceOver on. It reads the status line and **End Away Pass**. Turn VoiceOver off.

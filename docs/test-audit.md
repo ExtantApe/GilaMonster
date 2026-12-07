@@ -14,6 +14,34 @@ A full run before a release is the default set and then the ports set.
 
 Don't rebuild while a run is going (K980, 2026-12-06). macOS ties Keychain items to the program that made them, so once `swift build` replaces the check's file, the Keychain checks fail. The run says so at the end and fails. Run it again once the build is done.
 
+## 2026-12-06: the Mac password before an away pass (K1115)
+
+Owner, 2026-12-06: making an away pass asks for the Mac account password, since another program running as the same user with Accessibility permission could press Make Pass. A typed password works over a remote desktop sharing app, which Touch ID doesn't. This answers review finding 3 (synthetic UI press).
+
+`OwnerPasswordChecks.swift` is new, 64 checks, in the default set, `--connections` and `--away-pass`. `--away-pass` now runs 479 checks, all passing.
+
+Promises, and the checks that prove them:
+
+- **No proof, no pass.** `makeAwayPass` takes a proof and checks it before anything else: none, a made-up one, one from another service, one already used, one older than a minute and one dated after the tick all refuse, with no pass and no notice.
+- **Fails closed.** An empty password is refused without asking macOS and isn't counted. A wrong one is refused in plain words. When macOS can't check, it's refused even with the right password, and that isn't counted as wrong.
+- **Cancelling leaves nothing.** A new check, right, wrong or unavailable, takes away a proof that wasn't used. Source checks: closing the window clears the field.
+- **Single use.** A proof makes one pass. A try refused for another reason (a cap of 0) uses it up too.
+- **Lockout.** The fifth wrong try in a row locks the check for a minute; while locked, even the right password is refused without asking macOS. Lockouts double up to 15 minutes, a correct password resets them, and a lockout near the end of the tick holds instead of wrapping.
+- **One check at a time.** A second check while one is held open is refused.
+- **Never kept, logged or shown.** Two made-up passwords go through every path; neither is in any refusal, notice, prompt line, the record of calls or the server's console, and a walk of the service's and the gate's stored values finds no copy. Source checks: no line that touches the password prints, logs or speaks it, and the field is cleared as soon as Make Pass takes it.
+- **The real check.** Open Directory with a made-up account name reads as unavailable; an empty account or password never reaches macOS; only Open Directory's credentials-invalid code counts as wrong, and locked accounts, unreachable servers, unknown nodes and the same code from another domain read as unavailable. The app's service uses the real check by default.
+- **The window.** Source checks: a secure field, the password checked before the pass is asked for with its proof, a refused password shown, announced and refocused, and only the away pass window checks the password or makes a pass.
+- **No session call.** `password`, `check-password` and `owner-password` aren't session calls (in the existing session loop).
+
+Guard removal: the proof check in `makeAwayPass`, using the proof up, the lockout check, a stored copy of the password on the gate, and clearing the field were each removed in turn. Each made named checks fail, and the source was put back.
+
+Gaps skipped:
+
+- The real Open Directory check with the real account's password, right or wrong. A wrong password against the real account could count toward macOS's own lockout of that account, so it's on the owner checklist instead.
+- The prompt over a remote desktop sharing app, and VoiceOver reading it. Owner checklist.
+- Swift strings can't be wiped from memory on demand, so a freed copy of the password may stay in memory until it's reused. Nothing keeps a reference to it.
+- The lockout lives in memory, so quitting and reopening GilaMonster starts it over. macOS's own account lockout still applies to repeated wrong passwords.
+
 ## 2026-12-06: the away pass on real Paper (K1024 piece 6)
 
 `--away-pass-paper --i-accept-the-minecraft-eula` boots a throwaway Made-up Server on 127.0.0.1:25647 with the official Paper 26.3 jar, checked against its published hash. It takes the test-server lock itself, stops if the lock is held, and removes its scratch folder, server and lock at the end, pass or fail. It's left out of the default set. 47 checks, all passing.

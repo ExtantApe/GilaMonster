@@ -129,7 +129,8 @@ func freeDiskGB() -> String {
             return (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any] ?? [:]
         }
         func make(cap: Int) async -> String? {
-            do { try await service.makeAwayPass(server: c, ends: Date().addingTimeInterval(3600), cap: cap); return nil }
+            let proof = await standInProof(service)
+            do { try await service.makeAwayPass(server: c, ends: Date().addingTimeInterval(3600), cap: cap, proof: proof); return nil }
             catch { return "\(error)" }
         }
         func passLines(_ id: String) -> [SessionAccess.LogEntry] { SessionAccess.recentLog(500, from: logFile).filter { $0.grant == .awayPass && $0.pass == id } }

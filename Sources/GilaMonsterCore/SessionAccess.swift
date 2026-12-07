@@ -803,6 +803,10 @@ public final class SessionAccessService {
     @ObservationIgnored var tick: () -> UInt64 = { AwayPass.tickNow() }
     /// The once-a-minute check that ends a pass whose time ran out while nobody called.
     @ObservationIgnored var lapseTimer: Task<Void, Never>?
+    /// Checks the owner's Mac password before a pass is made (K1115). Checks put in a stand-in; the app leaves it.
+    @ObservationIgnored var passwordVerifier: any OwnerPasswordVerifier = MacAccountPasswordVerifier()
+    /// Wrong tries, the lockout and the one live proof, in memory only. Never holds the password.
+    @ObservationIgnored var passwordGate = OwnerPasswordGate()
 
     public init() {}
 
