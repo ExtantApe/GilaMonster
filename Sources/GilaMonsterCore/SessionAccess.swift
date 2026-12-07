@@ -258,6 +258,36 @@ public enum SessionAccess {
         public var command: String?
         public var allowed: Bool
         public var note: String
+        // Away pass fields (K1024 slice 2). All optional and left out of the line when nil, so older lines read as
+        // before and older copies of GilaMonster skip the keys they don't know.
+        /// What let an allowed action go ahead.
+        public var grant: Grant? = nil
+        /// The away pass's 8-hex id.
+        public var pass: String? = nil
+        public var passUsed: Int? = nil
+        public var passCap: Int? = nil
+        public var passEnds: Date? = nil
+        /// Why a pass ended, as an `AwayPassEnd` raw value. A string so a line from a newer copy with a reason this one
+        /// doesn't know still reads, and isn't dropped when the record is trimmed.
+        public var ended: String? = nil
+
+        public var endReason: AwayPassEnd? { ended.flatMap(AwayPassEnd.init(rawValue:)) }
+
+        /// What let an allowed action go ahead. A raw string underneath, so an unknown value from a newer copy still
+        /// reads and round-trips.
+        public struct Grant: RawRepresentable, Codable, Hashable, Sendable {
+            public let rawValue: String
+            public init(rawValue: String) { self.rawValue = rawValue }
+            public init(from decoder: Decoder) throws { rawValue = try decoder.singleValueContainer().decode(String.self) }
+            public func encode(to encoder: Encoder) throws { var c = encoder.singleValueContainer(); try c.encode(rawValue) }
+
+            /// The owner clicked Allow on this ask.
+            public static let owner = Grant(rawValue: "owner")
+            public static let allowForToday = Grant(rawValue: "allow-for-today")
+            public static let awayPass = Grant(rawValue: "away-pass")
+            public static let standing = Grant(rawValue: "standing")
+            public static let known: [Grant] = [.owner, .allowForToday, .awayPass, .standing]
+        }
     }
 
     /// The file refusals go in, beside the record of calls.
