@@ -171,6 +171,8 @@ public struct SessionApproval: Identifiable, Equatable, Sendable {
     public var extensions = 0
     /// For run-command: the exact command, from the owner's ask-first list.
     public var command: String? = nil
+    /// For stop: the server is a copy running outside GilaMonster (K898), so the prompt says so.
+    public var outside = false
     /// When the ask lapses, on the service's monotonic clock (M2), which keeps counting while the Mac sleeps.
     public var expires: TimeInterval = 0
 
@@ -179,10 +181,13 @@ public struct SessionApproval: Identifiable, Equatable, Sendable {
 
     /// The ask in its pieces, built apart: what GilaMonster knows (the action and the server) and what the session
     /// says (its name, and any recipe), so the prompt says the first before the second (K903).
-    public var words: AskWords { AskWords(caller: caller, action: action, recipe: recipe, server: server, command: command) }
+    public var words: AskWords {
+        if outside, action == .stop { return AskWords(doing: AskWords.stopOutside, server: server, recipe: recipe, caller: caller, command: command) }
+        return AskWords(caller: caller, action: action, recipe: recipe, server: server, command: command)
+    }
 
     /// Whether the prompt offers Allow for today. Never for a console command.
-    public var canAllowForToday: Bool { action != .runCommand && action.todayFamily != nil }
+    public var canAllowForToday: Bool { action != .runCommand && !outside && action.todayFamily != nil }
 }
 
 extension PackGate {
@@ -477,6 +482,13 @@ extension SessionAccessService {
         if !player.isEmpty, player.range(of: "^[A-Za-z0-9_]{3,16}$", options: .regularExpression) == nil {
             return refuse("That isn't a Minecraft player name.")
         }
+        // A copy relaunched outside GilaMonster (Paper's restart after a crash, a script) is looked for first, so
+        // the answer below is about what's running now (K898). Read-only.
+        if let server, [.start, .stop, .restart].contains(action), server.process == nil, server.busyWith == nil {
+            await server.detectExternalServer()
+        }
+        // The process a stop of an outside copy is about. The owner is asked about this one, and only this one is signalled.
+        let outsidePID: Int32? = if action == .stop, let server, case let .external(pid) = server.state { pid } else { nil }
         if let server {
             // A long job on this server (a backup, applying changes, a start already under way) makes Start do
             // nothing and could be cut short by a stop, so these are refused with the reason, before anyone is asked.
@@ -484,9 +496,18 @@ extension SessionAccessService {
                 return refuse("\(busy) is in progress on \(server.profile.name), so nothing was changed. Try again when it's done.")
             }
             switch action {
-            case .start where !server.state.canStart: return refuse("\(server.profile.name) is \(server.state.title.lowercased()), so it can't be started.")
-            case .stop where server.state != .running, .restart where server.state != .running:
-                return refuse("\(server.profile.name) isn't running under GilaMonster (it's \(server.state.title.lowercased())).")
+            case .start where !server.state.canStart:
+                if case .external = server.state, let words = OutsideCopy.refusal(server.outsideCopy, server: server.profile.name) {
+                    return refuse("\(words.title). \(words.detail)")
+                }
+                return refuse("\(server.profile.name) is \(server.state.inSentence), so it can't be started.")
+            case .restart where outsidePID == nil && { if case .external = server.state { true } else { false } }():
+                return refuse("\(server.profile.name) is running outside GilaMonster, so it can't be restarted from here. Ask to stop it (the owner is asked), then to start it.")
+            case .stop where outsidePID != nil && OutsideCopy.stopRefusal(server.outsideCopy, server: server.profile.name) != nil:
+                // Several copies in the folder, or unsure: nobody is asked about a guess (security review M4).
+                return refuse(OutsideCopy.stopRefusal(server.outsideCopy, server: server.profile.name)!)
+            case .stop where server.state != .running && outsidePID == nil, .restart where server.state != .running:
+                return refuse("\(server.profile.name) isn't running under GilaMonster (it's \(server.state.inSentence)).")
             case .publish where ResourcePacks.history(recipe).isEmpty: return refuse("\(recipe) has no build yet. Build it first.")
             case .hostingRemove where server.packHostSettings.recipes[recipeKey] == nil: return refuse("\(recipe) has no pack address here.")
             default: break
@@ -504,7 +525,10 @@ extension SessionAccessService {
             var coveredByPass: String?
             var grant: SessionAccess.LogEntry.Grant = .owner
             // A console command always asks: standing permission and Allow for today never cover it (owner, 2026-12-06).
-            if action != .runCommand, server.sessionPermission.skipsPrompt {
+            // A stop of a copy GilaMonster didn't start always asks too: nothing standing covers signalling it (K898).
+            if outsidePID != nil {
+                // Asked below, every time.
+            } else if action != .runCommand, server.sessionPermission.skipsPrompt {
                 note = "Standing permission"
                 grant = .standing
             } else {
@@ -544,7 +568,7 @@ extension SessionAccessService {
                 let now = Date()
                 let approval = SessionApproval(id: UUID(), caller: caller, action: action, server: server.profile.name,
                                                recipe: recipe.isEmpty ? nil : recipe, asked: now, deadline: now.addingTimeInterval(approvalWait),
-                                               command: command)
+                                               command: command, outside: outsidePID != nil)
                 switch await askOwner(approval) {
                 case .allowed where lastToday.remove(approval.id) != nil:
                     note = "Allowed for today by the owner, until midnight"
@@ -566,10 +590,17 @@ extension SessionAccessService {
             if [.start, .stop, .restart].contains(action), let busy = server.busyWith {
                 return refuse("\(busy) started on \(server.profile.name) while waiting, so nothing was changed.")
             }
+            // The same outside copy, still in this folder: a yes is for the process the owner was asked about.
+            if let pid = outsidePID {
+                await server.detectExternalServer()
+                guard server.state == .external(pid: pid), OutsideCopy.canOfferStop(server.outsideCopy) else {
+                    return refuse("\(server.profile.name) changed while waiting (it's \(server.state.inSentence) now), so nothing was stopped.")
+                }
+            }
             switch action {
-            case .start where !server.canStartNow, .stop where server.state != .running, .restart where server.state != .running,
+            case .start where !server.canStartNow, .stop where server.state != .running && outsidePID == nil, .restart where server.state != .running,
                  .runCommand where server.state != .running:
-                return refuse("\(server.profile.name) became \(server.state.title.lowercased()) while waiting, so nothing was changed.")
+                return refuse("\(server.profile.name) became \(server.state.inSentence) while waiting, so nothing was changed.")
             default: break
             }
             // The owner may have taken the entry off the list while the ask waited.
@@ -717,6 +748,13 @@ extension SessionAccessService {
 
             case .stop:
                 let server = server!
+                if let pid = outsidePID {
+                    server.appendWrapper("A session (\(caller)) asked to stop the copy running outside GilaMonster (process \(pid)), with the owner's yes.", level: .info)
+                    guard await server.stopExternalServer(by: .session(caller: caller)) else {
+                        return refuse("GilaMonster didn't signal process \(pid): it was no longer the copy of \(server.profile.name) the owner was asked about, or the stop was called off. Nothing was stopped.")
+                    }
+                    return done(Self.stopReply(server))
+                }
                 server.appendWrapper("A session (\(caller)) stopped the server.", level: .info)
                 server.stop(by: .session(caller: caller))
                 return done(Self.stopReply(server))
@@ -799,6 +837,8 @@ public struct AskWords: Equatable, Sendable {
         server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Self.unnamed : server
     }
     public static let unnamed = "unnamed server"
+    /// A stop of a copy GilaMonster didn't start (K898): "Stop the outside copy of Made-up Server".
+    public static let stopOutside = "stop the outside copy of"
 
     /// "Stop", "Publish the newest build for": the prompt's first line.
     public var heading: String { doing.prefix(1).uppercased() + doing.dropFirst() }

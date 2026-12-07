@@ -141,8 +141,9 @@ final class AppModel {
     var visiblePage: PageID { page.module.map(Modules.shared.isOn) ?? true ? page : .overview }
     var anyLive: Bool { servers.contains { $0.state.isLive || $0.trialIsLive } }
     /// Servers an earlier GilaMonster started and left running when it went away (K692). Their pid file is GilaMonster's
-    /// own and the process runs in the server's folder, so stopping them with a SIGTERM (which saves) is safe.
-    var leftOver: [ServerController] { servers.filter { if case .external = $0.state { true } else { false } } }
+    /// own and names that very process, so stopping them with a SIGTERM (which saves) is safe. A copy running outside
+    /// GilaMonster that it didn't start is never one of these, so no quit path signals it (K898 security review H1).
+    var leftOver: [ServerController] { ServerController.leftOvers(servers) }
 
     static let drillLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "GilaMonster", category: "backup-drills")
     static let cloneLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "GilaMonster", category: "backup-clones")
@@ -929,6 +930,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Return chose Stop and Quit. Now the alert names what stops, and Return keeps everything running.
         let text = QuitWording.make(running: model.servers.filter { $0.state.isLive }.map(\.displayName),
                                     leftOver: model.leftOver.map(\.displayName),
+                                    outside: ServerController.outsideCopies(model.servers).map(\.displayName),
                                     packHost: model.servers.contains { $0.packHostIsListening },
                                     sessionAccess: SessionAccessService.shared.isListening)
         let alert = NSAlert()

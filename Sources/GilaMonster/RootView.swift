@@ -184,6 +184,8 @@ struct ServerWindow: View {
     @Bindable var model: AppModel
     let server: ServerController
     @State private var renaming = false
+    /// The outside copy the owner pressed Stop It for, waiting for their yes (K898).
+    @State private var stoppingOutside: Int32?
 
     var body: some View {
         // The basalt spine on the left, and the trail of the section's pages across the top (K786).
@@ -266,8 +268,24 @@ struct ServerWindow: View {
                 }
             }
             if case let .external(pid) = server.state {
-                Callout(tone: .warning, title: "This server is already running outside GilaMonster", detail: "Process \(pid) is using this folder. Its console isn't available here. Stop it here to take over.") {
-                    Button("Stop It") { Task { await server.stopExternalServer(by: .button("Stop It, for a server left running")) } }.buttonStyle(.themed)
+                Callout(tone: .warning, title: OutsideCopy.bannerTitle, detail: OutsideCopy.bannerDetail(server.outsideCopy, pid: pid)) {
+                    // A process GilaMonster didn't start is only signalled after the owner's yes in the question below.
+                    // Several copies in the folder, or unsure, offer no stop: the banner says why (security review M4).
+                    if OutsideCopy.canOfferStop(server.outsideCopy) {
+                        Button("Stop It…") { stoppingOutside = pid }.buttonStyle(.themed)
+                            .accessibilityLabel("Stop the copy running outside GilaMonster")
+                            .accessibilityHint("Asks first. Nothing is stopped until you confirm.")
+                    }
+                }
+                .confirmationDialog(OutsideCopy.stopQuestion(server: server.displayName).title, isPresented: stopOutsideShown) {
+                    Button(OutsideCopy.stopQuestion(server: server.displayName).button, role: .destructive) {
+                        guard case .external(let now) = server.state, now == stoppingOutside else { return }
+                        // stopExternalServer looks at the process again straight before the signal (review M2).
+                        Task { await server.stopExternalServer(by: .button("Stop It, for a server running outside GilaMonster")) }
+                    }
+                    Button("Keep It Running", role: .cancel) {}
+                } message: {
+                    Text(OutsideCopy.stopQuestion(server: server.displayName).message)
                 }
             }
             if let update = model.appUpdate {
@@ -278,6 +296,10 @@ struct ServerWindow: View {
         }
         .padding(.horizontal, 20)
         .padding(.top, server.notice == nil && model.appUpdate == nil && !isExternal && server.diskWarning == nil && server.trialPhase == nil && server.stopWait == nil && server.copyWait == nil && !KeychainBanner.isShown ? 0 : 12)
+    }
+
+    private var stopOutsideShown: Binding<Bool> {
+        Binding(get: { stoppingOutside != nil }, set: { if !$0 { stoppingOutside = nil } })
     }
 
     private var isExternal: Bool {
@@ -443,6 +465,9 @@ struct BlockersSheet: View {
             Button("Open Backups") { server.blockers = []; model.page = .backups }.buttonStyle(.themed)
         case .other:
             Button("Open Launch Page") { server.blockers = []; model.page = .launch }.buttonStyle(.themed)
+        case .alreadyRunning:
+            // Stopping that copy is offered on the banner, with a question first. Nothing here acts on it.
+            Hint("If it's a copy of this server, use Stop It on the banner above, then start the server here.")
         }
     }
 }

@@ -8,13 +8,17 @@ public enum QuitWording {
         public let stopButton: String
     }
 
-    public static func make(running: [String], leftOver: [String], packHost: Bool, sessionAccess: Bool) -> Text {
+    /// `outside` are servers running outside GilaMonster that it didn't start. Quitting never stops them, so they're
+    /// named only as staying, never in the title or the button (K898 security review H1).
+    public static func make(running: [String], leftOver: [String], outside: [String] = [], packHost: Bool, sessionAccess: Bool) -> Text {
         let names = running + leftOver.filter { !running.contains($0) }
         let title = names.count == 1 ? "Quitting stops \(names[0])." : "Quitting stops \(names.count) servers."
         var lines: [String] = []
         if names.count > 1 { lines.append("Running: \(list(names)).") }
         lines.append("Players are disconnected and worlds saved first, which can take a minute.")
         if !leftOver.isEmpty { lines.append("\(list(leftOver)) \(leftOver.count == 1 ? "was" : "were") left running the last time GilaMonster closed.") }
+        let staying = outside.filter { !names.contains($0) }
+        if !staying.isEmpty { lines.append("\(list(staying)) \(staying.count == 1 ? "keeps" : "keep") running: GilaMonster didn't start \(staying.count == 1 ? "that copy" : "those copies"), so quitting leaves \(staying.count == 1 ? "it" : "them") alone.") }
         var also: [String] = []
         if packHost { also.append("the resource pack downloads") }
         if sessionAccess { also.append("session access") }

@@ -141,6 +141,26 @@ public final class ServerController: Identifiable {
     public var runtimes: [JavaRuntime] = []
 
     var process: ServerProcess?
+    /// A copy of this server GilaMonster didn't start, or why that couldn't be ruled out (K898). Read-only: finding
+    /// one never stops it.
+    public private(set) var outsideCopy: OutsideCopy.Finding = .none
+    /// The copy as it was seen, for the fresh check straight before it's signalled (security review M2).
+    public private(set) var outsideSeen: OutsideCopy.Facts?
+    /// Whether the external copy is one GilaMonster itself started and left running: its pid file names that very
+    /// process, which started before the file was written. Only such a copy is stopped on quit; any other outside
+    /// copy is left alone and named as staying (security review H1).
+    public private(set) var leftOverByGilaMonster = false
+    /// A server GilaMonster's own pid file left behind, running. Quit offers to stop these, and only these.
+    public var isLeftOver: Bool {
+        if case .external = state { leftOverByGilaMonster } else { false }
+    }
+    /// The servers every quit path stops alongside the live ones (the Quit alert, a signal, a shutdown or log out):
+    /// left-overs only. A copy running outside GilaMonster is never among them (security review H1).
+    public static func leftOvers(_ servers: [ServerController]) -> [ServerController] { servers.filter(\.isLeftOver) }
+    /// Copies running outside GilaMonster that it didn't start. Quitting leaves them alone and says so.
+    public static func outsideCopies(_ servers: [ServerController]) -> [ServerController] {
+        servers.filter { if case .external = $0.state { !$0.isLeftOver } else { false } }
+    }
     var packHost: PackHost?
     public internal(set) var packHostError: String?
     private let sampler = MetricsSampler()
@@ -498,8 +518,32 @@ public final class ServerController: Identifiable {
         return text.flatMap { PropertiesDocument($0).value("server-port") }.flatMap(Int.init) ?? 25565
     }
 
+    /// The ports a second copy would collide on: the game port, and the remote console's when it's on.
+    public var serverPorts: [Int] {
+        let doc = PropertiesDocument((try? String(contentsOf: paths.properties, encoding: .utf8)) ?? "")
+        var ports = [doc.value("server-port").flatMap(Int.init) ?? 25565]
+        if doc.value("enable-rcon")?.trimmingCharacters(in: .whitespaces).lowercased() == "true" {
+            let rcon = doc.value("rcon.port").flatMap(Int.init) ?? 25575
+            if !ports.contains(rcon) { ports.append(rcon) }
+        }
+        return ports
+    }
+
+    /// Looks for a copy of this server running outside GilaMonster. Nothing to find while GilaMonster runs its own.
+    /// `ports` false is the five-second look, which binds nothing (security review L7); Start's checks pass true.
+    func findOutsideCopy(ports: Bool = true) -> OutsideCopy.Finding {
+        guard process == nil else { return .none }
+        return OutsideCopy.find(root: paths.root, jarName: profile.software.jarName, ports: ports ? serverPorts : [], own: nil)
+    }
+
     public func preflight() async -> [Blocker] {
         var out: [Blocker] = []
+        // A second copy on the same folder and ports would fight the first over the worlds (K898). Unsure is a no.
+        let outside = findOutsideCopy()
+        if let words = OutsideCopy.refusal(outside, server: displayName) {
+            let kind: Blocker.Kind = if case let .portHeld(port) = outside { .portBusy(port) } else { .alreadyRunning }
+            out.append(Blocker(kind: kind, title: words.title, detail: words.detail))
+        }
         let jar = paths.root.appendingPathComponent(profile.software.jarName)
         let swapPending = pending.contains { if case .software = $0.kind { true } else { false } }
         if !swapPending, profile.software.jarName.isEmpty || !FileOps.exists(jar) {
@@ -533,7 +577,7 @@ public final class ServerController: Identifiable {
         } else {
             out.append(Blocker(kind: .java(required: needed), title: "Java \(needed) is needed", detail: "No suitable Java was found on this Mac. GilaMonster can download one."))
         }
-        if SystemInfo.isPortBusy(serverPort) {
+        if outside != .portHeld(serverPort), SystemInfo.isPortBusy(serverPort) {
             out.append(Blocker(kind: .portBusy(serverPort), title: "Port \(serverPort) is in use", detail: "Another program is using it. Stop it, or change server-port in server.properties."))
         }
         if profile.launch.minMemoryMB > profile.launch.maxMemoryMB {
@@ -544,11 +588,24 @@ public final class ServerController: Identifiable {
 
     public func start() async {
         guard !AppMode.isSnapshot else { return }
-        guard !AdvisorTrial.isOn, canStartNow else { return }
+        guard !AdvisorTrial.isOn else { return }
+        guard canStartNow else {
+            // A copy already seen running outside: said plainly, so a Start from a menu isn't a silent no (K898).
+            if case .external = state, process == nil, busyWith == nil, let words = OutsideCopy.refusal(outsideCopy, server: displayName) {
+                blockers = [Blocker(kind: .alreadyRunning, title: words.title, detail: words.detail)]
+            }
+            return
+        }
         busyWith = "Starting"   // before the first wait, so a second Start can't slip in
         defer { endBusy() }
         await detectExternalServer()
-        guard state.canStart else { return }
+        guard state.canStart else {
+            // Said plainly, so a Start from a session or a menu isn't a silent no (K898).
+            if case .external = state, let words = OutsideCopy.refusal(outsideCopy, server: displayName) {
+                blockers = [Blocker(kind: .alreadyRunning, title: words.title, detail: words.detail)]
+            }
+            return
+        }
         blockers = await preflight()
         guard blockers.isEmpty else { return }
         await applyPendingHoldingBusy()
@@ -785,32 +842,68 @@ public final class ServerController: Identifiable {
         persistIssues()
     }
 
-    /// A server left running by a previous session, or started outside GilaMonster.
+    /// A server left running by a previous session, or started outside GilaMonster: by a script, a terminal, or
+    /// Paper's own restart after a crash, which runs the start script with no GilaMonster parent (K898).
+    /// Read-only. It never stops anything.
     public func detectExternalServer() async {
-        guard process == nil else { return }
+        guard process == nil else { outsideCopy = .none; outsideSeen = nil; leftOverByGilaMonster = false; return }
         #if DEBUG
         if previewingBanners { return }   // A made-up banner stays for its picture.
         #endif
-        // After a reboot the saved number can belong to something else, even another Java program.
-        // It's only this server if it's also running in this folder.
-        if let pid: Int32 = try? JSONStore.decoder.decode(Int32.self, from: Data(contentsOf: paths.pid)),
-           SystemInfo.isAlive(pid: pid), let command = await SystemInfo.commandLine(pid: pid), command.contains("java"),
-           SystemInfo.workingDirectory(pid: pid)?.standardizedFileURL.resolvingSymlinksInPath().path == paths.root.standardizedFileURL.resolvingSymlinksInPath().path {
+        // After a reboot the saved number can belong to something else, even another Java program. The search
+        // looks for Java running in this folder, whatever its number, so the saved one is only tidied here.
+        let finding = findOutsideCopy(ports: false)
+        let saved: Int32? = try? JSONStore.decoder.decode(Int32.self, from: Data(contentsOf: paths.pid))
+        outsideCopy = finding
+        switch finding {
+        case let .running(pid, _):
+            let seen = OutsideCopy.probe.facts(pid)
+            outsideSeen = seen
+            if let saved, saved != pid { try? FileManager.default.removeItem(at: paths.pid) }
+            // Left over only when the pid file names this process and it started before the file was written: a
+            // later process given the same number, after a reboot, doesn't count.
+            let written = FileOps.modified(paths.pid).map { UInt64(max(0, $0.timeIntervalSince1970) * 1_000_000) }
+            leftOverByGilaMonster = saved == pid && seen?.started != nil && written != nil && seen!.started! <= written! + 5_000_000
             state = .external(pid: pid)
-            return
+        case let .several(pids, _):
+            // Shown as running outside, but nothing is offered a stop, and it's never a left-over (review M4).
+            outsideSeen = nil
+            leftOverByGilaMonster = false
+            if let saved, !pids.contains(saved) { try? FileManager.default.removeItem(at: paths.pid) }
+            state = .external(pid: pids.min() ?? pids[0])
+        case .none, .portHeld:
+            // A held port with nothing visible in the folder isn't a copy GilaMonster can name or stop. Start
+            // still refuses on it, in preflight.
+            outsideSeen = nil
+            leftOverByGilaMonster = false
+            if FileOps.exists(paths.pid) { try? FileManager.default.removeItem(at: paths.pid) }
+            if case .external = state { state = .stopped }
+        case .unsure:
+            // Unsure keeps what was known: a copy seen before stays shown until it's seen gone. Nothing is offered a
+            // stop meanwhile, and it isn't stopped on quit.
+            outsideSeen = nil
+            leftOverByGilaMonster = false
+            if case let .external(pid) = state, !SystemInfo.isAlive(pid: pid) { state = .stopped }
         }
-        if FileOps.exists(paths.pid) { try? FileManager.default.removeItem(at: paths.pid) }
-        if case .external = state { state = .stopped }
     }
 
-    /// Asks a server we no longer own to shut down cleanly.
-    public func stopExternalServer(by source: StopSource) async {
-        guard case let .external(pid) = state else { return }
-        guard SystemInfo.workingDirectory(pid: pid)?.standardizedFileURL.resolvingSymlinksInPath().path == paths.root.standardizedFileURL.resolvingSymlinksInPath().path else {
-            await detectExternalServer()
-            return
+    /// Asks a server we no longer own to shut down cleanly. Returns whether it was signalled. The process is checked
+    /// again straight before the signal, after any wait for the other tool, and nothing is sent unless it's still the
+    /// same Java program, started at the same moment, owned by this Mac user and running in this folder (security
+    /// review M2). Several copies in the folder, or unsure, signal nothing (review M4).
+    @discardableResult
+    public func stopExternalServer(by source: StopSource) async -> Bool {
+        guard case let .external(pid) = state else { return false }
+        if let why = OutsideCopy.stopRefusal(outsideCopy, server: displayName) {
+            appendWrapper(why, level: .warn)
+            return false
         }
-        if stopWait != nil { noteStopWhileWaiting(source); return }
+        guard let seen = outsideSeen, OutsideCopy.stillSame(pid: pid, as: seen, root: paths.root) else {
+            appendWrapper("Nothing was signalled: process \(pid) is no longer the copy of this server that was seen.", level: .warn)
+            await detectExternalServer()
+            return false
+        }
+        if stopWait != nil { noteStopWhileWaiting(source); return false }
         // The other backup tool's copy first (K943), with the same rules as a server GilaMonster started.
         var note = "A server GilaMonster hadn't started"
         // Quit or a signal can shorten the wait; the stop file names whatever asked last.
@@ -826,22 +919,32 @@ public final class ServerController: Identifiable {
             case .go(let finalSource, let waited):
                 source = finalSource
                 if let waited { note += ". \(waited)" }
-            case .calledOff: return
-            case .gone: await detectExternalServer(); return
+            case .calledOff: return false
+            case .gone: await detectExternalServer(); return false
             }
+        }
+        // The fresh look, after any wait: a number handed to another program meanwhile is never signalled.
+        let root = paths.root
+        let same: @MainActor () -> Bool = { OutsideCopy.stillSame(pid: pid, as: seen, root: root) }
+        guard same() else {
+            stopLock?.release(); stopLock = nil
+            appendWrapper("Nothing was signalled: process \(pid) changed while waiting for its turn to stop.", level: .warn)
+            await detectExternalServer()
+            return false
         }
         // GilaMonster didn't start this one, so there's no exit code to read: the file says it was asked, then gone.
         let ask = StopRecord.asked(source, restart: false, note: note)
         StopLog.append(ask, to: StopLog.file(paths))
         kill(pid, SIGTERM)
-        for _ in 0..<60 where SystemInfo.isAlive(pid: pid) { try? await Task.sleep(for: .seconds(1)) }
-        let alive = SystemInfo.isAlive(pid: pid)
+        for _ in 0..<60 where SystemInfo.isAlive(pid: pid) && same() { try? await Task.sleep(for: .seconds(1)) }
+        let alive = SystemInfo.isAlive(pid: pid) && same()
         // The stop's hold lasts until that Java process exits, as for a server GilaMonster started.
-        if alive { keepStopLockUntilGone(pid) } else { stopLock?.release(); stopLock = nil }
+        if alive { keepStopLockUntilGone(pid, stillSame: same) } else { stopLock?.release(); stopLock = nil }
         let gone = StopRecord.exited(code: nil, outcome: alive ? .stillRunning : .gone, ask: ask)
         StopLog.append(gone, to: StopLog.file(paths))
         lastStop = gone
         await detectExternalServer()
+        return true
     }
 
     // MARK: Console
@@ -1341,6 +1444,8 @@ public final class ServerController: Identifiable {
         analyzer.setPlugins(plugins)
         persistIssues()
         tickRestart(now)
+        // A copy relaunched outside GilaMonster after a crash shows up within a tick, and one that ends goes (K898).
+        if process == nil, !state.isLive, busyWith == nil, stopWait == nil { await detectExternalServer() }
         if let next = nextScheduledRestart, state == .running, restartPlan == nil {
             let lead = Double(profile.restart.warnings.max() ?? 0) + 10
             if next.timeIntervalSince(now) <= lead {

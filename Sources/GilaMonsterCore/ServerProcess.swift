@@ -175,6 +175,30 @@ public enum SystemInfo {
         return false
     }
 
+    /// Like `isPortBusy`, but says when it can't tell (K898 security review L5): true when something holds the port,
+    /// false when both binds succeed, nil when a socket can't be made or a bind fails for any reason other than the
+    /// port being in use. The outside-copy search refuses a start on nil.
+    public static func portState(_ port: Int) -> Bool? {
+        if let standIn = portProbeStandIn { return standIn(port) }
+        for host in [INADDR_ANY, INADDR_LOOPBACK] {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = in_port_t(port).bigEndian
+            address.sin_addr.s_addr = host.bigEndian
+            let result = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            }
+            if result != 0 { return errno == EADDRINUSE ? true : nil }
+        }
+        return false
+    }
+
     public static func isAlive(pid: Int32) -> Bool { pid > 0 && kill(pid, 0) == 0 }
 
     public static func commandLine(pid: Int32) async -> String? {

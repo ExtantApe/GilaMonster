@@ -270,11 +270,13 @@ extension ServerController {
     // MARK: Stops
 
     /// A left-over server that's still alive after its SIGTERM wait keeps the stop's hold until it exits, so the other
-    /// tool doesn't start a copy of a server on its way down. Ends early only if the hold was let go another way.
-    func keepStopLockUntilGone(_ pid: Int32) {
+    /// tool doesn't start a copy of a server on its way down. Ends early if the hold was let go another way, or once
+    /// `pid` is no longer the process that was stopped (`stillSame` false), so a process number handed to something
+    /// else never keeps the hold (K898 security review M2).
+    func keepStopLockUntilGone(_ pid: Int32, stillSame: @escaping @MainActor () -> Bool) {
         guard let held = stopLock, held.isHeld else { return }
         Task { @MainActor [weak self] in
-            while SystemInfo.isAlive(pid: pid) {
+            while SystemInfo.isAlive(pid: pid), stillSame() {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, self.stopLock === held else { return }
             }

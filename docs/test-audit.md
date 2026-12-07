@@ -14,6 +14,38 @@ A full run before a release is the default set and then the ports set.
 
 Don't rebuild while a run is going (K980, 2026-12-06). macOS ties Keychain items to the program that made them, so once `swift build` replaces the check's file, the Keychain checks fail. The run says so at the end and fails. Run it again once the build is done.
 
+## 2026-12-07: a server running outside GilaMonster (K898)
+
+A frozen server came back through Paper's own restart script as a process GilaMonster hadn't started. It showed Stopped, a session stop was refused, and a second Start would have collided on the folder and ports. `OutsideCopyChecks.swift` is new, 68 checks, in the default set and in `--outside-copy`. Processes and ports come from a stand-in (`OutsideCopy.probeStandIn`), so no server or Java starts. The one real process is a `sleep` the check starts in its own scratch folder and ends in a `defer`.
+
+Promises, and the checks that prove them:
+
+- **Found:** Java in the server's folder, or reached through a link, is found, with its jar named when the arguments can be read and no jar claimed when they can't. Two copies are counted.
+- **Not found:** nothing running; Java in another server's folder; a shell in this one; another user's Java that can't be looked into.
+- **Own copy never reported:** the process GilaMonster started and GilaMonster's own process are skipped.
+- **Unsure means no start:** an unreadable process list, an unreadable port, and one of our Java programs, or one whose owner can't be read, hiding its folder all refuse Start, and the made-up server stays stopped with a plain blocker and no launch.
+- **Shown:** the made-up server shows Running outside GilaMonster; a held remote console port refuses Start; the state goes back to stopped when the copy is gone; unsure keeps a copy already seen.
+- **Second copy refused:** `start()` launches nothing and says why; a session start and restart are refused in plain words.
+- **Stop asks (fails closed):** nobody to ask refuses; a no leaves it running; standing permission and an away pass still ask and use nothing; the prompt starts "Stop the outside copy of" and offers no Allow for today; a yes sends SIGTERM to that process only, and the stop file records the session.
+- **App button:** source checks that Stop It only opens the question and the one stop call sits in its yes button, which rechecks the process.
+- **Real probe:** the kernel reads return this check's own program, owner and arguments, and a missing process reads as gone.
+
+Gaps skipped, with why: a real Paper server relaunched by its own script (needs the test-server lock and a crash; the stand-in covers the logic); another user's process (needs a second account); the banner and question by eye and with VoiceOver (owner check); the race with GilaMonster's own 10 second restart after a crash, where a relaunch hasn't started Java yet (the 5 second tick and the recheck on Start narrow it, no check proves it closed).
+
+### Security review of PR 65 (same day)
+
+Findings and the checks that now prove them (`--outside-copy`, 118 checks):
+
+- **H1, quit signalled outside copies:** a copy with no pid file isn't a left-over, `ServerController.leftOvers` (the list every quit path stops) leaves it out and `outsideCopies` lists it, running that list's stops leaves the real `sleep` running with no stop record, and the Quit wording never names it in the title or button and says it keeps running. A pid file naming the process makes it a left-over, as before; one written before the process started doesn't. Source checks: the app's `leftOver` is that list and its one outside stop on quit runs over it.
+- **M2, no fresh check before the kill:** a reused number (a later start time) and a moved folder each signal nothing; a change during the wait for another tool's copy (a real zsh lock holder, then Stop Anyway) signals nothing and keeps no hold; the hold kept after a stop ends once the process isn't the same. The app's Stop It goes through the same call (source check).
+- **M3, unsure didn't say which or how:** the unsure words name the process numbers and say to end them and try again, in the find result and the refused start.
+- **M4, several copies:** the one running the server's jar is chosen and the others named; two of the same jar, or none matching, are several; several offers no stop, the banner says why, status lists `outsidePids`, a session stop is refused naming them without asking, and the controller signals nothing.
+- **L5, unreadable program skipped; port can't-tell:** an unreadable program of ours is unsure and another user's isn't counted; a real zombie reads as gone (observed: zombies were this Mac's only unreadable programs); a port that can't be checked refuses Start; a real loopback listener reads as held. A socket() failure itself isn't forced (it would need the check to exhaust its own file descriptors); `portState` returns nil for it by reading. A process of ours caught exiting or starting another program reads as unreadable for a moment; the default set hit this 11 times (Start refused as unsure). Each hidden process is read once more after 100 ms, and only one still hidden makes the answer unsure. The stand-in's process 4402 stays hidden on the second read and is still unsure.
+- **L6, jar name unfiltered:** control, line-break and bidi characters are taken out, a look-alike isn't called this server's jar, a 500-character name is cut, and the refusal and banner built from it are clean.
+- **L7, binding ports every tick:** fixed. A counting stand-in shows the 5 second look binds no port and Start's checks look at both.
+
+Gaps skipped: a real quit, shutdown or log out with an outside copy running (the selection and wording are checked in core, and the app's call site by source); the banner by eye and with VoiceOver (owner check).
+
 ## 2026-12-06: the Mac password before an away pass (K1115)
 
 Owner, 2026-12-06: making an away pass asks for the Mac account password, since another program running as the same user with Accessibility permission could press Make Pass. A typed password works over a remote desktop sharing app, which Touch ID doesn't. This answers review finding 3 (synthetic UI press).
@@ -87,7 +119,7 @@ Gaps skipped:
 
 ## 2026-12-06: away pass (K1024 slice 2)
 
-`--away-pass` runs 366 checks (the three away pass files plus the session action and Allow for today checks). All three away pass files are also in the default set and `--connections`.
+`--away-pass` runs 368 checks (the three away pass files plus the session action and Allow for today checks). All three away pass files are also in the default set and `--connections`.
 
 Promises, and the checks that prove them:
 

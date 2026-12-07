@@ -291,9 +291,11 @@ public enum ServerState: Equatable, Sendable {
         case .running: "Running"
         case .stopping: "Stopping"
         case .crashed: "Crashed"
-        case .external: "Running elsewhere"
+        case .external: "Running outside GilaMonster"
         }
     }
+    /// The title inside a sentence: only the first letter lowered, so GilaMonster keeps its capitals.
+    public var inSentence: String { title.prefix(1).lowercased() + title.dropFirst() }
     public var isLive: Bool { self == .starting || self == .running || self == .stopping }
     public var canStart: Bool {
         switch self {
@@ -330,6 +332,8 @@ public enum LogLevel: String, Codable, Comparable, Sendable {
 public struct Blocker: Identifiable, Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case eula, noJar, java(required: Int), portBusy(Int), worldData, other
+        /// A copy of this server is running outside GilaMonster, or that couldn't be ruled out (K898).
+        case alreadyRunning
     }
     public let id = UUID()
     public let kind: Kind

@@ -466,6 +466,15 @@ if CommandLine.arguments.contains("--save-pause-lock") {
     exit(failures.isEmpty ? 0 : 1)
 }
 
+// ... --outside-copy  Only the K898 checks: a server copy running outside GilaMonster is seen, a second is refused, a stop asks.
+if CommandLine.arguments.contains("--outside-copy") {
+    await outsideCopyChecks()
+    cleanUpScratch()
+    print("\n\(passed) passed, \(failures.count) failed")
+    for failure in failures { print("  - \(failure)") }
+    exit(failures.isEmpty ? 0 : 1)
+}
+
 // ... --with-ports  Only the checks that need a real TCP port. The default suite leaves each of them out by name.
 if CommandLine.arguments.contains("--with-ports") {
     portProbeChecks()
@@ -721,6 +730,7 @@ do {
 
 await pluginUpdateGuardChecks()
 await pluginInstallGuardChecks()
+await outsideCopyChecks()
 
 section("Update decisions")
 do {
