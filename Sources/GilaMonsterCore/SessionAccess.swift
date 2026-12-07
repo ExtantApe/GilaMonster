@@ -67,6 +67,11 @@ public enum SessionAccess {
         var s = read
         var notice: String?
         if verdict != .good {
+            // Nothing from a file GilaMonster can't vouch for is offered as something to move to Ask first (F5). The
+            // one exception is the old single list, `commands`, which only GilaMonster 0.7.0 and earlier wrote, and
+            // which never had a seal: its entries still wait under From the old list only for a true old file, one
+            // with no seal and none of the keys later versions write (`askFirst`, `waitingToMove`).
+            s.waitingToMove = verdict == .missing ? legacyWaiting(file ?? settingsFile) : []
             if s.loosens {
                 if verdict != .noKey || SettingsSeal.keyAttempted {
                     notice = SettingsSeal.words(verdict, what: "Session access's settings file", safe: "session access is off and its ask-first list was set aside")
@@ -83,6 +88,23 @@ public enum SessionAccess {
         }
         if let notice { SettingsSeal.tell(notice) }
         return (s, notice)
+    }
+
+    /// The entries an old file's single list (`commands`) leaves waiting to move, worked out the same way the decoder
+    /// does it. Only a file shaped like one GilaMonster 0.7.0 and earlier wrote counts: an object holding nothing but
+    /// `enabled` and `commands`. Any other key (a seal, `askFirst`, `waitingToMove` or something unknown) means a newer
+    /// file was changed, so nothing is offered.
+    static func legacyWaiting(_ file: URL) -> [String] {
+        guard let data = try? Data(contentsOf: file),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              Set(object.keys).isSubset(of: ["enabled", "commands"]),
+              let old = object["commands"] as? [String] else { return [] }
+        var out: [String] = []
+        for entry in old {
+            let n = normalize(entry)
+            if !n.isEmpty, ConsoleTiers.fixedTier(n) == nil, !out.contains(n) { out.append(n) }
+        }
+        return out
     }
 
     /// Writes the settings sealed. Throws until GilaMonster has its settings key from the Keychain.
@@ -318,6 +340,7 @@ public enum SessionAccess {
 
     /// Appends one line and flushes it to disk. The file is made 0600, and a link in its place is refused.
     static func appendStrict(_ entry: LogEntry, to file: URL, cap: Int) throws {
+        recordLock.lock(); defer { recordLock.unlock() }
         try FileOps.ensureDir(file.deletingLastPathComponent())
         var line = try JSONStore.compactEncoder.encode(entry)
         line.append(0x0A)
@@ -329,12 +352,43 @@ public enum SessionAccess {
         guard wrote == line.count else { throw AppError("Couldn't write the record of calls.") }
         guard fsync(fd) == 0 else { throw AppError("Couldn't flush the record of calls to disk.") }
         var info = stat()
-        if fstat(fd, &info) == 0, Int(info.st_size) > cap { trim(file, cap: cap) }
+        if fstat(fd, &info) == 0, Int(info.st_size) > cap { trim(file, cap: cap); noteTrimmed(file, at: Date()); return }
+        // Entries past `keepDays` also go at least once a day while calls come in, so a quiet, small record still
+        // keeps only 90 days (F9). GilaMonster also trims both files at launch and on Turn Off.
+        if trimDue(file, at: Date()) { trim(file, cap: cap) }
+    }
+
+    private static let trimLock = NSLock()
+    /// Held by every append and every trim, so a trim can't rename an older copy over a line just appended. Recursive,
+    /// because an append trims while holding it.
+    private static let recordLock = NSRecursiveLock()
+    nonisolated(unsafe) private static var lastTrim: [String: Date] = [:]
+
+    /// True, and noted, when this file hasn't been trimmed in the last day by this copy of GilaMonster.
+    static func trimDue(_ file: URL, at now: Date) -> Bool {
+        trimLock.lock(); defer { trimLock.unlock() }
+        if let last = lastTrim[file.path], now.timeIntervalSince(last) < 86_400, now >= last { return false }
+        lastTrim[file.path] = now
+        return true
+    }
+
+    static func noteTrimmed(_ file: URL, at now: Date) { trimLock.lock(); lastTrim[file.path] = now; trimLock.unlock() }
+
+    /// For checks: forgets when each file was last trimmed.
+    static func resetTrimDates() { trimLock.lock(); lastTrim.removeAll(); trimLock.unlock() }
+
+    /// Trims both files now: entries older than `keepDays` go. The app calls this at launch.
+    public static func trimRecords(_ file: URL = logFile) {
+        recordLock.lock(); defer { recordLock.unlock() }
+        trim(file, cap: logCap); noteTrimmed(file, at: Date())
+        let refusals = refusalsFile(for: file)
+        trim(refusals, cap: refusalsCap); noteTrimmed(refusals, at: Date())
     }
 
     /// Drops entries older than `keepDays`, then the oldest until the file is under half its cap. Written to a temporary
-    /// file, flushed and renamed over, so a crash leaves the old file or the new one.
+    /// file with a name of its own, flushed and renamed over, so a crash leaves the old file or the new one.
     public static func trim(_ file: URL, cap: Int, now: Date = Date()) {
+        recordLock.lock(); defer { recordLock.unlock() }
         guard let text = try? String(contentsOf: file, encoding: .utf8) else { return }
         let oldest = now.addingTimeInterval(-Double(keepDays) * 86_400)
         var lines = text.split(separator: "\n").filter { line in
@@ -343,7 +397,7 @@ public enum SessionAccess {
         var size = lines.reduce(0) { $0 + $1.utf8.count + 1 }
         while size > cap / 2, !lines.isEmpty { size -= lines.removeFirst().utf8.count + 1 }
         let out = lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
-        let temp = file.deletingLastPathComponent().appendingPathComponent(".\(file.lastPathComponent).trim-\(getpid())")
+        let temp = file.deletingLastPathComponent().appendingPathComponent(".\(file.lastPathComponent).trim-\(getpid())-\(UUID().uuidString)")
         let fd = open(temp.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { return }
         let data = Data(out.utf8)
@@ -481,9 +535,28 @@ public final class SessionSocket: @unchecked Sendable {
     public func stop() {
         lock.lock(); let s = fd; fd = -1; lock.unlock()
         guard s >= 0 else { return }
+        // Closing a listening socket from another thread doesn't reliably wake an accept that's waiting on it, and the
+        // descriptor's number could then be reused by the next socket (F10). One connection of our own wakes it; the
+        // loop sees it's no longer listening on this socket and ends.
+        _ = Self.answers(path)
         shutdown(s, SHUT_RDWR)
         close(s)
         unlink(path)
+    }
+
+    /// For checks: accept loops still running for this socket.
+    var loopsRunning: Int { lock.lock(); defer { lock.unlock() }; return loops }
+    private var loops = 0
+
+    /// What an accept that failed with this error means: try again at once, try again after a short pause (out of
+    /// descriptors or memory for a moment), or end the loop (the socket was closed).
+    enum AcceptFailure: Equatable { case again, pause, end }
+    static func acceptFailure(_ code: Int32) -> AcceptFailure {
+        switch code {
+        case EINTR, ECONNABORTED, EAGAIN, EPROTO: .again
+        case EMFILE, ENFILE, ENOBUFS, ENOMEM: .pause
+        default: .end
+        }
     }
 
     /// Most connections answered at once (M4). Past this, a new one hears that GilaMonster is busy.
@@ -508,12 +581,22 @@ public final class SessionSocket: @unchecked Sendable {
     }
 
     private func acceptLoop(_ s: Int32) {
+        lock.lock(); loops += 1; lock.unlock()
+        defer { lock.lock(); loops -= 1; lock.unlock() }
+        // Listening on this socket still, and not on a later one that happens to have the same number.
+        func current() -> Bool { lock.lock(); defer { lock.unlock() }; return fd == s }
         while true {
             let client = accept(s, nil, nil)
             if client < 0 {
-                if isListening && errno == EINTR { continue }
-                return
+                let code = errno
+                guard current() else { return }
+                switch Self.acceptFailure(code) {
+                case .again: continue
+                case .pause: usleep(100_000); continue
+                case .end: return
+                }
             }
+            guard current() else { close(client); return }
             // Same account only, checked again by the kernel's own record of who connected.
             var uid: uid_t = 0, gid: gid_t = 0
             guard getpeereid(client, &uid, &gid) == 0, uid == getuid() else { close(client); continue }
@@ -616,6 +699,8 @@ public final class SessionAccessService {
     /// Asks shown to the owner in the last hour, and how many are allowed (M4).
     @ObservationIgnored var askTimes: [TimeInterval] = []
     public static let askBudget = 20
+    /// Asks waiting for the owner at once, across every caller, which leaves 3 of the 8 connections for other calls (F8).
+    public static let maxWaiting = 5
     /// After a Deny, the same thing isn't asked again for this long (M4).
     @ObservationIgnored var deniedUntil: [String: TimeInterval] = [:]
     public static let denyCooldown: TimeInterval = 600
@@ -664,7 +749,11 @@ public final class SessionAccessService {
     /// For checks: a stand-in for the Keychain read, so one can block or refuse with no real prompt. The app leaves it nil.
     @ObservationIgnored var tokenReader: (@Sendable (_ create: Bool) -> SessionAccess.TokenRead)?
     /// What the owner's switch last said, so a read that comes back late follows the latest answer.
-    @ObservationIgnored private var wanted = false
+    @ObservationIgnored private var wanted = false {
+        didSet { if switchedOn != wanted { switchedOn = wanted } }
+    }
+    /// What the owner's switch says now, for the menu bar: Turn Off shows whenever it's on, listening or not (F12).
+    public private(set) var switchedOn = false
     @ObservationIgnored private var wantedPath = SessionAccess.socketPath
 
     /// Starts or stops the socket to match the owner's switch. The Keychain is read off the main thread: after a
@@ -728,15 +817,43 @@ public final class SessionAccessService {
     }
 
     /// Turn Off Session Access, from the menu bar or Settings. Saves the switch as off and ends everything now. When
-    /// the sealed file can't be written it's removed, which also reads as off. Turning back on is in Settings only.
+    /// the sealed file can't be written (GilaMonster doesn't have its settings key) it's removed, so access stays off
+    /// after a relaunch too. That loses the ask-first list, and the owner is told so (F11). When it can't be removed
+    /// either, access is still off for now and the owner is told the file wasn't removed. Turning back on is in
+    /// Settings only.
     public func turnOff(settingsFile: URL? = nil) {
         let file = settingsFile ?? SessionAccess.settingsFile
         var s = SessionAccess.loadSettings(from: file)
         s.enabled = false
-        if (try? SessionAccess.saveSettings(s, to: file)) == nil { try? FileManager.default.removeItem(at: file) }
+        do {
+            try SessionAccess.saveSettings(s, to: file)
+        } catch {
+            let fallback = Self.offSaveFallback(trial: AdvisorTrial.isOn, hasKey: SettingsSeal.hasKey, error: error)
+            if fallback.remove, DrillCopies.kind(file) == S_IFREG {
+                do {
+                    try FileManager.default.removeItem(at: file)
+                    SettingsSeal.tell("GilaMonster couldn't save session access as off, \(fallback.why), so it removed the settings file instead. Access is off. The ask-first list and anything under From the old list went with it; add them again in Settings.")
+                } catch {
+                    SettingsSeal.tell("GilaMonster couldn't save session access as off, \(fallback.why), and it couldn't remove the settings file either (\(error.localizedDescription)). Access is off now, but the file may still say on, so turn session access off again in Settings once that's fixed, or remove \(file.lastPathComponent) from GilaMonster's settings folder.")
+                }
+                refreshSealNotices()
+            } else if fallback.remove, DrillCopies.kind(file) != nil {
+                SettingsSeal.tell("GilaMonster couldn't save session access as off, \(fallback.why), and left \(file.lastPathComponent) alone because it isn't a plain file. Access is off now, but turn it off again in Settings once that's fixed.")
+                refreshSealNotices()
+            }
+        }
         wanted = false
         endEverything()
         keychainWait.setDenied(.sessionToken, false)
+    }
+
+    /// What Turn Off does when it can't save the switch as off, and the reason it gives. The Advisor trial saves
+    /// nothing by design, so nothing is removed there. Otherwise the file is removed, so access stays off after a
+    /// relaunch, and the reason says what failed: the missing Keychain key, or the write error itself (M1).
+    nonisolated static func offSaveFallback(trial: Bool, hasKey: Bool, error: Error) -> (remove: Bool, why: String) {
+        if trial { return (false, "because the Advisor trial doesn't save anything") }
+        if !hasKey { return (true, "because it doesn't have its settings key from the Keychain") }
+        return (true, "because writing the settings file failed (\(error.localizedDescription))")
     }
 
     /// Settings files read on the safe side because their seal was missing or wrong (C1), for Settings and the menu.
@@ -747,11 +864,16 @@ public final class SessionAccessService {
     /// The owner dismissed the refused-commands summary.
     public func dismissRefusedSummary() { refusedSummary = nil }
 
-    /// Counts an unlisted command, and a little after the last one, says how many were refused, from whom.
+    /// Callers named in one summary; the rest are counted (F7).
+    public static let refusedNamesShown = 5
+
+    /// Counts an unlisted command, and says how many were refused, from whom, `refusedSummaryDelay` after the first
+    /// one of the batch. Later refusals join the batch without moving the summary back, so a steady trickle can't
+    /// keep it from showing (F7).
     func noteRefused(_ caller: String?) {
         let who = SessionAccess.validCaller(caller) ?? "a session that gave no name"
         refusedNow[who, default: 0] += 1
-        refusedTimer?.cancel()
+        guard refusedTimer == nil else { return }
         let delay = refusedSummaryDelay
         refusedTimer = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -761,9 +883,17 @@ public final class SessionAccessService {
     }
 
     func flushRefused() {
+        refusedTimer?.cancel()
+        refusedTimer = nil
         guard !refusedNow.isEmpty else { return }
         let total = refusedNow.values.reduce(0, +)
-        let who = refusedNow.keys.sorted().map { AskWords.quoted($0) }.joined(separator: ", ")
+        // The callers who asked most first, then by name, and only the first few by name.
+        let ranked = refusedNow.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.map(\.key)
+        var who = ranked.prefix(Self.refusedNamesShown).map { AskWords.quoted($0) }.joined(separator: ", ")
+        if ranked.count > Self.refusedNamesShown {
+            let more = ranked.count - Self.refusedNamesShown
+            who += " and \(more) other caller name\(more == 1 ? "" : "s")"
+        }
         refusedNow.removeAll()
         let text = "Refused \(total) console command\(total == 1 ? "" : "s") that \(total == 1 ? "isn't" : "aren't") on your lists, asked by \(who). Nothing was sent. The record of calls in Settings has the details."
         refusedSummary = text

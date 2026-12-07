@@ -391,6 +391,14 @@ extension SessionAccessService {
                 guard askTimes.count < Self.askBudget else {
                     return refuse("Sessions have asked the owner \(Self.askBudget) times in the last hour, which is the most GilaMonster allows. Nothing was done. Try again later.")
                 }
+                // Each waiting ask holds a connection, so a few are allowed at once, and one per caller name, which
+                // leaves room for status calls (F8). A caller's name is its own claim, so the total is the real limit.
+                guard waiting.count < Self.maxWaiting else {
+                    return refuse("\(Self.maxWaiting) requests are already waiting for the owner, which is the most GilaMonster allows at once. Nothing was done. Try again after they're answered.")
+                }
+                guard !waiting.contains(where: { $0.caller == caller }) else {
+                    return refuse("A request from \(AskWords.quoted(caller)) is already waiting for the owner. Nothing was done. Wait for that answer first.")
+                }
                 askTimes.append(t)
                 let now = Date()
                 let approval = SessionApproval(id: UUID(), caller: caller, action: action, server: server.profile.name,
@@ -426,6 +434,10 @@ extension SessionAccessService {
             if action == .runCommand {
                 guard let command, case .success((_, .askFirst)) = ConsoleTiers.decide(command, askFirst: SessionAccess.loadSettings().askFirst) else {
                     return refuse("That command came off the ask-first list while waiting, so it wasn't sent.")
+                }
+                // And commands.yml is read again, so an alias added while the ask waited is caught.
+                if let why = ConsoleTiers.aliasProblem(command, tier: .askFirst, aliases: ConsoleTiers.aliases(root: server.paths.root)) {
+                    return refuse(why)
                 }
             }
             if coveredToday, let family {
