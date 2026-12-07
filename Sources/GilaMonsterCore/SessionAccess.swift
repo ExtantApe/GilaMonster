@@ -273,6 +273,10 @@ public enum SessionAccess {
 
         public var endReason: AwayPassEnd? { ended.flatMap(AwayPassEnd.init(rawValue:)) }
 
+        mutating func addPass(_ p: AwayPass) {
+            pass = p.id; passUsed = p.used; passCap = p.cap; passEnds = p.ends
+        }
+
         /// What let an allowed action go ahead. A raw string underneath, so an unknown value from a newer copy still
         /// reads and round-trips.
         public struct Grant: RawRepresentable, Codable, Hashable, Sendable {
@@ -315,8 +319,10 @@ public enum SessionAccess {
     /// Never records the token. Allowed calls are written and flushed to disk before anything is sent, and false means
     /// the entry couldn't be written, so the caller must refuse. Refusals go to their own file, best effort and
     /// rate-limited, and always return true.
+    /// `grant` says what let an allowed action go ahead, and `pass` adds the away pass's id, slots and end.
     @discardableResult
-    public static func record(_ request: Request?, outcome: Result<Call, Refusal>, server: String?, note: String? = nil, at: Date = Date(), to file: URL = logFile) -> Bool {
+    public static func record(_ request: Request?, outcome: Result<Call, Refusal>, server: String?, note: String? = nil, at: Date = Date(),
+                              grant: LogEntry.Grant? = nil, pass: AwayPass? = nil, to file: URL = logFile) -> Bool {
         func cut(_ s: String?, _ n: Int) -> String? {
             s.map { String(String(String.UnicodeScalarView($0.unicodeScalars.filter { (0x20...0x7E).contains($0.value) })).prefix(n)) }
         }
@@ -333,7 +339,9 @@ public enum SessionAccess {
             case let .run(c, _): name = "run"; command = c
             case let .act(a): name = a.rawValue; command = cut(request?.recipe, 60)
             }
-            let entry = LogEntry(at: at, caller: caller, call: name, server: cut(server, 80), command: command, allowed: true, note: cut(note, 200) ?? "")
+            var entry = LogEntry(at: at, caller: caller, call: name, server: cut(server, 80), command: command, allowed: true, note: cut(note, 200) ?? "")
+            entry.grant = grant
+            if let pass { entry.addPass(pass) }
             return (try? appendStrict(entry, to: file, cap: logCap)) != nil
         case let .failure(refusal):
             let entry = LogEntry(at: at, caller: caller, call: cut(request?.call, 40) ?? "?", server: cut(server ?? request?.server, 80),
@@ -341,6 +349,19 @@ public enum SessionAccess {
             recordRefusal(entry, to: refusalsFile(for: file))
             return true
         }
+    }
+
+    /// The owner made or an away pass ended: "away-pass-made" or "away-pass-ended", caller "owner". Strict, so false
+    /// means the line couldn't be written: a pass whose making can't be recorded isn't made.
+    @discardableResult
+    static func recordPass(_ call: String, pass: AwayPass, ended: AwayPassEnd? = nil, at: Date, to file: URL) -> Bool {
+        let name = String(String(String.UnicodeScalarView(pass.serverName.unicodeScalars.filter { (0x20...0x7E).contains($0.value) })).prefix(80))
+        var entry = LogEntry(at: at, caller: "owner", call: call, server: name, command: nil, allowed: true,
+                             note: ended.map { "The away pass ended: \($0.words)" } ?? "The owner made an away pass.")
+        entry.grant = .owner
+        entry.addPass(pass)
+        entry.ended = ended?.rawValue
+        return (try? appendStrict(entry, to: file, cap: logCap)) != nil
     }
 
     private static let refusalLock = NSLock()
@@ -766,6 +787,23 @@ public final class SessionAccessService {
     public internal(set) var wentAhead: [(at: Date, text: String)] = []
     @ObservationIgnored var online: ((ServerController) async -> Online)?
 
+    /// The away pass (K1024), in memory only. Made only by `makeAwayPass`, which only the owner's click calls; no
+    /// session call reaches it.
+    public internal(set) var awayPass: AwayPass?
+    /// The pass that ended last, why and when, for the menu.
+    public internal(set) var lastAwayPass: EndedAwayPass?
+    public struct EndedAwayPass: Sendable, Equatable {
+        public let pass: AwayPass
+        public let why: AwayPassEnd
+        public let at: Date
+    }
+    /// Set by the app: a notice about the pass (made, an action it let through, ended), and whether it's urgent.
+    @ObservationIgnored public var onAwayPass: (@MainActor (_ text: String, _ urgent: Bool) -> Void)?
+    /// For checks: the monotonic tick a pass's end is measured on. The app leaves it as it is.
+    @ObservationIgnored var tick: () -> UInt64 = { AwayPass.tickNow() }
+    /// The once-a-minute check that ends a pass whose time ran out while nobody called.
+    @ObservationIgnored var lapseTimer: Task<Void, Never>?
+
     public init() {}
 
     public var isListening: Bool { socket?.isListening == true }
@@ -834,12 +872,14 @@ public final class SessionAccessService {
     /// Stops listening and removes the socket.
     public func stop() { socket?.stop(); socket = nil }
 
-    /// Off (M1): closes the socket, says no to every waiting ask, ends every grant, and bumps the epoch so a request
-    /// already past its checks sends nothing. Grants don't come back when access is turned on again.
+    /// Off (M1): closes the socket, says no to every waiting ask, ends every grant and the away pass, and bumps the
+    /// epoch so a request already past its checks sends nothing. Grants and passes don't come back when access is
+    /// turned on again.
     func endEverything() {
         epoch += 1
         stop()
         for ask in waiting { finish(ask.id, .denied) }
+        endAwayPass(.turnedOff)
         revokeToday()
         let log = logFile ?? SessionAccess.logFile
         SessionAccess.trim(log, cap: SessionAccess.logCap)
