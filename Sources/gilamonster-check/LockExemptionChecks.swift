@@ -18,7 +18,7 @@ let exemptHeapMB = 512
 enum CheckMode {
     /// Flags whose runs boot real Paper or listen on real ports. Each needs the test-server lock.
     static let lockFlags: Set<String> = ["--with-ports", "--sandbox", "--lab", "--experiments", "--trial-backups", "--demo-invites", "--demo-pack",
-                                        "--shutdown-sandbox", "--lab-model", "--advisor-eval", "--links-browser"]
+                                        "--shutdown-sandbox", "--lab-model", "--advisor-eval", "--links-browser", "--away-pass-paper"]
     static func needsLock(_ arguments: [String]) -> Bool {
         arguments.contains { lockFlags.contains($0) || $0.hasPrefix("--real-") }
     }
