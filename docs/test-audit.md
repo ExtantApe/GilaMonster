@@ -14,6 +14,12 @@ A full run before a release is the default set and then the ports set.
 
 Don't rebuild while a run is going (K980, 2026-12-06). macOS ties Keychain items to the program that made them, so once `swift build` replaces the check's file, the Keychain checks fail. The run says so at the end and fails. Run it again once the build is done.
 
+## 2026-12-06: third review round for console tiers (K1024, PR 61)
+
+- Promises added or changed: a dotted key, an indented document, a byte order mark or YAML 1.1 line break anywhere, and any tab or other non-ASCII text outside a comment line make `commands.yml` unreadable; Turn Off names the real reason it couldn't save (missing key or write error), leaves anything but a plain file alone, and removes nothing in the Advisor trial.
+- Covered: 12 more unreadable shapes, a comment with non-ASCII text still read, `offSaveFallback` for the trial, a missing key and a write error, and Turn Off with a folder in the settings file's place (the folder and its file are left alone, and the notice doesn't mention the key). `--console-tiers` went from 288 to 306 checks.
+- Gaps skipped: Turn Off in a real Advisor trial build, since `AdvisorTrial.isOn` comes from the app bundle's Info.plist and the check program has none; the choice it feeds is checked as a function.
+
 ## 2026-12-06: second review round for console tiers (K1024, PR 61)
 
 - Promises added or changed: any top-level line that isn't a plain `name:` key, a byte order mark, a second `aliases:`, a quoted or nested alias key, tab indentation, a backslash in a double-quoted value and unmatched or doubled quotes make `commands.yml` unreadable; an ask-first command is refused when any later word, in it or in any expansion along its chain, is an alias, when an expansion holds `$`, and when the chain loops; a fixed command is refused when any word is an alias; From the old list reads only a true old file; Turn Off without the key says so when the file couldn't be removed; appends and trims share one lock and each trim has its own temporary name.

@@ -122,17 +122,21 @@ public enum ConsoleTiers {
     /// A small reader for the shape commands.yml uses: plain `name:` keys at the top, `aliases:` among them, each alias
     /// a plain key under it, and its commands as `- item` lines, an inline `[a, b]` list or a single value. Anything
     /// else gives nil, so the caller fails closed instead of reading it as no aliases: a top-level line that isn't a
-    /// plain key (a flow mapping or JSON document, a quoted or spaced key, a merge key `<<:`, a document marker or
-    /// directive), a byte order mark, tabs used as indentation, a second `aliases:`, a quoted alias key, a key nested
+    /// plain key (a flow mapping or JSON document, a quoted, spaced or dotted key, a merge key `<<:`, a document marker
+    /// or directive), an indented document, a byte order mark or other non-ASCII text outside a comment line, the
+    /// YAML 1.1 line breaks anywhere, a tab, a second `aliases:`, a quoted alias key, a key nested
     /// deeper than the others, an escape (any backslash) in a double-quoted value, an unbalanced quote, and anchors,
     /// tags, block scalars, flow mappings or a list split over lines in the aliases section.
     static func parseAliases(_ text: String) -> [String: [String]]? {
-        if text.unicodeScalars.contains("\u{FEFF}") { return nil }
+        // A byte order mark, and the line breaks YAML 1.1 knows beyond \n (U+0085, U+2028, U+2029), anywhere at all,
+        // even in a comment, since a break there would end the comment.
+        if text.unicodeScalars.contains(where: { [0xFEFF, 0x85, 0x2028, 0x2029].contains($0.value) }) { return nil }
         var out: [String: [String]] = [:]
-        var inside = false, sawAliases = false, current: String?, keyIndent: Int?
-        /// A plain YAML key: letters, digits, `_`, `-` and `.`, nothing quoted, no space before the colon.
+        var inside = false, sawAliases = false, sawTopKey = false, current: String?, keyIndent: Int?
+        /// A plain YAML key: letters, digits, `_` and `-`, nothing quoted, no space before the colon. A dot is refused,
+        /// because Bukkit reads `aliases.list` as `list` under `aliases`.
         func plainKey(_ s: Substring) -> Bool {
-            !s.isEmpty && s.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "_-.".contains($0)) }
+            !s.isEmpty && s.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "_-".contains($0)) }
         }
         /// Splits `key: rest` or `key:` into its key and the rest, or nil when the line isn't a plain key.
         func keyLine(_ trimmed: String) -> (key: String, rest: String)? {
@@ -174,12 +178,16 @@ public enum ConsoleTiers {
         for rawLine in lines {
             let line = String(rawLine)
             if line.contains("\r") { return nil }
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
             if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-            let lead = line.prefix { $0 == " " || $0 == "\t" }
-            if lead.contains("\t") { return nil }
-            let indent = lead.count
+            // Plain ASCII with no tabs on every line that isn't a comment: anything else is a shape this reader
+            // doesn't follow.
+            if line.unicodeScalars.contains(where: { !$0.isASCII || $0 == "\t" }) { return nil }
+            let indent = line.prefix { $0 == " " }.count
+            // A line indented before the first top-level key means the whole document is indented.
+            if indent > 0, !sawTopKey { return nil }
             if indent == 0 {
+                sawTopKey = true
                 current = nil
                 inside = false
                 guard let (key, rest) = keyLine(trimmed) else { return nil }

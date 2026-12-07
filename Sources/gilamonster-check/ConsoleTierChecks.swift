@@ -94,13 +94,30 @@ import Security
                           ("aliases:\n  halt: [\"say a, stop\"]\n", "a quoted item holding a comma"),
                           ("aliases:\n  halt: 'it''s'\n", "a doubled single quote"),
                           ("aliases:\n  halt:\n    sub: stop\n", "a key nested under an alias"),
-                          ("aliases:\n\thalt: [stop]\n", "a tab used as indentation")] {
+                          ("aliases:\n\thalt: [stop]\n", "a tab used as indentation"),
+                          ("aliases.list: stop\n", "a dotted top-level key"),
+                          ("aliases.list: [stop]\n", "a dotted top-level key with an inline list"),
+                          ("aliases.list:\n- stop\n", "a dotted top-level key with a block list"),
+                          ("aliases:\n  list.x: [stop]\n", "a dotted alias key"),
+                          ("  aliases:\n    list:\n    - stop\n", "a whole document indented"),
+                          ("# made-up\n  aliases:\n    list: [stop]\n", "an indented document after a comment"),
+                          ("aliases:\n  halt: say hi\u{2028}  list: [stop]\n", "a U+2028 line break"),
+                          ("aliases:\n  halt: say hi\u{2029}  list: [stop]\n", "a U+2029 line break"),
+                          ("aliases:\n  halt: say hi\u{85}  list: [stop]\n", "a U+0085 line break"),
+                          ("# a note\u{2028}aliases:\n  list: [stop]\n", "a U+2028 line break inside a comment"),
+                          ("aliases:\n  halt: say caf\u{E9}\n", "other non-ASCII text in a value"),
+                          ("aliases:\n  halt: say\thi\n", "a tab inside a value")] {
         check(ConsoleTiers.parseAliases(text) == nil, "unreadable, so nothing runs: \(label)")
     }
     equal(ConsoleTiers.parseAliases("aliases: {}\nother: 1\n"), [:], "aliases: {} reads as no aliases")
     equal(ConsoleTiers.parseAliases("aliases: # none yet\n"), [:], "and so does an empty section with a comment")
     equal(ConsoleTiers.parseAliases("settings:\r\n  x: 1\r\naliases:\r\n  halt:\r\n  - stop\r\n"), ["halt": ["stop"]], "Windows line endings are read")
     equal(ConsoleTiers.parseAliases("aliases:\n  greet: 'say hi'\n  wave: \"say hi\"\n"), ["greet": ["say hi"], "wave": ["say hi"]], "plain quoted values with no escapes are read")
+    equal(ConsoleTiers.parseAliases("# caf\u{E9} notes\naliases:\n  # a made-up comment \u{E9}\n  halt:\n  - stop\n"), ["halt": ["stop"]], "non-ASCII text on a comment line is fine")
+    check(SessionAccessService.offSaveFallback(trial: true, hasKey: true, error: AppError("x")).remove == false, "Turn Off in the Advisor trial never removes the settings file (M1)")
+    let writeFail = SessionAccessService.offSaveFallback(trial: false, hasKey: true, error: AppError("Made-up disk error"))
+    check(writeFail.remove && writeFail.why.contains("Made-up disk error") && !writeFail.why.contains("Keychain"), "a plain write error is named as such, without blaming the key: \(writeFail.why)")
+    check(SessionAccessService.offSaveFallback(trial: false, hasKey: false, error: AppError("x")).why.contains("Keychain"), "a missing key is named as the missing key")
     write("aliases: {halt: [stop]}\n", aliasRoot.appendingPathComponent("commands.yml"))
     equal(ConsoleTiers.aliases(root: aliasRoot), .unreadable, "a commands.yml with a flow-style aliases section is unreadable")
     check(ConsoleTiers.aliasProblem("halt", tier: .askFirst, aliases: ConsoleTiers.aliases(root: aliasRoot)) != nil, "so an ask-first halt isn't sent")
@@ -529,6 +546,17 @@ import Security
     check(service.sealNotices.contains { $0.contains("couldn't remove the settings file") } && !service.sealNotices.contains { $0.contains("removed the settings file instead") },
           "and the notice says it couldn't be removed, never that it was: \(service.sealNotices)")
     check(!service.switchedOn && !service.isListening, "access is off in GilaMonster anyway")
+    SettingsSeal.dismissNotices()
+    service.refreshSealNotices()
+
+    // With the key there, a write that fails for another reason is named for what it is (M1). Here the settings path
+    // is a folder, so the write fails, and Turn Off leaves the folder and what's in it alone.
+    let folderAsFile = folder("console-turn-off-folder/session-access.json")
+    write("made-up", folderAsFile.appendingPathComponent("inside.txt"))
+    service.turnOff(settingsFile: folderAsFile)
+    check(FileOps.exists(folderAsFile.appendingPathComponent("inside.txt")), "a folder in the settings file's place isn't removed")
+    check(service.sealNotices.contains { $0.contains("writing the settings file failed") && $0.contains("isn't a plain file") } && !service.sealNotices.contains { $0.contains("Keychain") },
+          "and the notice names the write failure, not the key: \(service.sealNotices)")
     SettingsSeal.dismissNotices()
     service.refreshSealNotices()
 

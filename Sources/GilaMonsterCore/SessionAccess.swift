@@ -825,18 +825,35 @@ public final class SessionAccessService {
         let file = settingsFile ?? SessionAccess.settingsFile
         var s = SessionAccess.loadSettings(from: file)
         s.enabled = false
-        if (try? SessionAccess.saveSettings(s, to: file)) == nil, FileOps.exists(file) {
-            do {
-                try FileManager.default.removeItem(at: file)
-                SettingsSeal.tell("GilaMonster couldn't save session access as off, because it doesn't have its settings key from the Keychain, so it removed the settings file instead. Access is off. The ask-first list and anything under From the old list went with it; add them again in Settings once the key is back.")
-            } catch {
-                SettingsSeal.tell("GilaMonster couldn't save session access as off, because it doesn't have its settings key from the Keychain, and it couldn't remove the settings file either (\(error.localizedDescription)). Access is off now, but the file may still say on, so once the key is back, turn session access off again in Settings, or remove \(file.lastPathComponent) from GilaMonster's settings folder.")
+        do {
+            try SessionAccess.saveSettings(s, to: file)
+        } catch {
+            let fallback = Self.offSaveFallback(trial: AdvisorTrial.isOn, hasKey: SettingsSeal.hasKey, error: error)
+            if fallback.remove, DrillCopies.kind(file) == S_IFREG {
+                do {
+                    try FileManager.default.removeItem(at: file)
+                    SettingsSeal.tell("GilaMonster couldn't save session access as off, \(fallback.why), so it removed the settings file instead. Access is off. The ask-first list and anything under From the old list went with it; add them again in Settings.")
+                } catch {
+                    SettingsSeal.tell("GilaMonster couldn't save session access as off, \(fallback.why), and it couldn't remove the settings file either (\(error.localizedDescription)). Access is off now, but the file may still say on, so turn session access off again in Settings once that's fixed, or remove \(file.lastPathComponent) from GilaMonster's settings folder.")
+                }
+                refreshSealNotices()
+            } else if fallback.remove, DrillCopies.kind(file) != nil {
+                SettingsSeal.tell("GilaMonster couldn't save session access as off, \(fallback.why), and left \(file.lastPathComponent) alone because it isn't a plain file. Access is off now, but turn it off again in Settings once that's fixed.")
+                refreshSealNotices()
             }
-            refreshSealNotices()
         }
         wanted = false
         endEverything()
         keychainWait.setDenied(.sessionToken, false)
+    }
+
+    /// What Turn Off does when it can't save the switch as off, and the reason it gives. The Advisor trial saves
+    /// nothing by design, so nothing is removed there. Otherwise the file is removed, so access stays off after a
+    /// relaunch, and the reason says what failed: the missing Keychain key, or the write error itself (M1).
+    nonisolated static func offSaveFallback(trial: Bool, hasKey: Bool, error: Error) -> (remove: Bool, why: String) {
+        if trial { return (false, "because the Advisor trial doesn't save anything") }
+        if !hasKey { return (true, "because it doesn't have its settings key from the Keychain") }
+        return (true, "because writing the settings file failed (\(error.localizedDescription))")
     }
 
     /// Settings files read on the safe side because their seal was missing or wrong (C1), for Settings and the menu.

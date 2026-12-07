@@ -284,9 +284,10 @@ stops or restarts the server, has an alias as a later word, passes words on with
 loops back on itself, or goes more than 8 deep. It's checked again after you press Allow. GilaMonster reads the usual
 shape of that file: plain `name:` keys at the top, each alias a plain key under `aliases:`, with a list or a single
 command. If the file can't be read, or uses any other YAML shape, nothing is sent to that server. That includes a
-whole file written as `{...}` or JSON, a quoted key or a space before a colon, a byte order mark, a merge key (`<<:`),
-a second `aliases:`, a tab used as indentation, a backslash or unmatched quote in a quoted value, anchors and block
-text. Aliases a plugin makes in its own files aren't read.
+whole file written as `{...}` or JSON, a whole file indented, a quoted or dotted key (`aliases.list:`) or a space
+before a colon, a merge key (`<<:`), a second `aliases:`, any tab, any non-ASCII text outside a comment line (a byte
+order mark and YAML 1.1's extra line breaks count anywhere), a backslash or unmatched quote in a quoted value, anchors
+and block text. Aliases a plugin makes in its own files aren't read.
 
 What comes back from a command is cut down to the lines that look like that command's own reply: the player count from
 `list` with the names replaced by a count, the numbers from `tps`, the two save lines from `save-all`. An ask-first
@@ -308,10 +309,11 @@ stretch them, and an ask that ran out during sleep can't be allowed from a windo
 **Turn Off Session Access** is in the menu bar leaf whenever the switch is on, even if the connection couldn't open,
 and in Settings. It closes the connection, says no to every waiting ask, ends today's allows and refuses anything not
 yet sent. Turning it back on is in Settings only. If GilaMonster doesn't have its settings key from the Keychain at that
-moment, it can't save the switch as off, so it removes the settings file instead and tells you. Access stays off after
-a relaunch, and the ask-first list goes with the file, so you add those commands again. If the file can't be removed
-either, access is off for now and the notice says the file is still there. That file may turn access back on once the
-key is back, so turn it off again in Settings then.
+moment, or writing the file fails for another reason, it can't save the switch as off, so it removes the settings file
+instead and tells you which of those happened. Access stays off after a relaunch, and the ask-first list goes with the
+file, so you add those commands again. If the file can't be removed, or isn't a plain file, access is off for now and
+the notice says the file is still there. That file may turn access back on later, so turn it off again in Settings once
+the problem is fixed. The Advisor trial saves nothing and never removes the file.
 
 Every call is recorded with who said they were calling and when, and a command a session runs shows in the console
 too. The record is written and flushed to disk before a command is sent, and if it can't be written, the command isn't
