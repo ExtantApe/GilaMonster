@@ -44,6 +44,13 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
             SessionPrompts.log.notice("Allowed for today: \(text, privacy: .public)")
             SessionPrompts.notice(text)
         }
+        // The away pass (K1024): made, each action it let through, and how it ended, each said and shown as a notice.
+        // An end because something changed under it (a jar, the waiting changes, the clock) is said urgently.
+        service.onAwayPass = { text, urgent in
+            SessionPrompts.log.notice("Away pass: \(text, privacy: .public)")
+            Announcer.say(text, urgent: urgent, force: true, always: true)
+            SessionPrompts.notice(text, title: urgent ? "Away pass ended early" : "Away pass")
+        }
         service.onAnswered = { id in
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id.uuidString])
             UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id.uuidString])

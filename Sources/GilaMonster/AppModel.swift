@@ -164,7 +164,11 @@ final class AppModel {
         }
         SessionAccessService.shared.onRefusedSummary = { text in SessionPrompts.notice(text, title: "Session commands refused") }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { SessionAccessService.shared.lapseWaiting() }
+            MainActor.assumeIsolated {
+                SessionAccessService.shared.lapseWaiting()
+                // An away pass whose time ran out while the Mac slept ends now, before any session can use it.
+                SessionAccessService.shared.lapseAwayPass()
+            }
         }
     }
 
@@ -712,6 +716,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             quitDialogs.append(("allow-prompt-no-time-narrow-screen", AnyView(AskPanelLook(widest: 440) { SessionAskList(service: noTime, focusFirst: true) })))
             let command = SessionAccessService.preview(caller: "helper", action: .runCommand, server: "Made-up Server", wait: 107, command: "rewild scan world")
             quitDialogs.append(("allow-prompt-command", AnyView(AskPanelLook(widest: 1280) { SessionAskList(service: command, focusFirst: true) })))
+            // The away pass window (K1024), as it opens: offerable servers, a 4-hour end, Most actions 4.
+            quitDialogs.append(("away-pass", AnyView(AwayPassForm(close: {}))))
+            // Its Settings group on its own, since the Settings picture stops before it.
+            quitDialogs.append(("away-pass-settings", AnyView(Form { AwayPassSection() }.formStyle(.grouped).frame(width: 640))))
             var askLines: [String] = []
             for (label, width) in [("wide", 1280.0), ("narrow", 440.0)] {
                 askLines += await Self.driveAskWindow(label, screen: CGRect(x: -9000, y: -9000, width: width, height: 1200), folder: folder, look: look)
@@ -1109,12 +1117,34 @@ struct StatusMenu: View {
             Text("Settings read on the safe side: see Settings > Session access")
             Divider()
         }
+        // The away pass (K1024): make one, or see the one running, what it let through, and end it. The window opens
+        // only from this click or Settings.
+        let service = SessionAccessService.shared
+        let away = AwayPassWords.menu(pass: service.awayPass, last: service.lastAwayPass.map { ($0.pass.serverName, $0.why, $0.at) },
+                                      accessOn: service.switchedOn, now: Date())
+        if !away.isEmpty {
+            if let make = away.make {
+                Button(make) { AwayPassWindow.shared.show() }
+                    .help("Lets sessions start, stop or restart one server without asking, while nobody is online, until a time you pick.")
+            }
+            if let status = away.status { Text(status) }
+            if let end = away.end {
+                Button(end) { service.endAwayPass(.revoked) }
+                    .help("Ends the pass now. Sessions ask again before starting, stopping or restarting.")
+            }
+            if !away.actions.isEmpty {
+                Text("Went ahead under the pass:")
+                ForEach(Array(away.actions.enumerated()), id: \.offset) { _, line in Text(line) }
+            }
+            if let ended = away.ended { Text(ended) }
+            Divider()
+        }
         let today = SessionAccessService.shared.today.active(now: Date())
         let went = SessionAccessService.shared.wentAhead.filter { Calendar.autoupdatingCurrent.isDateInToday($0.at) }.prefix(5)
         if !today.isEmpty || !went.isEmpty {
             if !today.isEmpty {
                 Text("Allowed for today: \(today.map(\.family.words).joined(separator: "; "))")
-                Button("Revoke Today's Allows") { SessionAccessService.shared.revokeToday() }
+                Button(AwayPassWords.revokeTitle(passLive: service.awayPass != nil)) { SessionAccessService.shared.revokeToday() }
             }
             if !went.isEmpty {
                 Text("Went ahead without asking:")
@@ -1216,6 +1246,7 @@ struct SettingsView: View {
                     .type(.body).foregroundStyle(Theme.muted)
             }
             SessionAccessSection()
+            AwayPassSection()
         }
         .formStyle(.grouped)
         .frame(width: 560, height: 720)
