@@ -9,6 +9,8 @@ import ImageIO
 //   ... --console-tiers                Only the K1024 console channel checks, offline and on the stand-in jar. No TCP port.
 //   ... --away-pass                    Only the K1024 away pass checks (model, service, act() and the UI's words) and the session
 //                                      action and Allow for today checks that share act(), offline. No TCP port.
+//   ... --away-pass-paper --i-accept-the-minecraft-eula  The away pass on one throwaway real Paper server with a bot.
+//                                      Takes the test-server lock itself, and stops if it's held.
 //   ... --with-ports                   Only the checks that listen on a real TCP port on 127.0.0.1: serving packs,
 //                                      the players' page, the map gateway, the status ping and the port check.
 //                                      Take the test-server lock first, as for every flag below that boots Paper.
@@ -390,6 +392,35 @@ if CommandLine.arguments.contains("--console-tiers") {
     } else { print("  skipped the stand-in part: no JDK found") }
     ProcessWatch.shared.killLeftovers()
     cleanUpScratch()
+    print("\n\(passed) passed, \(failures.count) failed")
+    for failure in failures { print("  - \(failure)") }
+    exit(failures.isEmpty ? 0 : 1)
+}
+
+// ... --away-pass-paper --i-accept-the-minecraft-eula  Only the K1024 away pass on one real, throwaway Paper server
+//     with a made-up bot (AwayPassPaperChecks.swift). Takes the shared test-server lock itself, and stops without
+//     starting anything when it's held. Not in the default set.
+if CommandLine.arguments.contains("--away-pass-paper") {
+    guard CommandLine.arguments.contains("--i-accept-the-minecraft-eula") else {
+        print("--away-pass-paper needs --i-accept-the-minecraft-eula, your own acceptance of \(EULA.url), for a throwaway server.")
+        exit(2)
+    }
+    print("Free disk space at the start: \(freeDiskGB())")
+    let lock: TestServerLock
+    switch TestServerLock.take("--away-pass-paper (K1024)") {
+    case let .success(taken): lock = taken
+    case let .failure(why):
+        print(why.localizedDescription)
+        cleanUpScratch()
+        exit(3)
+    }
+    await runAwayPassPaper()
+    ProcessWatch.shared.killLeftovers()
+    let released = lock.release(afterJavaUnder: scratch)
+    cleanUpScratch()
+    check(!FileManager.default.fileExists(atPath: scratch.path), "the run's scratch folder, server included, is gone")
+    print(released)
+    print("Free disk space at the end: \(freeDiskGB())")
     print("\n\(passed) passed, \(failures.count) failed")
     for failure in failures { print("  - \(failure)") }
     exit(failures.isEmpty ? 0 : 1)

@@ -8,13 +8,26 @@ Three sets, and which needs the test-server lock (K817, 2026-11-27):
 | --- | --- | --- |
 | Default | `swift run gilamonster-check` (or `--connections` for the short one) | No. It opens no TCP port, starts no JVM over 512 MB, keeps every JVM in its own scratch folder and leaves none running. It audits itself for all four at the end and fails if one is broken. |
 | Ports | `swift run gilamonster-check --with-ports` | Yes. It listens on 127.0.0.1 ports 25594 to 25597, 25977, 28766 to 28768, 28772, 28790, 28791 and 28797, and starts stand-in servers on 25596 and 25597. |
-| Real Paper | `--real-*`, `--sandbox`, `--lab`, `--lab-model`, `--experiments`, `--trial-backups`, `--demo-invites`, `--demo-pack`, `--shutdown-sandbox`, `--advisor-eval`, most with `--i-accept-the-minecraft-eula` | Yes. |
+| Real Paper | `--away-pass-paper` (takes the lock itself and refuses to start if it's held), `--real-*`, `--sandbox`, `--lab`, `--lab-model`, `--experiments`, `--trial-backups`, `--demo-invites`, `--demo-pack`, `--shutdown-sandbox`, `--advisor-eval`, most with `--i-accept-the-minecraft-eula` | Yes. |
 
 A full run before a release is the default set and then the ports set.
 
 Don't rebuild while a run is going (K980, 2026-12-06). macOS ties Keychain items to the program that made them, so once `swift build` replaces the check's file, the Keychain checks fail. The run says so at the end and fails. Run it again once the build is done.
 
-## 2026-12-06: security review fixes for the away pass (K1024, F1, F2, F4 to F8)
+## 2026-12-06: the away pass on real Paper (K1024 piece 6)
+
+`--away-pass-paper --i-accept-the-minecraft-eula` boots a throwaway Made-up Server on 127.0.0.1:25647 with the official Paper 26.3 jar, checked against its published hash. It takes the test-server lock itself, stops if the lock is held, and removes its scratch folder, server and lock at the end, pass or fail. It's left out of the default set. 47 checks, all passing.
+
+Covered, against real Paper:
+
+- A pass with cap 4 covers start, stop, start and restart with nobody online. Each one is logged in order with its slot and the cap, the console says it rode the pass, the owner gets a notice for each, and the pass ends with its cap reached.
+- With a bot online (console player count), a stop on the pass asks. The stand-in owner says no, the slot isn't used and the server keeps running.
+- A stop on the pass waits for the save-pause lock (a stand-in PlayBackup holder), says what it's waiting for, and stops once the lock is released.
+- A date-only touch of a plugin jar copy leaves the print alone. New bytes in that jar end the pass with jarChanged before the next start, with the slot unused and an urgent notice.
+- A jar dropped in plugins/update ends the pass with jarChanged before the next start.
+- The record holds no token, no player name and no address.
+
+Not covered: a real game client, the management server path for the online check (this lane reads console players), real macOS notices, and the window by hand.
 
 `--away-pass` now runs 412 checks, and `--console-tiers` 306, both passing. The default set and `--connections` weren't run locally (the disk was short).
 
