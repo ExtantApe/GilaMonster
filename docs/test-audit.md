@@ -14,6 +14,24 @@ A full run before a release is the default set and then the ports set.
 
 Don't rebuild while a run is going (K980, 2026-12-06). macOS ties Keychain items to the program that made them, so once `swift build` replaces the check's file, the Keychain checks fail. The run says so at the end and fails. Run it again once the build is done.
 
+## 2026-12-07: a server running outside GilaMonster (K898)
+
+A frozen server came back through Paper's own restart script as a process GilaMonster hadn't started. It showed Stopped, a session stop was refused, and a second Start would have collided on the folder and ports. `OutsideCopyChecks.swift` is new, 68 checks, in the default set and in `--outside-copy`. Processes and ports come from a stand-in (`OutsideCopy.probeStandIn`), so no server or Java starts. The one real process is a `sleep` the check starts in its own scratch folder and ends in a `defer`.
+
+Promises, and the checks that prove them:
+
+- **Found:** Java in the server's folder, or reached through a link, is found, with its jar named when the arguments can be read and no jar claimed when they can't. Two copies are counted.
+- **Not found:** nothing running; Java in another server's folder; a shell in this one; another user's Java that can't be looked into.
+- **Own copy never reported:** the process GilaMonster started and GilaMonster's own process are skipped.
+- **Unsure means no start:** an unreadable process list, an unreadable port, and one of our Java programs, or one whose owner can't be read, hiding its folder all refuse Start, and the made-up server stays stopped with a plain blocker and no launch.
+- **Shown:** the made-up server shows Running outside GilaMonster; a held remote console port refuses Start; the state goes back to stopped when the copy is gone; unsure keeps a copy already seen.
+- **Second copy refused:** `start()` launches nothing and says why; a session start and restart are refused in plain words.
+- **Stop asks (fails closed):** nobody to ask refuses; a no leaves it running; standing permission and an away pass still ask and use nothing; the prompt starts "Stop the outside copy of" and offers no Allow for today; a yes sends SIGTERM to that process only, and the stop file records the session.
+- **App button:** source checks that Stop It only opens the question and the one stop call sits in its yes button, which rechecks the process.
+- **Real probe:** the kernel reads return this check's own program, owner and arguments, and a missing process reads as gone.
+
+Gaps skipped, with why: a real Paper server relaunched by its own script (needs the test-server lock and a crash; the stand-in covers the logic); another user's process (needs a second account); the banner and question by eye and with VoiceOver (owner check); the race with GilaMonster's own 10 second restart after a crash, where a relaunch hasn't started Java yet (the 5 second tick and the recheck on Start narrow it, no check proves it closed).
+
 ## 2026-12-06: the Mac password before an away pass (K1115)
 
 Owner, 2026-12-06: making an away pass asks for the Mac account password, since another program running as the same user with Accessibility permission could press Make Pass. A typed password works over a remote desktop sharing app, which Touch ID doesn't. This answers review finding 3 (synthetic UI press).
@@ -87,7 +105,7 @@ Gaps skipped:
 
 ## 2026-12-06: away pass (K1024 slice 2)
 
-`--away-pass` runs 366 checks (the three away pass files plus the session action and Allow for today checks). All three away pass files are also in the default set and `--connections`.
+`--away-pass` runs 368 checks (the three away pass files plus the session action and Allow for today checks). All three away pass files are also in the default set and `--connections`.
 
 Promises, and the checks that prove them:
 

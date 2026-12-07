@@ -1061,7 +1061,7 @@ public final class SessionAccessService {
             let (found, why) = pick()
             guard let server = found else { return refuse(request?.server, why ?? "") }
             guard server.state == ServerState.running else {
-                return refuse(server.profile.name, "\(server.profile.name) isn't running under GilaMonster (it's \(server.state.title.lowercased())), so nothing was sent.")
+                return refuse(server.profile.name, "\(server.profile.name) isn't running under GilaMonster (it's \(server.state.inSentence)), so nothing was sent.")
             }
             let t = clock()
             runTimes.removeAll { t - $0 >= 60 }
@@ -1124,6 +1124,16 @@ public final class SessionAccessService {
         if let t = server.tps { out["tps"] = [t.oneMinute, t.fiveMinutes, t.fifteenMinutes] }
         if let m = server.mspt { out["mspt"] = m }
         if let started = server.startedAt { out["upSeconds"] = Int(Date().timeIntervalSince(started)) }
+        // A copy GilaMonster didn't start, or why one couldn't be ruled out (K898): process numbers and plain words only.
+        switch server.outsideCopy {
+        case .none: break
+        case let .running(pid, how):
+            out["runningOutside"] = true
+            out["outsidePid"] = Int(pid)
+            out["outsideNote"] = how + " GilaMonster won't start a second copy. Stopping it asks the owner."
+        case .portHeld, .unsure:
+            if let words = OutsideCopy.refusal(server.outsideCopy, server: server.profile.name) { out["startRefused"] = "\(words.title). \(words.detail)" }
+        }
         return out
     }
 

@@ -383,6 +383,11 @@ session's name is its own claim, so it always comes last and can't put words in 
 waiting. A Mac notification with the same buttons goes out too, when macOS lets GilaMonster show one; the window is there
 because notifications can be off or hidden by a Focus. The request also waits in Settings > Session access. No answer
 in 2 minutes is a no.
+A server running outside GilaMonster (see Good to know) can't be started or restarted by a session, and status says
+`runningOutside` with its process number. A session can ask to stop it, and that always asks you, with the words "Stop
+the outside copy of" first. Standing permission, an away pass and Allow for today never cover it. Your yes stops only
+the process you were asked about; if a different one is running by the time you answer, the stop is refused.
+Status reads what GilaMonster last saw, at most 5 seconds old.
 Nothing that asks runs while a backup is being written, and anything that can't happen anyway (stopping a stopped
 server, publishing a recipe with no build) is refused before you're bothered.
 
@@ -635,6 +640,16 @@ builds (`--dmg`) and CI builds always stay ad hoc.
 - **Accepting the EULA is yours to do.** A new server asks you to read Minecraft's EULA and accept it yourself.
 - **Java** is found automatically (`java_home`, Homebrew, SDKMAN). If you don't have the version a server needs,
   GilaMonster offers to download Eclipse Temurin into its own folder, leaving your system's Java alone.
+- **A copy running outside GilaMonster is shown, and a second one isn't started.** A server can end up running without
+  GilaMonster, say when Paper's own restart script brings it back after a freeze, or when you start it in Terminal.
+  Every 5 seconds, and again on each Start, GilaMonster looks for a Java program running in the server's folder, and
+  checks the game port and, when it's on, the remote console port. If it finds one, the server shows as **Running
+  outside GilaMonster** with a banner naming the process, and Start is refused in plain words. If it can't tell (the
+  list of programs can't be read, one of your Java programs hides its folder, or a port can't be checked), Start is
+  refused too. It only reads: nothing is stopped unless you say so. **Stop It…** on the banner asks first, then sends
+  the shutdown signal Paper saves its worlds on and waits up to a minute. A script that restarts the server may bring
+  it back, and the banner will show that. Its console isn't available here. Another Mac user's Java can't be looked
+  into, so it's only caught by the port it holds.
 - **Scheduled backups and restarts only happen while the app is open.** Closing the window is fine: it stays
   in the menu bar. Quitting stops your servers cleanly first, after asking.
 - **Premium SpigotMC plugins** can't be downloaded automatically, so GilaMonster can only tell you an update exists.
