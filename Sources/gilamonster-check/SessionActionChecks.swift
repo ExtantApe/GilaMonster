@@ -100,11 +100,21 @@ import Security
     check(r["ok"] as? Bool == false && error(r).contains("couldn't ask"), "with nobody to ask, it's a no")
     check(server.packHostSettings.recipes["made-up-recipe"] == nil, "and nothing changed")
     service.onAsk = { a in asked.append(a); if let reply { service.resolve(a.id, allow: reply) } }
+    // K826: with the owner's own name dropped, the headline shows the server message, "made up", which differs from
+    // both the stored name and the folder. Put back after the check below.
+    server.resetDisplayName()
+    server.refreshConfigs()
     reply = false
     r = await call("hosting-add", ["recipe": "made-up-recipe"])
     check(r["ok"] as? Bool == false && error(r).contains("said no"), "denied, it's a no")
     check(server.packHostSettings.recipes["made-up-recipe"] == nil, "and nothing changed")
-    check(asked.last?.sentence == "Give a recipe a pack address on Made-up Actions. Recipe: \u{201C}made-up-recipe\u{201D}. Asked by a session calling itself \u{201C}Made-up Session\u{201D}", "the prompt says the action and the server first, then the recipe and who asked: \(asked.last?.sentence ?? "")")
+    check(asked.last?.sentence == "Give a recipe a pack address on \(server.displayName), folder \(server.folderName). Recipe: \u{201C}made-up-recipe\u{201D}. Asked by a session calling itself \u{201C}Made-up Session\u{201D}", "the prompt says the action and the server first, then the recipe and who asked: \(asked.last?.sentence ?? "")")
+    // K826: the prompt names the server as the main window's headline does, with the folder beside it. The stored
+    // name sessions go by stays on the ask.
+    check(asked.last?.server == "Made-up Actions" && asked.last?.display == server.displayName && asked.last?.folder == "session-actions"
+          && server.displayName == "made up" && asked.last?.words.trusted == "Give a recipe a pack address on made up, folder session-actions",
+          "the ask names the headline's name and the folder, and keeps the stored name: \(asked.last?.words.trusted ?? "")")
+    server.profile.customName = "Made-up Actions"
     reply = nil
     service.approvalWait = 0.3
     r = await call("hosting-add", ["recipe": "made-up-recipe"])

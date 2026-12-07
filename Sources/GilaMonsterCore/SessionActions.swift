@@ -175,6 +175,11 @@ public struct SessionApproval: Identifiable, Equatable, Sendable {
     public var outside = false
     /// When the ask lapses, on the service's monotonic clock (M2), which keeps counting while the Mac sleeps.
     public var expires: TimeInterval = 0
+    /// The name the main window's headline shows (the owner's name, the server message or the folder), so the prompt
+    /// names the server the same way (K826). Nil uses `server`, the stored name sessions go by.
+    public var display: String? = nil
+    /// The server's folder, shown beside the name when the two differ, so the owner can tell which folder is meant.
+    public var folder: String? = nil
 
     /// "Stop Made-up Server. Asked by a session calling itself “Head of Games”". The caller's name is their own claim.
     public var sentence: String { words.spoken }
@@ -182,8 +187,9 @@ public struct SessionApproval: Identifiable, Equatable, Sendable {
     /// The ask in its pieces, built apart: what GilaMonster knows (the action and the server) and what the session
     /// says (its name, and any recipe), so the prompt says the first before the second (K903).
     public var words: AskWords {
-        if outside, action == .stop { return AskWords(doing: AskWords.stopOutside, server: server, recipe: recipe, caller: caller, command: command) }
-        return AskWords(caller: caller, action: action, recipe: recipe, server: server, command: command)
+        let shown = display ?? server
+        if outside, action == .stop { return AskWords(doing: AskWords.stopOutside, server: shown, recipe: recipe, caller: caller, command: command, folder: folder) }
+        return AskWords(caller: caller, action: action, recipe: recipe, server: shown, command: command, folder: folder)
     }
 
     /// Whether the prompt offers Allow for today. Never for a console command.
@@ -568,7 +574,8 @@ extension SessionAccessService {
                 let now = Date()
                 let approval = SessionApproval(id: UUID(), caller: caller, action: action, server: server.profile.name,
                                                recipe: recipe.isEmpty ? nil : recipe, asked: now, deadline: now.addingTimeInterval(approvalWait),
-                                               command: command, outside: outsidePID != nil)
+                                               command: command, outside: outsidePID != nil,
+                                               display: server.displayName, folder: server.folderName)
                 switch await askOwner(approval) {
                 case .allowed where lastToday.remove(approval.id) != nil:
                     note = "Allowed for today by the owner, until midnight"
@@ -627,7 +634,7 @@ extension SessionAccessService {
             defer { if let p = awayPass, p.id == coveredByPass, p.used >= p.cap { endAwayPass(.capReached) } }
             if coveredToday, let family {
                 // Said as the prompt says it: the action and the server first, the session's own words last (K903 review).
-                let words = AskWords(caller: caller, action: action, recipe: recipe.isEmpty ? nil : recipe, server: server.profile.name)
+                let words = AskWords(caller: caller, action: action, recipe: recipe.isEmpty ? nil : recipe, server: server.displayName, folder: server.folderName)
                 wentAhead.insert((now(), words.spoken), at: 0)
                 if wentAhead.count > 20 { wentAhead.removeLast(wentAhead.count - 20) }
                 server.appendWrapper("Allowed for today, and nobody was online: \(words.spoken).", level: .info)
@@ -641,7 +648,7 @@ extension SessionAccessService {
             recorded = true
             if let pass = spentPass {
                 // Told once it's recorded, so the console and the notice never say something went ahead that didn't.
-                let words = AskWords(caller: caller, action: action, recipe: nil, server: server.profile.name)
+                let words = AskWords(caller: caller, action: action, recipe: nil, server: server.displayName, folder: server.folderName)
                 server.appendWrapper("Away pass, and nobody was online: \(words.spoken).", level: .info)
                 onAwayPass?(AwayPassWords.clean(AskWords.wentAheadOnPass(words, used: pass.used, cap: pass.cap)), false)
             }
@@ -814,7 +821,8 @@ extension SessionAccessService {
 public struct AskWords: Equatable, Sendable {
     /// "stop", "publish the newest build for": from the action, with none of the session's words.
     public let doing: String
-    /// The server's name, exactly as the owner named it.
+    /// The server's name as the main window's headline shows it (K826): the owner's name for it, the server
+    /// message, or the folder.
     public let server: String
     /// The recipe the session named, if any. The session's words.
     public let recipe: String?
@@ -822,13 +830,15 @@ public struct AskWords: Equatable, Sendable {
     public let caller: String
     /// For a console command: the exact words, which matched an entry the owner typed on the ask-first list.
     public let command: String?
+    /// The server's folder, from GilaMonster. Shown beside the name when the two differ (K826).
+    public let folder: String?
 
-    public init(doing: String, server: String, recipe: String? = nil, caller: String, command: String? = nil) {
-        self.doing = doing; self.server = server; self.recipe = recipe; self.caller = caller; self.command = command
+    public init(doing: String, server: String, recipe: String? = nil, caller: String, command: String? = nil, folder: String? = nil) {
+        self.doing = doing; self.server = server; self.recipe = recipe; self.caller = caller; self.command = command; self.folder = folder
     }
 
-    public init(caller: String, action: SessionAction, recipe: String?, server: String, command: String? = nil) {
-        self.init(doing: action.doing, server: server, recipe: recipe, caller: caller, command: command)
+    public init(caller: String, action: SessionAction, recipe: String?, server: String, command: String? = nil, folder: String? = nil) {
+        self.init(doing: action.doing, server: server, recipe: recipe, caller: caller, command: command, folder: folder)
     }
 
     /// The server's name as shown and spoken. A name that is empty or only spaces would show nothing and be heard as
@@ -840,23 +850,60 @@ public struct AskWords: Equatable, Sendable {
     /// A stop of a copy GilaMonster didn't start (K898): "Stop the outside copy of Made-up Server".
     public static let stopOutside = "stop the outside copy of"
 
+    /// The folder, when it has something in it and isn't what the name already says, the way the headline's
+    /// folder line works (`ServerName.folderLine`).
+    public var shownFolder: String? {
+        guard let folder, !folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, folder != server else { return nil }
+        return folder
+    }
+    /// Said between the name and the folder: "Made-up Realms, folder survival", as the server switcher says it.
+    public static let folderLead = ", folder "
+
+    /// The server as the prompt names it: the headline's name, then its folder when that differs.
+    public var place: String { shownFolder.map { shownServer + Self.folderLead + $0 } ?? shownServer }
+
     /// "Stop", "Publish the newest build for": the prompt's first line.
     public var heading: String { doing.prefix(1).uppercased() + doing.dropFirst() }
 
-    /// "Stop Hilltop": GilaMonster's part, said first everywhere, and the notification's whole title.
-    public var trusted: String { "\(heading) \(shownServer)" }
+    /// "Stop Hilltop", "Stop Made-up Realms, folder survival": GilaMonster's part, said first everywhere, and the
+    /// notification's whole title.
+    public var trusted: String { "\(heading) \(place)" }
 
-    /// The recipe, when there is one with something in it.
+    /// The recipe, when there is one with something in it once quote marks are taken out.
     public var shownRecipe: String? {
-        guard let recipe, !recipe.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return recipe
+        guard let recipe else { return nil }
+        let plain = Self.unquoted(recipe)
+        return plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : plain
     }
 
-    /// The session's name, when it gave one with something in it.
-    public var shownCaller: String? { caller.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : caller }
+    /// The session's name, when it gave one with something in it once quote marks are taken out.
+    public var shownCaller: String? {
+        let plain = Self.unquoted(caller)
+        return plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : plain
+    }
+
+    /// Quote marks a session's words could use to close GilaMonster's quotes early and write something after them
+    /// that reads as the prompt's own (K1004): curly and low quotes, angle quotes, corner brackets, primes and the
+    /// heavy ornament quotes, plus the plain double quote, which the pixel face draws much like a curly one. The plain
+    /// apostrophe stays, so a name like Made-up's Bot reads as written.
+    public static let quoteMarks: Set<Unicode.Scalar> = [
+        "\u{22}", "\u{AB}", "\u{BB}", "\u{2BA}", "\u{2DD}", "\u{2018}", "\u{2019}", "\u{201A}", "\u{201B}", "\u{201C}", "\u{201D}",
+        "\u{201E}", "\u{201F}", "\u{2032}", "\u{2033}", "\u{2035}", "\u{2036}", "\u{2039}", "\u{203A}", "\u{275B}", "\u{275C}",
+        "\u{275D}", "\u{275E}", "\u{275F}", "\u{2760}", "\u{2E42}", "\u{300C}", "\u{300D}", "\u{300E}", "\u{300F}", "\u{301D}",
+        "\u{301E}", "\u{301F}", "\u{FE41}", "\u{FE42}", "\u{FE43}", "\u{FE44}", "\u{FF02}", "\u{FF62}", "\u{FF63}", "\u{1F676}",
+        "\u{1F677}", "\u{1F678}",
+    ]
+
+    /// The text with every quote mark in `quoteMarks` taken out.
+    public static func unquoted(_ text: String) -> String {
+        var plain = String.UnicodeScalarView()
+        plain.append(contentsOf: text.unicodeScalars.filter { !quoteMarks.contains($0) })
+        return String(plain)
+    }
 
     /// The session's words, in curly quotes, so they read as something said and never as the prompt's own labels.
-    public static func quoted(_ text: String) -> String { "\u{201C}\(text)\u{201D}" }
+    /// Any quote marks of their own are taken out first, so they can't end the quote early (K1004).
+    public static func quoted(_ text: String) -> String { "\u{201C}\(unquoted(text))\u{201D}" }
     public static let askedByLead = "Asked by a session calling itself "
     public static let noName = "Asked by a session that gave no name"
 
