@@ -7,6 +7,8 @@ import ImageIO
 //                                      itself for that at the end (LockExemptionChecks.swift).
 //   ... --backup-pause                 Only the K923 backup pause checks (and K943, K935), offline and on the stand-in jar. No TCP port.
 //   ... --console-tiers                Only the K1024 console channel checks, offline and on the stand-in jar. No TCP port.
+//   ... --away-pass                    Only the K1024 away pass checks (model, service, act() and the UI's words) and the session
+//                                      action and Allow for today checks that share act(), offline. No TCP port.
 //   ... --with-ports                   Only the checks that listen on a real TCP port on 127.0.0.1: serving packs,
 //                                      the players' page, the map gateway, the status ping and the port check.
 //                                      Take the test-server lock first, as for every flag below that boots Paper.
@@ -317,6 +319,9 @@ if CommandLine.arguments.contains("--connections") {
     commandPatternChecks()
     await sessionActionChecks()
     await todayGrantChecks()
+    await awayPassCoreChecks()
+    await awayPassChecks()
+    awayPassUIChecks()
     await consoleTierChecks()
     await launchStartChecks()
     await snapshotGateChecks()
@@ -384,6 +389,20 @@ if CommandLine.arguments.contains("--console-tiers") {
         await consoleChannelLifecycle(jar: jar, jdk: jdk)
     } else { print("  skipped the stand-in part: no JDK found") }
     ProcessWatch.shared.killLeftovers()
+    cleanUpScratch()
+    print("\n\(passed) passed, \(failures.count) failed")
+    for failure in failures { print("  - \(failure)") }
+    exit(failures.isEmpty ? 0 : 1)
+}
+
+// ... --away-pass  Only the K1024 away pass checks: offline, made-up servers that never launch Java, no TCP port.
+if CommandLine.arguments.contains("--away-pass") {
+    // The session action and Allow for today checks too, since the pass shares act() with them.
+    await sessionActionChecks()
+    await todayGrantChecks()
+    await awayPassCoreChecks()
+    await awayPassChecks()
+    awayPassUIChecks()
     cleanUpScratch()
     print("\n\(passed) passed, \(failures.count) failed")
     for failure in failures { print("  - \(failure)") }
@@ -5189,6 +5208,9 @@ func makePack(_ name: String, _ files: [String: String], inside: String? = nil) 
     commandPatternChecks()
     await sessionActionChecks()
     await todayGrantChecks()
+    await awayPassCoreChecks()
+    await awayPassChecks()
+    awayPassUIChecks()
     await consoleTierChecks()
     await launchStartChecks()
     await snapshotGateChecks()

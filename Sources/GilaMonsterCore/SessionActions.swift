@@ -250,8 +250,144 @@ extension SessionAccessService {
         return true
     }
 
-    /// The menu bar's revoke: every grant ends now.
-    public func revokeToday() { today.revokeAll() }
+    /// The menu bar's revoke: every grant ends now, and the away pass with them (owner, 2026-12-06).
+    public func revokeToday() {
+        today.revokeAll()
+        endAwayPass(.revoked)
+    }
+
+    // MARK: Away pass (K1024)
+
+    /// Makes the away pass for `server`, from the owner's click in the menu bar or Settings. Nothing a session sends
+    /// reaches this. Throws in plain words when session access is off, a pass is already running, the server is the
+    /// Lab, a test copy or not in GilaMonster, the end or the cap is out of range, the jars or waiting changes can't
+    /// be read, or the record can't be written. Every refusal leaves no pass.
+    @discardableResult
+    public func makeAwayPass(server: ServerController, ends: Date, cap: Int) async throws -> AwayPass {
+        func refuse(_ why: String) -> AwayPassRefusal { AwayPassRefusal(why) }
+        guard SessionAccess.loadSettings().enabled else { throw refuse("Session access is off, so there's nothing for an away pass to allow. Turn it on in Settings first.") }
+        try endLapsedOrRefuse()
+        guard AwayPass.isOfferable(isLab: server.isLab, isTrialCopy: server.isTrialCopy) else {
+            throw refuse("An away pass can't be made for the Lab or a test copy.")
+        }
+        guard servers().contains(where: { $0 === server }) else { throw refuse("That server isn't in GilaMonster any more.") }
+        let startEpoch = epoch
+        let print = await JarPrint.readDetached(root: server.paths.root, jarName: server.profile.software.jarName, pending: server.pending.map(JarPrint.Waiting.init))
+        // Things may have moved while the jars were read.
+        guard epoch == startEpoch, SessionAccess.loadSettings().enabled else { throw refuse("Session access was turned off while the jars were read, so no pass was made.") }
+        try endLapsedOrRefuse()
+        let pass = try AwayPass.make(serverID: server.profile.id, serverName: server.profile.name, isLab: server.isLab, isTrialCopy: server.isTrialCopy,
+                                     ends: ends, cap: cap, print: print, epoch: epoch, now: now(), tick: tick())
+        guard SessionAccess.recordPass("away-pass-made", pass: pass, at: now(), to: logFile ?? SessionAccess.logFile) else {
+            throw refuse("The record of calls couldn't be written, so no pass was made.")
+        }
+        awayPass = pass
+        onAwayPass?("Away pass made for \(AwayPassWords.shown(pass.serverName)): up to \(pass.cap) start\(pass.cap == 1 ? "" : "s"), stops or restarts with nobody online, until \(pass.ends.formatted(date: .omitted, time: .shortened)).", false)
+        startLapseTimer()
+        return pass
+    }
+
+    /// A pass that has lapsed but not yet been ended (its time ran out between minute checks, say) is ended now, with
+    /// its reason, so it gets its away-pass-ended line and shows as the last pass before a new one replaces it (K1024
+    /// review F5). A live one refuses.
+    private func endLapsedOrRefuse() throws {
+        guard let pass = awayPass else { return }
+        if let why = lapse(pass) { endAwayPass(why); return }
+        throw AwayPassRefusal("An away pass for \(AwayPassWords.shown(pass.serverName)) is already running. End it first.")
+    }
+
+    /// Ends the pass, if there is one: kept for the menu, recorded best effort, and the owner is told unless `tell` is
+    /// false.
+    public func endAwayPass(_ why: AwayPassEnd, tell: Bool = true) {
+        guard let pass = awayPass else { return }
+        awayPass = nil
+        lapseTimer?.cancel()
+        lapseTimer = nil
+        let at = now()
+        lastAwayPass = EndedAwayPass(pass: pass, why: why, at: at)
+        SessionAccess.recordPass("away-pass-ended", pass: pass, ended: why, at: at, to: logFile ?? SessionAccess.logFile)
+        if tell { onAwayPass?("The away pass for \(AwayPassWords.shown(pass.serverName)) ended: \(why.words)", why.urgent) }
+    }
+
+    /// Called by the app as it quits (K1024 review F6): a pass lives only in memory, so quitting ends it, and this
+    /// writes its away-pass-ended line, best effort, as turned off. No notice or speech, since the app is going away.
+    public func appWillQuit() {
+        endAwayPass(.turnedOff, tell: false)
+    }
+
+    /// Why the pass has ended by itself, or nil while it's live: its clocks, the epoch, its cap, or its server gone.
+    func lapse(_ pass: AwayPass) -> AwayPassEnd? {
+        if let why = pass.live(tick: tick(), now: now(), epoch: epoch) { return why }
+        guard servers().contains(where: { $0.profile.id == pass.serverID && !$0.isLab && !$0.isTrialCopy }) else { return .serverGone }
+        return nil
+    }
+
+    /// Ends the pass when it has lapsed. Called after the Mac wakes, once a minute while a pass runs, and before each
+    /// use. The jar print is checked when a session asks, since reading jars takes a moment.
+    public func lapseAwayPass() {
+        guard let pass = awayPass, let why = lapse(pass) else { return }
+        endAwayPass(why)
+    }
+
+    private func startLapseTimer() {
+        lapseTimer?.cancel()
+        lapseTimer = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                guard !Task.isCancelled, let self, self.awayPass != nil else { return }
+                self.lapseAwayPass()
+            }
+        }
+    }
+
+    /// What lets an action through without asking, after standing permission (which is checked first and uses no
+    /// slot). A console command always asks. The away pass covers start, stop and restart on its own server only,
+    /// while it's live, its jars and waiting changes are as they were, and nobody is online. Then Allow for today.
+    enum Coverage: Equatable { case pass(String), today, ask, refuse(String) }
+
+    func coveredWithoutAsking(_ action: SessionAction, server: ServerController) async -> Coverage {
+        if action == .runCommand { return .ask }
+        passBranch: if AwayPass.covers(action), let pass = awayPass, pass.serverID == server.profile.id {
+            if let why = lapse(pass) { endAwayPass(why); break passBranch }
+            let fresh = await JarPrint.readDetached(root: server.paths.root, jarName: server.profile.software.jarName, pending: server.pending.map(JarPrint.Waiting.init))
+            guard let again = awayPass, again.id == pass.id else { break passBranch }
+            if let why = lapse(again) ?? again.print.end(comparedWith: fresh) { endAwayPass(why); break passBranch }
+            let who: Online
+            if let online { who = await online(server) } else { who = await server.whoIsOnline() }
+            switch who {
+            case .nobody:
+                // Ended while checking: go on as if there were no pass.
+                guard awayPass?.id == pass.id else { break passBranch }
+                // The print is read once more, after the online check, so a jar or staged file swapped in while that
+                // ran is caught (K1024 review F4). This read is the last await before act() uses the slot: from here
+                // to `spend` everything is synchronous on the main actor. What's left is the read itself. Hashing is
+                // off the main thread, so a file changed after it was hashed and before the slot is used goes unseen
+                // until the next covered call, and so does anything that changes after the action is done.
+                let last = await JarPrint.readDetached(root: server.paths.root, jarName: server.profile.software.jarName, pending: server.pending.map(JarPrint.Waiting.init))
+                guard let still = awayPass, still.id == pass.id else { break passBranch }
+                if let why = lapse(still) ?? still.print.end(comparedWith: last) { endAwayPass(why); break passBranch }
+                return .pass(pass.id)
+            case .someone:
+                return .ask
+            case let .unsure(why):
+                return .refuse("The away pass covers this, but GilaMonster couldn't tell whether anyone is on \(server.profile.name) (\(why)), so nothing was done.")
+            }
+        }
+        guard let family = action.todayFamily, today.covers(family, now: now()) else { return .ask }
+        // Allowed for today: still only with nobody on this server, and never when that can't be told.
+        let who: Online
+        if let online { who = await online(server) } else { who = await server.whoIsOnline() }
+        switch who {
+        case .nobody where !today.covers(family, now: now()):
+            return .ask   // revoked, or midnight passed, while checking: ask as usual
+        case .nobody:
+            return .today
+        case .someone:
+            return .ask
+        case let .unsure(why):
+            return .refuse("This is allowed for today, but GilaMonster couldn't tell whether anyone is on \(server.profile.name) (\(why)), so nothing was done.")
+        }
+    }
 
     func finish(_ id: UUID, _ answer: Answer) {
         guard let c = answers.removeValue(forKey: id) else { return }
@@ -361,23 +497,24 @@ extension SessionAccessService {
             if Backups.writing { return refuse("A backup is being written, so nothing was changed. Try again when it's done.") }
             let family = action.todayFamily
             var coveredToday = false
+            var coveredByPass: String?
+            var grant: SessionAccess.LogEntry.Grant = .owner
             // A console command always asks: standing permission and Allow for today never cover it (owner, 2026-12-06).
             if action != .runCommand, server.sessionPermission.skipsPrompt {
                 note = "Standing permission"
-            } else if action != .runCommand, let family, today.covers(family, now: now()) {
-                // Allowed for today: still only with nobody on this server, and never when that can't be told.
-                let who: Online
-                if let online { who = await online(server) } else { who = await server.whoIsOnline() }
-                switch who {
-                case .nobody where !today.covers(family, now: now()):
-                    break   // revoked, or midnight passed, while checking: ask as usual
-                case .nobody:
+                grant = .standing
+            } else {
+                switch await coveredWithoutAsking(action, server: server) {
+                case let .pass(id):
+                    coveredByPass = id
+                    note = "Away pass \(id); nobody online"
+                    grant = .awayPass
+                case .today:
                     coveredToday = true
                     note = "Allowed for today by the owner; nobody online"
-                case .someone:
-                    break
-                case let .unsure(why):
-                    return refuse("This is allowed for today, but GilaMonster couldn't tell whether anyone is on \(server.profile.name) (\(why)), so nothing was done.")
+                    grant = .allowForToday
+                case .ask: break
+                case let .refuse(why): return refuse(why)
                 }
             }
             if note == nil {
@@ -407,6 +544,7 @@ extension SessionAccessService {
                 switch await askOwner(approval) {
                 case .allowed where lastToday.remove(approval.id) != nil:
                     note = "Allowed for today by the owner, until midnight"
+                    grant = .allowForToday
                 case .allowed: note = "Allowed by the owner"
                 case .denied:
                     deniedUntil[key] = clock() + Self.denyCooldown
@@ -440,6 +578,18 @@ extension SessionAccessService {
                     return refuse(why)
                 }
             }
+            // The pass is checked once more and its slot used here, with no await since the checks above, so two
+            // sessions can't both take the last slot. The slot is used before the record, so a record that fails
+            // still counts it.
+            var spentPass: AwayPass?
+            if let id = coveredByPass {
+                guard var pass = awayPass, pass.id == id, lapse(pass) == nil, pass.spend(action, at: now()) else {
+                    return refuse("The away pass ended while this was being checked, so nothing was done.")
+                }
+                awayPass = pass
+                spentPass = pass
+            }
+            defer { if let p = awayPass, p.id == coveredByPass, p.used >= p.cap { endAwayPass(.capReached) } }
             if coveredToday, let family {
                 // Said as the prompt says it: the action and the server first, the session's own words last (K903 review).
                 let words = AskWords(caller: caller, action: action, recipe: recipe.isEmpty ? nil : recipe, server: server.profile.name)
@@ -450,10 +600,16 @@ extension SessionAccessService {
             }
             // Written and flushed before anything is done; no record, no action.
             let outcome: Result<SessionAccess.Call, SessionAccess.Refusal> = command.map { .success(.run(command: $0, tier: .askFirst)) } ?? .success(.act(action))
-            guard SessionAccess.record(request, outcome: outcome, server: server.profile.name, note: note, to: log) else {
+            guard SessionAccess.record(request, outcome: outcome, server: server.profile.name, note: note, grant: grant, pass: spentPass, to: log) else {
                 return Self.reply(["ok": false, "error": SessionAccessService.noRecord])
             }
             recorded = true
+            if let pass = spentPass {
+                // Told once it's recorded, so the console and the notice never say something went ahead that didn't.
+                let words = AskWords(caller: caller, action: action, recipe: nil, server: server.profile.name)
+                server.appendWrapper("Away pass, and nobody was online: \(words.spoken).", level: .info)
+                onAwayPass?(AwayPassWords.clean(AskWords.wentAheadOnPass(words, used: pass.used, cap: pass.cap)), false)
+            }
         }
 
         do {
@@ -673,5 +829,10 @@ public struct AskWords: Equatable, Sendable {
     /// The Allow for Today notice: the same order, so the session's name never comes before the server's.
     public static func wentAhead(_ words: AskWords, family: String) -> String {
         "Went ahead without asking: \(words.spoken). You allowed \(family) for today."
+    }
+
+    /// The away pass notice, in the same order.
+    public static func wentAheadOnPass(_ words: AskWords, used: Int, cap: Int) -> String {
+        "Went ahead without asking: \(words.spoken). Your away pass has used \(used) of \(cap) action\(cap == 1 ? "" : "s")."
     }
 }

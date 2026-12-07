@@ -14,6 +14,90 @@ A full run before a release is the default set and then the ports set.
 
 Don't rebuild while a run is going (K980, 2026-12-06). macOS ties Keychain items to the program that made them, so once `swift build` replaces the check's file, the Keychain checks fail. The run says so at the end and fails. Run it again once the build is done.
 
+## 2026-12-06: security review fixes for the away pass (K1024, F1, F2, F4 to F8)
+
+`--away-pass` now runs 412 checks, and `--console-tiers` 306, both passing. The default set and `--connections` weren't run locally (the disk was short).
+
+Covered, by the new checks:
+
+- **F1, jars in `plugins/update`:** core "jars waiting in plugins/update" (a missing or empty folder matches; a jar added there or its bytes changing ends the pass; an unreadable jar, an unlistable folder or a file in the folder's place makes the print nil); service "plugins/update and staged files" ends the pass as jarChanged.
+- **F2, staged files by their bytes:** core "staged files by their bytes" (plugin installs and software changes name their staged file, config changes don't; a staged file overwritten in place with the same change id ends the pass; a missing staged file or a name that isn't a plain file name makes the print nil); service check ends the pass as jarChanged.
+- **F4, the print read again after the online check:** service "a jar swapped in during the online check" swaps a plugin jar inside the stand-in online check and expects the pass to end as jarChanged with no slot used, and the session to ask as usual.
+- **F5, a lapsed pass replaced:** service "a lapsed pass replaced" lets a pass run out between minute checks, makes another, and expects the old one as the last pass with its reason and an ended line in the record.
+- **F6, quitting writes its end:** service "quitting writes its end" calls `appWillQuit()` and expects an ended line as turned off, with no notice; UI source check that the quit hook calls it.
+- **F7, control and bidi characters:** UI words checks feed bidi overrides, isolates, newlines, line separators and a bell through every line built from a server name or summary, plus an all-control name that falls back to the unnamed wording; service check renames a made-up server with those characters and reads the three notices; source checks that the window and the notice speaker clean what they show.
+- **F8, clock wording:** UI check on the early end text.
+
+Guard removal: the update and staged hashing, the F4 compare, the F5 end and the F6 quit call were each removed and the checks rerun. Each made named checks fail, and the source was put back.
+
+The remaining F4 window: hashing runs off the main thread, so a file changed after it was hashed and before the slot is used goes unseen by that call, and anything changed after the action has gone ahead is seen only at the next covered call. The comment in `coveredWithoutAsking` says the same.
+
+Gaps skipped:
+
+- Findings 3 (synthetic UI press) and 9 (live config files) are with the owner and weren't changed. The README now says live config files aren't part of the print.
+- Staged config edits under `staged/config` aren't hashed. Only a change's staged jar file is.
+- A non-default update folder name in Paper's settings. Only `plugins/update` is read.
+- A real quit, real notices and VoiceOver reading the cleaned lines. Quit is checked at the service, and the app hook by a source read.
+
+## 2026-12-06: away pass (K1024 slice 2)
+
+`--away-pass` runs 366 checks (the three away pass files plus the session action and Allow for today checks). All three away pass files are also in the default set and `--connections`.
+
+Promises, and the checks that prove them:
+
+- **Bounds:** 5 minutes to 12 hours, 1 to 10 actions, 4 by default, one pass at a time. `AwayPassCoreChecks` "caps and bounds" (the exact edges and a second either side, 0, 11 and -1); `AwayPassChecks` "making one is refused in plain words" and "a second pass is refused while one runs"; `AwayPassUIChecks` "the end is checked at the click", where the window and `AwayPass.make` agree on nine lengths around both edges.
+- **Covers only start, stop and restart, on its own server:** core "covers only start, stop and restart" (every `SessionAction`); service "what it doesn't cover" (another server asks, publish, hosting, gate check, ask-first command and handoff never ride it, pack serving still asks).
+- **Only the owner makes one:** service "no session call makes one" (four call names, and request fields asking for a pass ignored); UI "the window is opened in two places only", a read of the app's source.
+- **Refused in plain words, leaving no pass:** access off, the Lab, a test copy, a server not in GilaMonster, end too short or too long, caps out of range, a missing jar, a record that can't be written.
+- **Nobody online:** service "who's online" (someone online asks and uses no slot, unsure refuses without asking).
+- **Backups and busy servers:** service "busy and backups", each with the slot unused.
+- **Slot before record, no record no send:** service "the record" (a failed write refuses and keeps the slot used), and "the cap" (the last slot acts and ends the pass).
+- **Every end reason:** core "end reasons" (both clocks, a clock set back, a tick going back, an epoch change); service "the clocks", "Turn Off, revoke and End", "the jars and waiting changes", "its server gone", and "a pass ended while the online check runs".
+- **Jar print:** core "jar print" and "unreadable counts as changed" (server jar bytes, new or changed plugin, waiting change added or gone, missing jar, bad jar names, a folder, an unreadable plugin, an unlistable plugins folder, a broken link).
+- **Children-may-play servers allowed:** service "on a server where children may play".
+- **Recorded, and the token never in the record:** service "the record" (grant, pass, slots, end; made and ended by the owner; standing told apart). Core "record fields and old lines" (old lines read, the old shape written when empty, unknown newer values survive a trim).
+- **Memory only, so quitting ends it:** core and service "kept in memory only" (not Codable, a new service starts empty, no pass file in any folder).
+- **Wake and notices:** UI "wake lapses the pass" and "the app announces each pass notice", both reads of the app's source.
+- **Plain words:** UI "lengths and the end line", "context lines", "menu bar data" and "wording is plain".
+
+Guard removal: each of these 14 guards was removed alone, the checks rerun and the source put back. Each made a named check fail.
+
+1. Server match: "a start on another server asks, using no slot".
+2. `covers` in the pass branch: "<action> never rides the pass".
+3. Jar print compared: the server jar, plugin jar, waiting change and unreadable jar checks.
+4. Someone online asks: "with someone online it asks, and lapses, using no slot".
+5. Unsure refuses: "when that can't be told it's refused without asking".
+6. Recheck after the online check: "it asks as usual".
+7. Slot spent before the record: "a start on A goes ahead without asking and uses one slot".
+8. Cap ends the pass: "the last slot goes ahead and ends the pass".
+9. Revoke ends the pass: "Revoke Today's Allows ends it".
+10. Make, access off: "with session access off".
+11. Make, server known: "for a server GilaMonster doesn't have".
+12. Make, record fails closed: "a record that can't be written fails closed".
+13. Server gone: "a server taken out of GilaMonster ends it".
+14. Turn Off ends the pass: "Turn Off ends it".
+
+Five guards are layered. Removing one alone fails no check, because a second layer holds:
+
+1. A console command asks first: `AwayPass.covers` refuses it too.
+2. Lapse before the jar read: the lapse after the read catches it.
+3. Re-verify before spending: there's no await between the two, so nothing can change.
+4. Refusing a second pass: the duplicate check after the jar read refuses it.
+5. Refusing the Lab or a test copy: `AwayPass.make` refuses it.
+
+Gaps skipped:
+
+- The window, Settings group and menu by hand. The checks have no way to drive SwiftUI; the words and menu data are checked from `AwayPassWords`, and the window was drawn by the debug snapshot in light and dark and read by eye.
+- Real time passing. Both clocks are stand-ins, which covers more cases than waiting would.
+- A real stop on a running server under a pass. The made-up servers never launch Java. The stop path is the one every session stop uses, and its wait for another tool's copy is covered by `--backup-pause`; it wasn't checked again under a pass.
+- A real quit and relaunch. A pass can't be encoded, and a new service starts with none, which is what a relaunch gives.
+
+Gaps still open:
+
+- A real Paper lane: make a pass on a throwaway server and run a start, a stop and a restart through it. Needs the test-server lock.
+- The owner checklist in `docs/away-pass-owner-checklist.md`: keyboard only, VoiceOver, real notices, the menu bar, a real 5-minute pass, quit, and sleep and wake.
+- The default set and `--connections` weren't run locally against this work (the disk was short), so CI is their first full run.
+
 ## 2026-12-06: third review round for console tiers (K1024, PR 61)
 
 - Promises added or changed: a dotted key, an indented document, a byte order mark or YAML 1.1 line break anywhere, and any tab or other non-ASCII text outside a comment line make `commands.yml` unreadable; Turn Off names the real reason it couldn't save (missing key or write error), leaves anything but a plain file alone, and removes nothing in the Advisor trial.
