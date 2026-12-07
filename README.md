@@ -447,7 +447,9 @@ password:
   desktop sharing app, where Touch ID doesn't. macOS checks it, the field is cleared straight away, and GilaMonster
   never keeps, logs or shows it. A wrong password, an empty one, or a check macOS can't make means no pass. After 5
   wrong tries in a row it stops checking for a minute, then twice as long each time, up to 15 minutes, until the right
-  one is typed. A checked password is good for one try at making a pass, within a minute.
+  one is typed. A checked password is good for one try at making a pass, within a minute. A typed password that hasn't
+  been sent is cleared when GilaMonster goes to the background, the screen locks or sleeps, or nobody types for a
+  minute.
 
 One pass runs at a time. It's never offered for the Lab or a test copy, and it's refused when session access is off,
 when the server jar, a plugin jar, a jar in `plugins/update` or a staged file can't be read, or when the record of
@@ -502,9 +504,14 @@ Limits:
   there.
 - The print is read again after the online check, just before the action is counted. Reading takes a moment, so a jar
   changed after it was read and before the action goes ahead is caught only on the next action.
-- The password stops a program that can only press buttons. One that can read your keystrokes before the password
-  field is focused, or that already knows your password, isn't stopped by it. The wrong-try lockout lives in memory, so
-  quitting GilaMonster starts it over; macOS's own lockout for your account still applies.
+- The password stops a program that can only press buttons or reach the window. It doesn't stop code running inside
+  GilaMonster (injected into the app) or a changed copy of the app, which could skip the window and the check. One
+  that can read your keystrokes before the password field is focused, or that already knows your password, isn't
+  stopped either.
+- The wrong-try lockout lives in memory, so quitting and reopening GilaMonster starts it over.
+- Each guess is a real check against your macOS account, the same as at the login window. A password policy on the
+  Mac, or one set by an organisation that manages it, could lock your account after too many wrong tries.
+- If macOS takes more than 30 seconds to check, no pass is made and the try isn't counted as wrong.
 
 **Tested:** making a pass and each refusal, the cap, every way it ends, both clocks and a clock set back, each kind of
 jar change (an update jar and a staged file overwritten in place included), a jar swapped in during the online check,

@@ -5,8 +5,8 @@ import SwiftUI
 /// The window where the owner makes an away pass (K1024 slice 2). It opens only from the owner's click, in the menu
 /// bar or Settings, and nothing else calls `show`. The pass itself is made by `SessionAccessService.makeAwayPass`,
 /// which checks everything again at the moment of the click; this window only gathers the choices and shows what the
-/// service said. Make Pass first has macOS check the owner's Mac password (K1115), so another program that can press
-/// buttons for the owner still can't make a pass.
+/// service said. Make Pass first has macOS check the owner's Mac password (K1115), so a program that can only press
+/// buttons or reach this window can't make a pass. Code running inside the app, or a changed copy of it, isn't stopped.
 @MainActor final class AwayPassWindow {
     static let shared = AwayPassWindow()
     private var window: NSWindow?
@@ -52,9 +52,12 @@ struct AwayPassForm: View {
     @State private var error: String?
     @State private var making = false
     @State private var stage = ""
-    /// The Mac password, only until it's checked. Cleared as soon as Make Pass takes it, and when the window closes,
-    /// since each opening builds a new form.
+    /// The Mac password, only until it's checked. Cleared as soon as Make Pass takes it, when the window closes, when
+    /// the app goes to the background, when the screen locks or sleeps, and after a minute without typing.
     @State private var password = ""
+    @State private var lastTyped: Date?
+    @State private var idleClear: Task<Void, Never>?
+    @State private var clearedNote: String?
     @State private var spoken: Task<Void, Never>?
     @FocusState private var pickerFocused: Bool
     @FocusState private var passwordFocused: Bool
@@ -120,7 +123,11 @@ struct AwayPassForm: View {
             serverID = offered.first?.id
             pickerFocused = true
         }
-        .onDisappear { password = "" }
+        .onDisappear { clearPassword() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in clearPassword() }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: OwnerPasswordField.screenLocked)) { _ in clearPassword() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in clearPassword() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidResignActiveNotification)) { _ in clearPassword() }
     }
 
     /// Why Make Pass is greyed out, said as its hint. The end isn't checked here: it's checked at the click.
@@ -216,7 +223,34 @@ struct AwayPassForm: View {
                 .disabled(making)
                 .accessibilityLabel(OwnerPasswordWords.label)
                 .accessibilityHint(OwnerPasswordWords.hint)
-                .onChange(of: password) { if !password.isEmpty { error = nil } }
+                .onChange(of: password) { typedChanged() }
+            if let clearedNote {
+                Text(clearedNote).type(.body).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// Empties the field and stops the idle timer. Used for every clear except Make Pass taking the password.
+    private func clearPassword() {
+        idleClear?.cancel()
+        idleClear = nil
+        lastTyped = nil
+        password = ""
+    }
+
+    /// Each keystroke restarts the minute. If it runs out with something typed, the field is cleared and the owner told.
+    private func typedChanged() {
+        idleClear?.cancel()
+        guard !password.isEmpty else { lastTyped = nil; return }
+        error = nil
+        clearedNote = nil
+        lastTyped = Date()
+        idleClear = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(OwnerPasswordField.idle))
+            guard !Task.isCancelled, OwnerPasswordField.idleExpired(lastTyped: lastTyped, now: Date()) else { return }
+            clearPassword()
+            clearedNote = OwnerPasswordWords.clearedIdle
+            Announcer.say(OwnerPasswordWords.clearedIdle, force: true)
         }
     }
 
@@ -261,6 +295,7 @@ struct AwayPassForm: View {
         stage = OwnerPasswordWords.checking
         let (end, most, typed) = (ends, cap, password)
         password = ""
+        idleClear?.cancel()
         Task { @MainActor in
             defer { making = false }
             let proof: OwnerPassProof

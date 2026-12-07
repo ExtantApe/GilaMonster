@@ -24,6 +24,9 @@ P5. Type a wrong password 5 times. The fifth says too many wrong passwords and t
     Each wrong try here also counts toward macOS's own limit for your account, so stop after 5.
 P6. From another Mac, connect with your remote desktop sharing app and repeat P2 and P3 over it. The field takes your
     typing, a wrong password is refused, and the right one makes the pass. End it.
+P7. Type a password but don't press Return. Click another app: the field is empty when you come back. Type again, lock
+    the screen and unlock it: empty again. Type again and wait a minute without typing: the field empties and says it
+    was cleared, and VoiceOver reads that line.
 
 ## Make a pass by keyboard only
 

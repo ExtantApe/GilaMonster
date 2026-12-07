@@ -807,6 +807,8 @@ public final class SessionAccessService {
     @ObservationIgnored var passwordVerifier: any OwnerPasswordVerifier = MacAccountPasswordVerifier()
     /// Wrong tries, the lockout and the one live proof, in memory only. Never holds the password.
     @ObservationIgnored var passwordGate = OwnerPasswordGate()
+    /// How long macOS gets to check the password. Checks shorten it.
+    @ObservationIgnored var passwordCheckTimeout: TimeInterval = OwnerPasswordGate.checkTimeout
 
     public init() {}
 

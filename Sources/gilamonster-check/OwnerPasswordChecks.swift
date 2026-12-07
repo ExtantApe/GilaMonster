@@ -189,6 +189,37 @@ final class StandInPassword: OwnerPasswordVerifier, @unchecked Sendable {
     _ = await make(firstResult.proof)
     service.endAwayPass(.revoked)
 
+    section("Away pass password: a check macOS doesn't answer fails closed")
+    check(service.passwordCheckTimeout == 30 && OwnerPasswordGate.checkTimeout == 30, "macOS gets 30 seconds to check")
+    let hung = DispatchSemaphore(value: 0)
+    verifier.holdChecks(hung)
+    service.passwordCheckTimeout = 0.2
+    let wrongBefore = service.passwordGate.wrongInARow
+    t = await typed(StandInPassword.right)
+    check(t.proof == nil && t.why == OwnerPasswordWords.timedOut, "a check that hangs past the limit is refused, with no proof")
+    check(!service.passwordGate.checking, "and the check is no longer marked running, so the next one can start")
+    equal(service.passwordGate.wrongInARow, wrongBefore, "a timeout doesn't count as a wrong try")
+    check(service.passwordGate.proof == nil, "and leaves no proof")
+    verifier.holdChecks(nil)
+    hung.signal()
+    try? await Task.sleep(for: .milliseconds(100))
+    check(service.passwordGate.proof == nil, "the hung check answering late still makes no proof")
+    let lateRefusal = await make(nil)
+    check(lateRefusal != nil && service.awayPass == nil, "so no pass can be made from it")
+    service.passwordCheckTimeout = 30
+    t = await typed(StandInPassword.right)
+    check(t.proof != nil, "a check that answers in time still works after a timeout")
+    _ = await make(t.proof)
+    service.endAwayPass(.revoked)
+    check(OwnerPasswordWords.timedOut.contains("No pass was made") || OwnerPasswordWords.timedOut.contains("no pass was made"), "the timeout says no pass was made")
+
+    section("Away pass password: the field clears when left")
+    let typedAt = Date(timeIntervalSince1970: 1_796_000_000)
+    check(!OwnerPasswordField.idleExpired(lastTyped: nil, now: typedAt), "an empty field has nothing to clear")
+    check(!OwnerPasswordField.idleExpired(lastTyped: typedAt, now: typedAt.addingTimeInterval(59)), "a password typed 59 seconds ago stays")
+    check(OwnerPasswordField.idleExpired(lastTyped: typedAt, now: typedAt.addingTimeInterval(60)), "after a minute without typing it's cleared")
+    equal(OwnerPasswordField.idle, 60, "the idle limit is a minute")
+
     section("Away pass password: never kept, logged or shown")
     let words = refusals + notices + [OwnerPasswordWords.label, OwnerPasswordWords.prompt, OwnerPasswordWords.hint, OwnerPasswordWords.needed]
     check(!words.contains { $0.contains(StandInPassword.right) || $0.contains(wrongPassword) }, "no refusal, notice or prompt line holds a password")
@@ -222,7 +253,16 @@ final class StandInPassword: OwnerPasswordVerifier, @unchecked Sendable {
     if let asked = window.range(of: "checkOwnerPassword(typed)"), let made = window.range(of: "makeAwayPass(server: server, ends: end, cap: most, proof: proof)") {
         check(asked.upperBound <= made.lowerBound, "the password is checked before the pass is asked for, with its proof")
     } else { check(false, "the window checks the password and passes the proof") }
-    check(window.contains(".onDisappear { password = \"\" }"), "closing the window clears the field")
+    check(window.contains(".onDisappear { clearPassword() }"), "closing the window clears the field")
+    check(window.contains("NSApplication.didResignActiveNotification)) { _ in clearPassword() }"), "the app going to the background clears the field")
+    check(window.contains("publisher(for: OwnerPasswordField.screenLocked)) { _ in clearPassword() }")
+          && window.contains("NSWorkspace.screensDidSleepNotification)) { _ in clearPassword() }")
+          && window.contains("NSWorkspace.sessionDidResignActiveNotification)) { _ in clearPassword() }"), "the screen locking or sleeping, or a user switch, clears the field")
+    check(window.contains(".onChange(of: password) { typedChanged() }") && window.contains("Task.sleep(for: .seconds(OwnerPasswordField.idle))")
+          && window.contains("OwnerPasswordField.idleExpired(lastTyped: lastTyped, now: Date())"), "each keystroke restarts the idle minute, and it clears the field when it runs out")
+    if let clear = window.range(of: "private func clearPassword() {") {
+        check(window[clear.upperBound...].prefix(160).contains("password = \"\""), "clearing empties the field")
+    } else { check(false, "the window has one clear helper") }
     check(window.contains("fail(refusal.message, refocusPassword: true)") && window.contains("Announcer.say(AwayPassWords.error(message)"),
           "a refused password is shown, announced for VoiceOver and puts the focus back in the field")
     let files = (try? FileManager.default.contentsOfDirectory(at: app, includingPropertiesForKeys: nil)) ?? []
@@ -243,7 +283,9 @@ final class StandInPassword: OwnerPasswordVerifier, @unchecked Sendable {
     section("Away pass password: the words are plain")
     let all = [OwnerPasswordWords.label, OwnerPasswordWords.prompt, OwnerPasswordWords.hint, OwnerPasswordWords.needed, OwnerPasswordWords.checking,
                OwnerPasswordWords.empty, OwnerPasswordWords.wrong, OwnerPasswordWords.unavailable, OwnerPasswordWords.busy, OwnerPasswordWords.noProof,
-               OwnerPasswordWords.locked(for: 1), OwnerPasswordWords.locked(for: 899)]
+               OwnerPasswordWords.timedOut, OwnerPasswordWords.clearedIdle, OwnerPasswordWords.locked(for: 1), OwnerPasswordWords.locked(for: 899)]
+    check(OwnerPasswordWords.prompt.contains("only press buttons or reach this window") && OwnerPasswordWords.prompt.contains("doesn't stop code running inside GilaMonster"),
+          "the prompt says what the password stops and what it doesn't")
     check(all.allSatisfy { !$0.contains("\u{2014}") && !$0.contains("\u{2013}") && !$0.lowercased().contains("not just") }, "no em or en dashes and no stock phrases")
     check([OwnerPasswordWords.empty, OwnerPasswordWords.wrong, OwnerPasswordWords.unavailable, OwnerPasswordWords.noProof, OwnerPasswordWords.locked(for: 60)]
             .allSatisfy { $0.contains("no pass was made") || $0.contains("No pass was made") }, "every refusal says no pass was made")

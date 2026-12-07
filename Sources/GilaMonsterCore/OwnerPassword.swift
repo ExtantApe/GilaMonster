@@ -4,6 +4,8 @@ import OpenDirectory
 // The owner's Mac password before an away pass is made (K1115; owner, 2026-12-06). Another program running as the
 // same Mac user, with Accessibility permission, can press Make Pass for the owner. It can't type a password it doesn't
 // know, so the pass now needs one. Touch ID was ruled out because it doesn't work over a remote desktop sharing app.
+// This stops a program that can only press buttons or reach the window. Code running inside GilaMonster itself, or a
+// changed copy of the app, could skip the window and the check, so it isn't stopped by this.
 //
 // The password is handed to macOS to check and then let go. It's never stored on the service, written to the record,
 // a notice, a log line or an error, and the window clears its field as soon as the check returns. Swift strings can't
@@ -65,6 +67,8 @@ struct OwnerPasswordGate {
     static let longestLockout: TimeInterval = 15 * 60
     /// How long a proof is good for after the password is checked.
     static let proofLife: TimeInterval = 60
+    /// How long macOS gets to check a password. Past it the check reads as unavailable: no pass, and no wrong try.
+    static let checkTimeout: TimeInterval = 30
 
     var wrongInARow = 0
     var lockouts = 0
@@ -116,7 +120,7 @@ struct OwnerPasswordGate {
 /// The password prompt's words, kept apart from the view so the checks read every line.
 public enum OwnerPasswordWords {
     public static let label = "Your Mac password"
-    public static let prompt = "Type the password you use to log in to this Mac. GilaMonster asks for it each time a pass is made, so no other program can make one for you. macOS checks it, and GilaMonster never keeps it."
+    public static let prompt = "Type the password you use to log in to this Mac. GilaMonster asks for it each time a pass is made, so a program that can only press buttons or reach this window can't make one for you. It doesn't stop code running inside GilaMonster or a changed copy of the app. macOS checks it, and GilaMonster never keeps it."
     public static let hint = "Needed to make the pass. macOS checks it, and it isn't kept."
     public static let needed = "Type your Mac password first."
     public static let checking = "Checking your password…"
@@ -124,6 +128,9 @@ public enum OwnerPasswordWords {
     public static let wrong = "That isn't the password for this Mac account. No pass was made."
     public static let unavailable = "GilaMonster couldn't check your Mac password, so no pass was made. Try again in a moment."
     public static let busy = "Your password is already being checked."
+    public static let timedOut = "macOS took too long to check your Mac password, so no pass was made. Try again in a moment."
+    /// Said when the field is cleared because nobody typed for a while.
+    public static let clearedIdle = "Your Mac password was cleared after a minute without typing. Type it again to make the pass."
     public static let noProof = "Your Mac password wasn't checked for this pass, so no pass was made. Type it and press Make Pass again."
 
     /// "Too many wrong passwords. Try again in 2 minutes." Minutes are rounded up, so it never says too soon.
@@ -144,9 +151,9 @@ extension SessionAccessService {
         // A new check takes away any proof not yet used.
         passwordGate.proof = nil
         passwordGate.checking = true
-        let verifier = passwordVerifier
-        let result = await Task.detached(priority: .userInitiated) { verifier.check(password) }.value
+        let result = await Self.checkWithin(passwordCheckTimeout, passwordVerifier, password)
         passwordGate.checking = false
+        guard let result else { throw AwayPassRefusal(OwnerPasswordWords.timedOut) }
         switch result {
         case .correct:
             return passwordGate.correct(tick: tick())
@@ -156,5 +163,42 @@ extension SessionAccessService {
         case .unavailable:
             throw AwayPassRefusal(OwnerPasswordWords.unavailable)
         }
+    }
+
+    /// Runs the blocking check off the main thread and gives up after `seconds`, returning nil. A check that answers
+    /// after that is thrown away, so a late correct answer never makes a proof. The hung check's thread is left to
+    /// finish on its own, since macOS's call can't be cancelled.
+    nonisolated static func checkWithin(_ seconds: TimeInterval, _ verifier: any OwnerPasswordVerifier,
+                                        _ password: String) async -> OwnerPasswordResult? {
+        let once = AnswerOnce()
+        return await withCheckedContinuation { (answer: CheckedContinuation<OwnerPasswordResult?, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = verifier.check(password)
+                if once.claim() { answer.resume(returning: result) }
+            }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + max(0, seconds)) {
+                if once.claim() { answer.resume(returning: nil) }
+            }
+        }
+    }
+}
+
+/// Lets only the first of the check and the time limit answer.
+private final class AnswerOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taken = false
+    func claim() -> Bool { lock.withLock { if taken { return false }; taken = true; return true } }
+}
+
+/// When the window clears a typed password it hasn't sent: the app goes to the background, the screen locks or
+/// sleeps, or nobody types for `idle` seconds.
+public enum OwnerPasswordField {
+    public static let idle: TimeInterval = 60
+    /// Posted on the distributed notification center when the screen locks.
+    public static let screenLocked = Notification.Name("com.apple.screenIsLocked")
+    /// True when a typed password has sat for `idle` seconds since the last keystroke.
+    public static func idleExpired(lastTyped: Date?, now: Date) -> Bool {
+        guard let lastTyped else { return false }
+        return now.timeIntervalSince(lastTyped) >= idle
     }
 }
