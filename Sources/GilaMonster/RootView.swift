@@ -270,13 +270,17 @@ struct ServerWindow: View {
             if case let .external(pid) = server.state {
                 Callout(tone: .warning, title: OutsideCopy.bannerTitle, detail: OutsideCopy.bannerDetail(server.outsideCopy, pid: pid)) {
                     // A process GilaMonster didn't start is only signalled after the owner's yes in the question below.
-                    Button("Stop It…") { stoppingOutside = pid }.buttonStyle(.themed)
-                        .accessibilityLabel("Stop the copy running outside GilaMonster")
-                        .accessibilityHint("Asks first. Nothing is stopped until you confirm.")
+                    // Several copies in the folder, or unsure, offer no stop: the banner says why (security review M4).
+                    if OutsideCopy.canOfferStop(server.outsideCopy) {
+                        Button("Stop It…") { stoppingOutside = pid }.buttonStyle(.themed)
+                            .accessibilityLabel("Stop the copy running outside GilaMonster")
+                            .accessibilityHint("Asks first. Nothing is stopped until you confirm.")
+                    }
                 }
                 .confirmationDialog(OutsideCopy.stopQuestion(server: server.displayName).title, isPresented: stopOutsideShown) {
                     Button(OutsideCopy.stopQuestion(server: server.displayName).button, role: .destructive) {
                         guard case .external(let now) = server.state, now == stoppingOutside else { return }
+                        // stopExternalServer looks at the process again straight before the signal (review M2).
                         Task { await server.stopExternalServer(by: .button("Stop It, for a server running outside GilaMonster")) }
                     }
                     Button("Keep It Running", role: .cancel) {}

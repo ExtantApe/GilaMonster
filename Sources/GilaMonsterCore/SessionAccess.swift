@@ -1131,6 +1131,10 @@ public final class SessionAccessService {
             out["runningOutside"] = true
             out["outsidePid"] = Int(pid)
             out["outsideNote"] = how + " GilaMonster won't start a second copy. Stopping it asks the owner."
+        case let .several(pids, how):
+            out["runningOutside"] = true
+            out["outsidePids"] = pids.map(Int.init)
+            out["outsideNote"] = how + " GilaMonster won't start a second copy, and won't stop one while it can't tell which is the server."
         case .portHeld, .unsure:
             if let words = OutsideCopy.refusal(server.outsideCopy, server: server.profile.name) { out["startRefused"] = "\(words.title). \(words.detail)" }
         }

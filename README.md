@@ -387,7 +387,8 @@ A server running outside GilaMonster (see Good to know) can't be started or rest
 `runningOutside` with its process number. A session can ask to stop it, and that always asks you, with the words "Stop
 the outside copy of" first. Standing permission, an away pass and Allow for today never cover it. Your yes stops only
 the process you were asked about; if a different one is running by the time you answer, the stop is refused.
-Status reads what GilaMonster last saw, at most 5 seconds old.
+If several copies run in the folder and GilaMonster can't tell which is the server, status lists them under
+`outsidePids` and a stop is refused without asking you. Status reads what GilaMonster last saw, at most 5 seconds old.
 Nothing that asks runs while a backup is being written, and anything that can't happen anyway (stopping a stopped
 server, publishing a recipe with no build) is refused before you're bothered.
 
@@ -642,14 +643,20 @@ builds (`--dmg`) and CI builds always stay ad hoc.
   GilaMonster offers to download Eclipse Temurin into its own folder, leaving your system's Java alone.
 - **A copy running outside GilaMonster is shown, and a second one isn't started.** A server can end up running without
   GilaMonster, say when Paper's own restart script brings it back after a freeze, or when you start it in Terminal.
-  Every 5 seconds, and again on each Start, GilaMonster looks for a Java program running in the server's folder, and
-  checks the game port and, when it's on, the remote console port. If it finds one, the server shows as **Running
-  outside GilaMonster** with a banner naming the process, and Start is refused in plain words. If it can't tell (the
-  list of programs can't be read, one of your Java programs hides its folder, or a port can't be checked), Start is
-  refused too. It only reads: nothing is stopped unless you say so. **Stop It…** on the banner asks first, then sends
-  the shutdown signal Paper saves its worlds on and waits up to a minute. A script that restarts the server may bring
-  it back, and the banner will show that. Its console isn't available here. Another Mac user's Java can't be looked
-  into, so it's only caught by the port it holds.
+  Every 5 seconds GilaMonster looks for a Java program running in the server's folder. On each Start it looks again,
+  and also checks the game port and, when it's on, the remote console port. If it finds one, the server shows as
+  **Running outside GilaMonster** with a banner naming the process, and Start is refused in plain words. If several
+  Java programs run in the folder, the one running the server's jar counts; if that still doesn't settle it, the
+  banner names them all and offers no stop. If it can't tell (the list of programs can't be read, one of your
+  programs hides what it is or which folder it runs in, or a port can't be checked), Start is refused too, and the
+  message names any process it couldn't read so you can end it and try again. Looking only reads. **Stop It…** on the
+  banner asks first. Straight before the signal, GilaMonster checks that the process number still belongs to the
+  same Java program in the same folder, started at the same moment; if not, nothing is sent. Then it sends the
+  shutdown signal Paper saves its worlds on and waits up to a minute. A script that restarts the server may bring it
+  back, and the banner will show that. Its console isn't available here. **Quitting GilaMonster leaves it alone**:
+  the Quit question says it keeps running, and a shutdown or log out doesn't stop it either. Only a server
+  GilaMonster itself started and left running, named in its own pid file, is stopped on quit. Another Mac user's
+  programs can't be looked into, so their copy is only caught by the port it holds.
 - **Scheduled backups and restarts only happen while the app is open.** Closing the window is fine: it stays
   in the menu bar. Quitting stops your servers cleanly first, after asking.
 - **Premium SpigotMC plugins** can't be downloaded automatically, so GilaMonster can only tell you an update exists.

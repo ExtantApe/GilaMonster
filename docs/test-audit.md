@@ -32,6 +32,20 @@ Promises, and the checks that prove them:
 
 Gaps skipped, with why: a real Paper server relaunched by its own script (needs the test-server lock and a crash; the stand-in covers the logic); another user's process (needs a second account); the banner and question by eye and with VoiceOver (owner check); the race with GilaMonster's own 10 second restart after a crash, where a relaunch hasn't started Java yet (the 5 second tick and the recheck on Start narrow it, no check proves it closed).
 
+### Security review of PR 65 (same day)
+
+Findings and the checks that now prove them (`--outside-copy`, 118 checks):
+
+- **H1, quit signalled outside copies:** a copy with no pid file isn't a left-over, `ServerController.leftOvers` (the list every quit path stops) leaves it out and `outsideCopies` lists it, running that list's stops leaves the real `sleep` running with no stop record, and the Quit wording never names it in the title or button and says it keeps running. A pid file naming the process makes it a left-over, as before; one written before the process started doesn't. Source checks: the app's `leftOver` is that list and its one outside stop on quit runs over it.
+- **M2, no fresh check before the kill:** a reused number (a later start time) and a moved folder each signal nothing; a change during the wait for another tool's copy (a real zsh lock holder, then Stop Anyway) signals nothing and keeps no hold; the hold kept after a stop ends once the process isn't the same. The app's Stop It goes through the same call (source check).
+- **M3, unsure didn't say which or how:** the unsure words name the process numbers and say to end them and try again, in the find result and the refused start.
+- **M4, several copies:** the one running the server's jar is chosen and the others named; two of the same jar, or none matching, are several; several offers no stop, the banner says why, status lists `outsidePids`, a session stop is refused naming them without asking, and the controller signals nothing.
+- **L5, unreadable program skipped; port can't-tell:** an unreadable program of ours is unsure and another user's isn't counted; a real zombie reads as gone (observed: zombies were this Mac's only unreadable programs); a port that can't be checked refuses Start; a real loopback listener reads as held. A socket() failure itself isn't forced (it would need the check to exhaust its own file descriptors); `portState` returns nil for it by reading. A process of ours caught exiting or starting another program reads as unreadable for a moment; the default set hit this 11 times (Start refused as unsure). Each hidden process is read once more after 100 ms, and only one still hidden makes the answer unsure. The stand-in's process 4402 stays hidden on the second read and is still unsure.
+- **L6, jar name unfiltered:** control, line-break and bidi characters are taken out, a look-alike isn't called this server's jar, a 500-character name is cut, and the refusal and banner built from it are clean.
+- **L7, binding ports every tick:** fixed. A counting stand-in shows the 5 second look binds no port and Start's checks look at both.
+
+Gaps skipped: a real quit, shutdown or log out with an outside copy running (the selection and wording are checked in core, and the app's call site by source); the banner by eye and with VoiceOver (owner check).
+
 ## 2026-12-06: the Mac password before an away pass (K1115)
 
 Owner, 2026-12-06: making an away pass asks for the Mac account password, since another program running as the same user with Accessibility permission could press Make Pass. A typed password works over a remote desktop sharing app, which Touch ID doesn't. This answers review finding 3 (synthetic UI press).

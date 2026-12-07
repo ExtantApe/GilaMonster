@@ -503,6 +503,9 @@ extension SessionAccessService {
                 return refuse("\(server.profile.name) is \(server.state.inSentence), so it can't be started.")
             case .restart where outsidePID == nil && { if case .external = server.state { true } else { false } }():
                 return refuse("\(server.profile.name) is running outside GilaMonster, so it can't be restarted from here. Ask to stop it (the owner is asked), then to start it.")
+            case .stop where outsidePID != nil && OutsideCopy.stopRefusal(server.outsideCopy, server: server.profile.name) != nil:
+                // Several copies in the folder, or unsure: nobody is asked about a guess (security review M4).
+                return refuse(OutsideCopy.stopRefusal(server.outsideCopy, server: server.profile.name)!)
             case .stop where server.state != .running && outsidePID == nil, .restart where server.state != .running:
                 return refuse("\(server.profile.name) isn't running under GilaMonster (it's \(server.state.inSentence)).")
             case .publish where ResourcePacks.history(recipe).isEmpty: return refuse("\(recipe) has no build yet. Build it first.")
@@ -590,7 +593,7 @@ extension SessionAccessService {
             // The same outside copy, still in this folder: a yes is for the process the owner was asked about.
             if let pid = outsidePID {
                 await server.detectExternalServer()
-                guard server.state == .external(pid: pid) else {
+                guard server.state == .external(pid: pid), OutsideCopy.canOfferStop(server.outsideCopy) else {
                     return refuse("\(server.profile.name) changed while waiting (it's \(server.state.inSentence) now), so nothing was stopped.")
                 }
             }
@@ -746,8 +749,10 @@ extension SessionAccessService {
             case .stop:
                 let server = server!
                 if let pid = outsidePID {
-                    server.appendWrapper("A session (\(caller)) stopped the copy running outside GilaMonster (process \(pid)), with the owner's yes.", level: .info)
-                    await server.stopExternalServer(by: .session(caller: caller))
+                    server.appendWrapper("A session (\(caller)) asked to stop the copy running outside GilaMonster (process \(pid)), with the owner's yes.", level: .info)
+                    guard await server.stopExternalServer(by: .session(caller: caller)) else {
+                        return refuse("GilaMonster didn't signal process \(pid): it was no longer the copy of \(server.profile.name) the owner was asked about, or the stop was called off. Nothing was stopped.")
+                    }
                     return done(Self.stopReply(server))
                 }
                 server.appendWrapper("A session (\(caller)) stopped the server.", level: .info)

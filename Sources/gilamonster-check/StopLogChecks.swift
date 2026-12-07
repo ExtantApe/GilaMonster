@@ -97,7 +97,7 @@ import Foundation
     func source(_ folder: URL, _ name: String) -> String { (try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)) ?? "" }
     let controller = source(core, "ServerController.swift")
     check(controller.contains("public func stop(by source: StopSource) {") && controller.contains("public func forceStop(by source: StopSource) {")
-          && controller.contains("public func restart(reason: String = \"Restart\", by source: StopSource) {") && controller.contains("public func stopExternalServer(by source: StopSource) async {"),
+          && controller.contains("public func restart(reason: String = \"Restart\", by source: StopSource) {") && controller.contains("public func stopExternalServer(by source: StopSource) async -> Bool {"),
           "stop, force stop, restart and stopping a left-over server can't be called without a source")
     check(controller.contains("if ConsoleTiers.root(text) == \"stop\" {\n            noteStopAsked(source)"), "stop typed in the console is noted before it's sent")
     check(controller.contains("ask: stopAsk,\n                                     ownShutdown: sawShutdown, crashInLog: sawCrash, note: stopNote)"), "every exit is written with what asked, or as from outside")
