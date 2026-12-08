@@ -224,7 +224,6 @@ final class AppModel {
             Task { await server.start() }
         }
         // Its own switch, off until someone turns it on.
-        servers.forEach { $0.tidySignInLog() }
         for server in servers where server.linksPageSettings.on && !server.isLab {
             do { try server.startLinksPage() } catch { server.linksPageError = error.localizedDescription }
         }

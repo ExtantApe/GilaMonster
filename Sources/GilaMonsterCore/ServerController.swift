@@ -25,7 +25,6 @@ public final class ServerController: Identifiable {
     /// Only tests turn this on, because bots can't join an online-mode server.
     @ObservationIgnored var accessAllowsOffline = false
     /// The plugin links page, when it's being served. Sessions live here and nowhere else.
-    @ObservationIgnored var linksTidying: Task<Void, Never>?
     public internal(set) var linksWeb: LinksWeb?
     public internal(set) var linksListener: LinksListener?
     public var linksPageError: String?

@@ -36,7 +36,7 @@ import Foundation
         ("GilaMonsterCore/ServerController+Deep.swift", "public func startTrial(", "a test copy"),
         ("GilaMonsterCore/Lab.swift", "private func perform(", "a Lab run"),
         ("GilaMonsterCore/Lab.swift", "public func removeLeftover() async {", "clearing a left-over lab at launch"),
-        ("GilaMonsterCore/LinksWeb.swift", "public func startLinksPage() throws {", "the links page and its hourly tidy"),
+        ("GilaMonsterCore/LinksWeb.swift", "public func startLinksPage() throws {", "the links page"),
         ("GilaMonsterCore/PackHosting.swift", "public func startPackHostIfWanted() {", "the pack host"),
         ("GilaMonster/AppModel.swift", "func lookForAppUpdate() async {", "the look for a new GilaMonster, which reaches GitHub"),
         ("GilaMonster/AdvisorPage.swift", "func watch(_ model: AppModel) {", "the Advisor's ten-minute watch"),
@@ -64,8 +64,6 @@ import Foundation
     // just above it, or be named here with the reason it's safe.
     let exempt: [String: String] = [
         "GilaMonster/AllowlistPage.swift": "re-reads the server's in-memory lists every five seconds while that page is open, to redraw; it starts nothing",
-        "GilaMonster/LinksPage.swift": "re-reads the sign-in list every fifteen seconds while that page is open, to redraw; it starts nothing",
-        "GilaMonsterCore/LinksWeb.swift": "the hourly tidy, begun only by startLinksPage, which asks the gate (listed above)",
         "GilaMonsterCore/SessionActions.swift": "the time-out on a session-access question, which only exists once one has been asked; it starts nothing",
         "GilaMonster/QuitDuringBackup.swift": "counts down the quit question, which only a quit during a backup opens; it reads a clock and starts nothing",
         "GilaMonsterCore/ServerController+SavePauseLock.swift": "the save-on recheck after a pause GilaMonster began, a stop's wait for another tool's copy, and a left-over server's stop hold kept until its Java exits, each begun only by a copy or a stop that was asked (K943); they start nothing on their own",

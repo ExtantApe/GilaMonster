@@ -167,7 +167,7 @@ public enum Overflow {
     /// The limits each list uses, in one place (from Brand's review, 2026-11-23).
     public enum Limit {
         public static let allowlistSearchFrom = 12, allowlistShown = 25
-        public static let turnedAway = 5, warnings = 3, profiles = 6, changesPerGroup = 8, recentSignIns = 10
+        public static let turnedAway = 5, warnings = 3, profiles = 6, changesPerGroup = 8
         public static let worldsFilterFrom = 10
     }
 }

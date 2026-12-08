@@ -852,7 +852,7 @@ extension Result {
     chmod(sessions.path, 0o700)
     let uuid = "00000000-0000-4000-8000-0000000000aa"
     let now = Date()
-    func sha(_ s: String) -> String { LinksWeb.hash(s) }
+    func sha(_ s: String) -> String { sha256Hex(s) }
     @discardableResult func plant(_ cookie: String, _ json: String, mode: mode_t = 0o600) -> URL {
         let url = sessions.appendingPathComponent("\(sha(cookie)).json")
         try? Data(json.utf8).write(to: url)
@@ -866,13 +866,16 @@ extension Result {
     }
     func read(_ cookie: String) -> WelcomeWagonSessions.Session? { WelcomeWagonSessions.read(plugins: paths.plugins, cookieValue: cookie, now: now) }
 
-    let good = LinksWeb.randomSecret()
+    let good = madeUpSessionCookie()
     plant(good, body())
     check(read(good).map { $0.uuid == uuid && $0.name == "MadeUp" } ?? false, "a session file is read by the hash of the cookie as sent, with unknown keys ignored")
     let cases: [(String, String, mode_t)] = [
         ("no since", body(since: nil), 0o600),
         ("expiry before sign-in", body(expires: now.addingTimeInterval(60), since: now.addingTimeInterval(120)), 0o600),
         ("more than 30 days from sign-in", body(expires: now.addingTimeInterval(3600), since: now.addingTimeInterval(-31 * 86400)), 0o600),
+        // Both still in the future and within a minute of now, so only the expiry rule can refuse it.
+        ("expiry the same second as sign-in", body(expires: now.addingTimeInterval(30), since: now.addingTimeInterval(30)), 0o600),
+        ("one second past 30 days from sign-in", body(expires: now.addingTimeInterval(-86400 + 30 * 86400 + 1), since: now.addingTimeInterval(-86400)), 0o600),
         ("run out", body(expires: now.addingTimeInterval(-1)), 0o600),
         ("signed in in the future", body(expires: now.addingTimeInterval(7200), since: now.addingTimeInterval(3600)), 0o600),
         ("a uuid in capitals", body(uuid: uuid.uppercased()), 0o600),
@@ -880,17 +883,20 @@ extension Result {
         ("not JSON", "nope", 0o600),
         ("readable by others", body(), 0o644),
     ]
+    let thirty = madeUpSessionCookie()
+    plant(thirty, body(expires: now.addingTimeInterval(-86400 + 30 * 86400), since: now.addingTimeInterval(-86400)))
+    check(read(thirty) != nil, "a session of exactly 30 days from sign-in is still read")
     for (label, json, mode) in cases {
-        let cookie = LinksWeb.randomSecret()
+        let cookie = madeUpSessionCookie()
         plant(cookie, json, mode: mode)
         check(read(cookie) == nil, "no session: \(label)")
     }
     let linkTarget = folder("welcomewagon-elsewhere").appendingPathComponent("s.json")
     write(body(), linkTarget); chmod(linkTarget.path, 0o600)
-    let linked = LinksWeb.randomSecret()
+    let linked = madeUpSessionCookie()
     try? FileManager.default.createSymbolicLink(at: sessions.appendingPathComponent("\(sha(linked)).json"), withDestinationURL: linkTarget)
     check(read(linked) == nil, "no session: a link to a file elsewhere")
-    check(read(LinksWeb.randomSecret()) == nil, "no session: no file")
+    check(read(madeUpSessionCookie()) == nil, "no session: no file")
     chmod(sessions.path, 0o755)
     check(read(good) == nil, "no session: a folder others can look in")
     chmod(sessions.path, 0o700)
@@ -919,7 +925,7 @@ extension Result {
 }
 
 /// A tiny browser for WelcomeWagon's page, using curl, keeping cookies itself (they're Secure, and this is plain HTTP on 127.0.0.1).
-private final class PageClient {
+final class PageClient {
     let port: Int
     var cookies: [String: String] = [:]
     init(port: Int) { self.port = port }

@@ -11,8 +11,6 @@ struct LinksPage: View {
     @State private var error: String?
     @State private var editing: PluginLinkRow?
     @State private var pageSettings = LinksPageSettings()
-    @State private var log: [SignInEvent] = []
-    @State private var showAllSignIns = false
 
     var body: some View {
         Page(title: "Plugin Links", subtitle: "What's on this server, and where to read about each plugin.") {
@@ -42,11 +40,6 @@ struct LinksPage: View {
             await server.refreshPlugins()
             reload()
             refresh(all: false)
-            // Who's signed in changes from outside this screen.
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
-                reload()
-            }
         }
         .sheet(item: $editing) { row in
             LinkEditor(row: row, server: server) { reload() }
@@ -110,7 +103,6 @@ struct LinksPage: View {
     private func reload() {
         rows = server.pluginLinkRows
         pageSettings = server.linksPageSettings
-        log = Array(server.signInLog.suffix(8).reversed())
     }
 
     private func savePage() { server.linksPageSettings = pageSettings }
@@ -119,7 +111,7 @@ struct LinksPage: View {
 
     private var playerPageCard: some View {
         Card(title: "Page for players", systemImage: "person.badge.key") {
-            Hint("Only people on the allowlist with the welcomewagon.signin permission can sign in and see it. Tick each plugin below to share it.")
+            Hint("Players sign in on WelcomeWagon's own page, with /login in game, and this page reads that sign-in. Only people on the allowlist with the welcomewagon.signin permission can sign in. Tick each plugin below to share it.")
             if let problem = server.linksPageError { Callout(tone: .danger, title: problem) }
             if !server.hasWelcomeWagon { Callout(tone: .warning, title: "The WelcomeWagon plugin isn't installed", detail: "Without it nobody can sign in, because it's what proves who a player is.") }
             if !server.onlineModeIsOn { Callout(tone: .warning, title: "online-mode is off", detail: "A name proves nothing on this server, so sign-in refuses everyone.") }
@@ -142,31 +134,7 @@ struct LinksPage: View {
             }
             Hint("GilaMonster only listens on this Mac. Getting it to players needs HTTPS that ends on this Mac, set up in Caddy with a tunnel. See the README.")
             mapSection
-            if let web = server.linksWeb, !web.signedIn.isEmpty {
-                Text("Signed in now (\(web.signedIn.count))").type(.label(.semibold)).foregroundStyle(Theme.ink)
-                ForEach(web.signedIn) { session in
-                    HStack {
-                        Text(session.name).foregroundStyle(Theme.ink).rowName(session.name)
-                        Hint("Until \(session.expires.formatted(date: .omitted, time: .shortened))")
-                        Spacer()
-                        Button("Sign Out") {
-                            web.signOut(uuid: session.uuid)
-                            reload()
-                        }
-                        .buttonStyle(.themed)
-                        .accessibilityLabel("Sign out \(session.name)")
-                    }
-                }
-            }
-            if !log.isEmpty {
-                let cut = Overflow.slice(log, limit: Overflow.Limit.recentSignIns, expanded: showAllSignIns)
-                Text("Recent sign-ins (\(log.count))").type(.label(.semibold)).foregroundStyle(Theme.ink)
-                ForEach(cut.shown) { event in
-                    Hint("\(event.date.formatted(date: .abbreviated, time: .shortened)): \(event.name), \(event.kind.title)")
-                }
-                ShowMoreButton(hidden: cut.hidden, expanded: $showAllSignIns)
-                Hint("Keeps the account, the time and what happened, for 30 days. No addresses or browsing.")
-            }
+            Hint("To see who's signed in or sign someone out, open their sheet on the Allowlist page. Sign-ins are WelcomeWagon's, so GilaMonster keeps no list or log of them.")
         }
     }
 
