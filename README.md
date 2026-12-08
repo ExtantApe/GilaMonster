@@ -12,7 +12,9 @@ Not affiliated with Mojang or Microsoft.
 
 ## What it does
 
-- **Runs your server**: start, stop, a real console with history, CPU and memory, automatic restart after a
+- **Runs your server**: start, stop, a real console with history (paste up to 50 lines and they go one at a time,
+  half a second apart, after you've seen every line; a stop or restart line goes last, and your own next command
+  waits for the block, though a session's or GilaMonster's own command can land between two lines), CPU and memory, automatic restart after a
   crash (with a limit, so it can't loop), and keeps your Mac awake while running. Quitting asks first. When the Mac
   shuts down, restarts or logs out, it doesn't ask: it stops every server with a save and lets the Mac carry on.
   Opening GilaMonster starts nothing, even a server that was running when it quit, unless that server's **Start when

@@ -10,6 +10,8 @@ struct ConsolePage: View {
     @State private var command = ""
     @State private var history: [String] = []
     @State private var historyIndex: Int?
+    /// Text of more than one line, shown in full before it's sent (K1132, security review F1 and F2).
+    @State private var confirming: ConsoleBlock.Plan?
     @FocusState private var commandFocused: Bool
     @AppStorage(TextZoom.key, store: AppDefaults.store) private var textSize = TextZoom.standard
 
@@ -60,15 +62,34 @@ struct ConsolePage: View {
                     .focused($commandFocused)
                     .disabled(!server.state.isLive)
                     .onSubmit(send)
-                    .onKeyPress(.upArrow) { step(-1); return .handled }
-                    .onKeyPress(.downArrow) { step(1); return .handled }
+                    // History steps while the field holds one line, or a block recalled from history and left as it
+                    // was, so a freshly pasted block isn't swapped out and a recalled one doesn't trap the arrows.
+                    .onKeyPress(.upArrow) { guard canStep else { return .ignored }; step(-1); return .handled }
+                    .onKeyPress(.downArrow) { guard canStep else { return .ignored }; step(1); return .handled }
                     .accessibilityLabel("Server command")
+                    .accessibilityHint("Paste several lines to send them in order, up to \(ConsoleBlock.maxLines). You'll see every line before they go.")
+                if !server.consoleBlockLeft.isEmpty {
+                    Text("\(server.consoleBlockLeft.count) to go").type(.mono).foregroundStyle(Theme.muted)
+                        .accessibilityHidden(true)
+                    Button("Stop Sending") { server.cancelConsoleBlock() }.buttonStyle(.themed)
+                        .accessibilityHint("\(server.consoleBlockLeft.count) lines of the block are still to be sent.")
+                }
                 Button("Send", action: send).buttonStyle(.themed).disabled(command.isEmpty || !server.state.isLive)
             }
             .padding(12)
             .background(Theme.surface)
         }
         .onAppear { commandFocused = server.state.isLive }
+        .sheet(item: $confirming) { plan in
+            ConsoleBlockSheet(plan: plan, server: server.displayName) { yes in
+                confirming = nil
+                if yes { deliver(approved: plan) }
+            }
+        }
+    }
+
+    private var canStep: Bool {
+        !command.contains(where: \.isNewline) || historyIndex.map { history.indices.contains($0) && history[$0] == command } == true
     }
 
     private var visible: [ConsoleLine] {
@@ -80,7 +101,17 @@ struct ConsolePage: View {
 
     private func send() {
         guard !command.isEmpty else { return }
-        server.send(command)
+        // Text of more than one line is shown in full first; a refused one goes straight on, so the console says why.
+        if case let .success(plan) = ConsoleBlock.plan(command), plan.needsYes, server.consoleBlockLeft.isEmpty {
+            confirming = plan
+            return
+        }
+        deliver(approved: nil)
+    }
+
+    private func deliver(approved: ConsoleBlock.Plan?) {
+        // The core sends text of several lines only when it still reads as the plan the owner said yes to.
+        guard !command.isEmpty, server.sendConsole(command, approved: approved) else { return }
         if history.last != command { history.append(command) }
         if history.count > 100 { history.removeFirst() }
         command = ""
@@ -189,5 +220,51 @@ struct TextSizeButtons: View {
                 .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
         }
         .accessibilityElement(children: .contain)
+    }
+}
+
+extension ConsoleBlock.Plan: @retroactive Identifiable {
+    public var id: [String] { lines + ["\u{0}"] + afterEnd }
+}
+
+/// Every line of a block, in full, wrapping, selectable and scrolling, before any of it is sent (security review F1).
+/// Esc or Cancel keeps the text in the field. Send has no Return shortcut, so the Return that opened this can't also
+/// answer it.
+private struct ConsoleBlockSheet: View {
+    let plan: ConsoleBlock.Plan
+    let server: String
+    let answer: (Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SheetTitle(ConsoleBlock.confirmTitle(plan, server: server))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(ConsoleBlock.confirmLines(plan).enumerated()), id: \.offset) { _, line in
+                        Text(verbatim: line)
+                            .type(.mono)
+                            .foregroundStyle(Theme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .textSelection(.enabled)
+                .padding(10)
+            }
+            .frame(minHeight: 120, maxHeight: 360 * Theme.textFactor)
+            .background(Theme.surface)
+            .accessibilityLabel("The lines to send")
+            Text(ConsoleBlock.confirmNote(plan))
+                .foregroundStyle(Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel") { answer(false) }.buttonStyle(.themed).keyboardShortcut(.cancelAction)
+                Button(plan.lines.count == 1 ? "Send 1 Line" : "Send \(plan.lines.count) Lines") { answer(true) }
+                    .buttonStyle(.themedPrimary)
+            }
+        }
+        .padding(20)
+        .frame(width: Theme.sheet(560))
     }
 }

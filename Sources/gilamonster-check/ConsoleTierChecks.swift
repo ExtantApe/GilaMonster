@@ -503,6 +503,40 @@ import Security
     check(error(r).contains("couldn't be read") && commandsSent() == sentBefore, "and a commands.yml in a shape GilaMonster can't read sends nothing: \(error(r))")
     try? FileManager.default.removeItem(at: commandsYml)
     service.onAsk = nil
+
+    // K1132: the owner's console takes a block of lines now, but a session's run call stays one command per call. A
+    // pasted block sends nothing, even when its first line is on a list, and its later lines can't carry a higher-tier
+    // or ask-first command or a stop. /bin/cat stands in for the process, so anything sent would show.
+    section("Console tiers: a session can't send a block of lines (K1132)")
+    if let echo = ConsoleEcho(folder("console-block-session")) {
+        server.process = echo.process
+        let asksBefore = asked.count
+        service.onAsk = { a in asked.append(a); service.resolve(a.id, allow: true) }
+        for (block, label) in [("list\nop MadeUpKid", "LF, then an op"), ("list\rop MadeUpKid", "CR, then an op"),
+                               ("list\r\nminecraft:stop", "CRLF, then a stop"), ("list\nstop", "LF, then a stop"),
+                               ("list\u{2028}op MadeUpKid", "U+2028, then an op"), ("list\u{2029}restart", "U+2029, then a restart"),
+                               ("list\u{0085}op MadeUpKid", "NEL (U+0085), then an op"), ("list\u{000B}op MadeUpKid", "a vertical tab, then an op"),
+                               ("list\u{000C}op MadeUpKid", "a form feed, then an op"),
+                               ("say made up hello\nsay made up hello", "two ask-first lines"), ("list\nsave-all\ntps", "three fixed-tier lines"),
+                               ("list\n", "an allowed line with a trailing line break"), ("\nlist", "a leading line break")] {
+            SessionAccess.resetRefusalWindow()
+            r = await call("run", ["command": block])
+            // Under 0x20 reads as a line break; U+2028, U+2029 and NEL aren't ASCII, so they're refused as characters.
+            let want = block.unicodeScalars.contains { $0.value > 0x7E } ? SessionAccess.Refusal.characters : .lineBreak
+            check(r["ok"] as? Bool == false && error(r) == want.message, "a pasted block is refused: \(label): \(error(r))")
+        }
+        try? await Task.sleep(for: .milliseconds(200))
+        check(echo.received.isEmpty, "and nothing at all reached the process: \(echo.received)")
+        equal(commandsSent(), sentBefore, "nothing shows as sent in the console")
+        equal(asked.count, asksBefore, "and no block became an ask")
+        equal(server.state, .running, "no stop got through")
+        equal(server.consoleBlockLeft, [], "and no block was started")
+        service.onAsk = nil
+        server.process = nil
+        await echo.end()
+    } else { check(false, "couldn't start the stand-in process for the session block checks") }
+    service.runTimes.removeAll()
+
     server.setStateForChecks(.stopped)
     reset()
 
