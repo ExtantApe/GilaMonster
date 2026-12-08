@@ -10,6 +10,8 @@ struct ConsolePage: View {
     @State private var command = ""
     @State private var history: [String] = []
     @State private var historyIndex: Int?
+    /// A block of more than ConsoleBlock.confirmAbove lines, shown before it's sent (K1132).
+    @State private var confirming: ConsoleBlock.Plan?
     @FocusState private var commandFocused: Bool
     @AppStorage(TextZoom.key, store: AppDefaults.store) private var textSize = TextZoom.standard
 
@@ -60,15 +62,47 @@ struct ConsolePage: View {
                     .focused($commandFocused)
                     .disabled(!server.state.isLive)
                     .onSubmit(send)
-                    .onKeyPress(.upArrow) { step(-1); return .handled }
-                    .onKeyPress(.downArrow) { step(1); return .handled }
+                    // History steps only while the field holds one line, so a pasted block isn't swapped out.
+                    .onKeyPress(.upArrow) { guard isOneLine else { return .ignored }; step(-1); return .handled }
+                    .onKeyPress(.downArrow) { guard isOneLine else { return .ignored }; step(1); return .handled }
                     .accessibilityLabel("Server command")
+                    .accessibilityHint("Paste several lines to send them in order, up to \(ConsoleBlock.maxLines).")
+                if !server.consoleBlockLeft.isEmpty {
+                    Text("\(server.consoleBlockLeft.count) to go").type(.mono).foregroundStyle(Theme.muted)
+                        .accessibilityHidden(true)
+                    Button("Stop Sending") { server.cancelConsoleBlock() }.buttonStyle(.themed)
+                        .accessibilityHint("\(server.consoleBlockLeft.count) lines of the block are still to be sent.")
+                }
                 Button("Send", action: send).buttonStyle(.themed).disabled(command.isEmpty || !server.state.isLive)
             }
             .padding(12)
             .background(Theme.surface)
         }
         .onAppear { commandFocused = server.state.isLive }
+        .confirmationDialog(confirming.map { "Send \($0.lines.count) lines to \(server.displayName)?" } ?? "", isPresented: confirmShown, titleVisibility: .visible, presenting: confirming) { plan in
+            Button("Send \(plan.lines.count) Lines") { confirming = nil; deliver() }
+            Button("Cancel", role: .cancel) { confirming = nil }
+        } message: { plan in
+            Text(Self.listing(plan))
+        }
+    }
+
+    private var isOneLine: Bool { !command.contains(where: \.isNewline) }
+
+    private var confirmShown: Binding<Bool> {
+        Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } })
+    }
+
+    /// The lines as the dialog lists them: numbered, each cut at 80 characters, the first 12 and a count of the rest.
+    static func listing(_ plan: ConsoleBlock.Plan) -> String {
+        let shown = plan.lines.prefix(12).enumerated().map { i, line in
+            "\(i + 1). \(line.count > 80 ? String(line.prefix(79)) + "…" : line)"
+        }
+        var parts = [shown.joined(separator: "\n")]
+        if plan.lines.count > 12 { parts.append("And \(plan.lines.count - 12) more.") }
+        parts.append("They go one at a time, half a second apart, and stop if the server stops.")
+        if let note = ConsoleBlock.afterStopNote(plan) { parts.append(note) }
+        return parts.joined(separator: "\n\n")
     }
 
     private var visible: [ConsoleLine] {
@@ -80,7 +114,17 @@ struct ConsolePage: View {
 
     private func send() {
         guard !command.isEmpty else { return }
-        server.send(command)
+        // A long block is shown first; a refused one goes straight on, so the console says why.
+        if case let .success(plan) = ConsoleBlock.plan(command), plan.lines.count > ConsoleBlock.confirmAbove,
+           server.consoleBlockLeft.isEmpty {
+            confirming = plan
+            return
+        }
+        deliver()
+    }
+
+    private func deliver() {
+        guard !command.isEmpty, server.sendConsole(command) else { return }
         if history.last != command { history.append(command) }
         if history.count > 100 { history.removeFirst() }
         command = ""

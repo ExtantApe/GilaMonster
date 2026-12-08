@@ -949,14 +949,21 @@ public final class ServerController: Identifiable {
 
     // MARK: Console
 
-    /// `source` matters only when the command is `stop`: it's who typed it, for the stop file.
+    /// One command. `source` matters only when the command is `stop`: it's who typed it, for the stop file.
+    /// Sessions and the Lab come through here, one line per call. The owner's console page uses sendConsole, which
+    /// takes several lines and hands them to this one at a time.
     public func send(_ command: String, by source: StopSource = .console) {
-        // The console is line-based: a line break would make the rest a second command (K158 audit).
+        // The console is line-based: a line break would make the rest a second command (K158 audit). Only
+        // sendConsole splits a block, so nothing reaches the server as a hidden second line (K1132).
         guard !command.contains(where: \.isNewline) else {
-            appendWrapper("Not sent: a console command can't contain a line break.", level: .warn)
+            appendWrapper("Not sent: one command can't contain a line break.", level: .warn)
             return
         }
         let text = command.trimmingCharacters(in: .whitespaces)
+        guard !text.unicodeScalars.contains(where: ConsoleBlock.isControl) else {
+            appendWrapper("Not sent: the command has a control character, such as a tab inside it. Take it out and send again.", level: .warn)
+            return
+        }
         guard !text.isEmpty, let process else { return }
         append(">\u{00A0}\(text)", level: .info, origin: .command)
         let bare = text.hasPrefix("/") ? String(text.dropFirst()) : text
@@ -975,6 +982,84 @@ public final class ServerController: Identifiable {
         }
         process.send(bare)
     }
+
+    /// What the owner typed or pasted into the console page: one command, or a block of up to ConsoleBlock.maxLines
+    /// lines sent one after another (K1132, K1080). Returns false when nothing was taken, so the page keeps the text.
+    ///
+    /// A block goes only to a running server. The first line goes at once and each next one after
+    /// consoleBlockGap, strictly in order. Before each line the server has to be still running on the same process;
+    /// if not, the rest isn't sent and the console says which lines. A stop line goes last through send, so its
+    /// stop handling runs once; lines after it aren't sent. Not tier-checked: this is the owner's own console.
+    @discardableResult
+    public func sendConsole(_ raw: String) -> Bool {
+        if !consoleBlockLeft.isEmpty {
+            appendWrapper("Not sent: the last block is still being sent, with \(Self.lines(consoleBlockLeft.count)) to go. Wait for it, or press Stop Sending.", level: .warn)
+            return false
+        }
+        let plan: ConsoleBlock.Plan
+        switch ConsoleBlock.plan(raw) {
+        case let .failure(problem): appendWrapper(problem.message, level: .warn); return false
+        case let .success(p): plan = p
+        }
+        guard let first = plan.lines.first else { return true }
+        if plan.lines.count > 1 {
+            guard state == .running, let process, process.isRunning else {
+                appendWrapper("Not sent: a block of several lines goes only to a running server, and this one is \(state.inSentence). Nothing was sent.", level: .warn)
+                return false
+            }
+            consoleBlockProcess = process
+        }
+        if let note = ConsoleBlock.afterStopNote(plan) { appendWrapper(note, level: .warn) }
+        send(first)
+        guard plan.lines.count > 1 else { return true }
+        consoleBlockLeft = Array(plan.lines.dropFirst())
+        consoleBlockTask = Task { [weak self] in await self?.runConsoleBlock() }
+        return true
+    }
+
+    /// Lines of the owner's block still to send, in order. Empty when no block is being sent.
+    public private(set) var consoleBlockLeft: [String] = []
+    @ObservationIgnored private var consoleBlockTask: Task<Void, Never>?
+    @ObservationIgnored private weak var consoleBlockProcess: ServerProcess?
+    /// The wait between a block's lines. Checks shorten it.
+    static var consoleBlockGap: Duration = ConsoleBlock.gap
+
+    private func runConsoleBlock() async {
+        // Only an owner's Send begins this, and a snapshot only draws pages (K829), so there it sends nothing more.
+        if AppMode.isSnapshot { endConsoleBlock("Stopped sending the block: this is a snapshot, which only draws pages."); return }
+        while !consoleBlockLeft.isEmpty {
+            try? await Task.sleep(for: Self.consoleBlockGap)
+            if Task.isCancelled { return }
+            let why: String?
+            if let process, process === consoleBlockProcess, process.isRunning {
+                why = state == .running ? nil : "the server is \(state.inSentence)"
+            } else {
+                why = "the server's process ended"
+            }
+            if let why { endConsoleBlock("Stopped sending the block: \(why)."); return }
+            send(consoleBlockLeft.removeFirst())
+        }
+        consoleBlockTask = nil
+        consoleBlockProcess = nil
+    }
+
+    /// Stops the owner's block before its next line. Lines already sent stay sent.
+    public func cancelConsoleBlock() {
+        guard !consoleBlockLeft.isEmpty else { return }
+        endConsoleBlock("Stopped sending the block, as asked.")
+    }
+
+    private func endConsoleBlock(_ why: String) {
+        consoleBlockTask?.cancel()
+        consoleBlockTask = nil
+        consoleBlockProcess = nil
+        let left = consoleBlockLeft
+        consoleBlockLeft = []
+        appendWrapper("\(why) \(left.count == 1 ? "One line wasn't" : "\(left.count) lines weren't") sent:", level: .warn)
+        for line in left { appendWrapper("Not sent: \(line)", level: .warn) }
+    }
+
+    private static func lines(_ n: Int) -> String { n == 1 ? "one line" : "\(n) lines" }
 
     /// Types a plugin command, only into a running server this app started.
     func sendPluginCommand(_ line: String) -> Bool {

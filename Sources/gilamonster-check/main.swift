@@ -326,6 +326,7 @@ if CommandLine.arguments.contains("--connections") {
     awayPassUIChecks()
     await ownerPasswordChecks()
     await consoleTierChecks()
+    await consoleBlockChecks()
     await launchStartChecks()
     await snapshotGateChecks()
     await labRunChecks()
@@ -386,6 +387,7 @@ if CommandLine.arguments.contains("--backup-pause") {
 // ... --console-tiers  Only the K1024 console channel checks: offline, then on a stand-in server (needs a JDK). No TCP port.
 if CommandLine.arguments.contains("--console-tiers") {
     await consoleTierChecks()
+    await consoleBlockChecks()
     if let jdk = await JavaManager.discover().first(where: { FileManager.default.isExecutableFile(atPath: URL(fileURLWithPath: $0.path).deletingLastPathComponent().appendingPathComponent("javac").path) }) {
         let jar = folder("console-jar").appendingPathComponent("standin.jar")
         do { try await buildStandIn(jdk: jdk, into: jar) } catch { failures.append("stand-in: \(error)") }
@@ -5256,6 +5258,7 @@ func makePack(_ name: String, _ files: [String: String], inside: String? = nil) 
     awayPassUIChecks()
     await ownerPasswordChecks()
     await consoleTierChecks()
+    await consoleBlockChecks()
     await launchStartChecks()
     await snapshotGateChecks()
     await labRunChecks()
