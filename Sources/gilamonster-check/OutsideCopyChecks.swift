@@ -131,22 +131,28 @@ import Security
         waitpid(zombie, &status, 0)
     } else { check(false, "couldn't make a zombie for the check: \(spawned)") }
     // The port probe can say it holds, it's free, or it can't tell; a listener this check opens on loopback is seen.
-    let listener = socket(AF_INET, SOCK_STREAM, 0)
-    var address = sockaddr_in()
-    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); address.sin_family = sa_family_t(AF_INET)
-    address.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian; address.sin_port = 0
-    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-    let bound = withUnsafeMutablePointer(to: &address) { a in a.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-        bind(listener, $0, length) == 0 && listen(listener, 1) == 0 && getsockname(listener, $0, &length) == 0 } }
-    if listener >= 0, bound {
-        let held = Int(UInt16(bigEndian: address.sin_port))
-        let saved = SystemInfo.portProbeStandIn
-        SystemInfo.portProbeStandIn = nil
-        equal(SystemInfo.portState(held), true, "a port held on loopback reads as held")
-        close(listener)
-        check(SystemInfo.portState(held) != nil, "and once closed, it reads as held or free, never unknown")
-        SystemInfo.portProbeStandIn = saved
-    } else { check(false, "couldn't open a loopback listener for the check"); if listener >= 0 { close(listener) } }
+    // A listener is a port opened, so it runs only with --with-ports: the default set promises none, and its
+    // audit fails when the watch catches one, even for the moment this one is open (K1006 CI, 2026-12-08).
+    if !portsAllowed {
+        needsPorts("Outside copies: the port probe against a loopback listener")
+    } else {
+        let listener = socket(AF_INET, SOCK_STREAM, 0)
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian; address.sin_port = 0
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &address) { a in a.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(listener, $0, length) == 0 && listen(listener, 1) == 0 && getsockname(listener, $0, &length) == 0 } }
+        if listener >= 0, bound {
+            let held = Int(UInt16(bigEndian: address.sin_port))
+            let saved = SystemInfo.portProbeStandIn
+            SystemInfo.portProbeStandIn = nil
+            equal(SystemInfo.portState(held), true, "a port held on loopback reads as held")
+            close(listener)
+            check(SystemInfo.portState(held) != nil, "and once closed, it reads as held or free, never unknown")
+            SystemInfo.portProbeStandIn = saved
+        } else { check(false, "couldn't open a loopback listener for the check"); if listener >= 0 { close(listener) } }
+    }
     equal(SystemProcesses.portHeld(0), nil, "a port out of range can't be told")
 
     section("Outside copies (K898): a made-up server sees the copy, refuses a second, and says so")

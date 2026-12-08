@@ -7,12 +7,18 @@ Three sets, and which needs the test-server lock (K817, 2026-11-27):
 | Set | How to run it | Lock |
 | --- | --- | --- |
 | Default | `swift run gilamonster-check` (or `--connections` for the short one) | No. It opens no TCP port, starts no JVM over 512 MB, keeps every JVM in its own scratch folder and leaves none running. It audits itself for all four at the end and fails if one is broken. |
-| Ports | `swift run gilamonster-check --with-ports` | Yes. It listens on 127.0.0.1 ports 25594 to 25597, 25977, 28766 to 28768, 28772, 28790, 28791 and 28797, and starts stand-in servers on 25596 and 25597. |
+| Ports | `swift run gilamonster-check --with-ports` | Yes. It listens on 127.0.0.1 ports 25594 to 25597, 25977, 28766 to 28768, 28772, 28790, 28791 and 28797, plus one free 127.0.0.1 port the system picks for the outside-copy port probe (moved here from the default set, 2026-12-08), and starts stand-in servers on 25596 and 25597. |
 | Real Paper | `--away-pass-paper` (takes the lock itself and refuses to start if it's held), `--real-*`, `--sandbox`, `--lab`, `--lab-model`, `--experiments`, `--trial-backups`, `--demo-invites`, `--demo-pack`, `--shutdown-sandbox`, `--advisor-eval`, most with `--i-accept-the-minecraft-eula` | Yes. |
 
 A full run before a release is the default set and then the ports set.
 
 Don't rebuild while a run is going (K980, 2026-12-06). macOS ties Keychain items to the program that made them, so once `swift build` replaces the check's file, the Keychain checks fail. The run says so at the end and fails. Run it again once the build is done.
+
+## 2026-12-08: the outside-copy port probe moves to `--with-ports` (K1006 CI)
+- Promise: the default set opens no TCP port, and its self-audit fails if the watch sees one.
+- Found: the K898 outside-copy checks opened a loopback listener on a port the system picked, in the default set, for the moment the port probe looked at it. The watch samples every 40 ms, so it usually missed it; CI caught it twice on the K1006 branch (port 49187). Holding that listener open 300 ms reproduced the failure locally.
+- Fix: those two port-probe checks run only with `--with-ports`, and the default set lists them as left for it. The rest of the outside-copy checks, which use stand-in probes, stay in the default set.
+- Results: default set 7604 passed, with 0 TCP listeners seen; leak check passes. Not run here: `--with-ports`, which needs the test-server lock; CI runs it.
 
 ## 2026-12-07: a plugin left only in the plugin archive stops Start (K1006)
 - Promises: a plugin that was in the plugins folder before an apply, wasn't removed or switched on purpose, and isn't there now stops Start and the start checks, naming the plugin and its archived file or saying no copy was found; a plugin that was on counts as back only when a jar that's on answers to it; the log says so; the stop survives a second apply and a relaunch; restoring the jar, or taking every identical copy out of the archive by hand, ends it; the copy this apply added is the one named; an archive folder that can't be read keeps every entry, and an apply then records the missing plugin with no copy; a restore whose put-back fails stops Start the same way; a list that can't be read stops Start and isn't written over; an entry that can't be written is kept in memory and still stops Start, and is written once it can be; switched-off jars (`.jar.disabled`) show in Restore Archived Jar and go back switched off; restoring a switched-off copy over a jar that's on is refused in plain words; names from inside a jar are shown without control or bidi characters; an update that replaces a switched-off jar says in the log that the plugin is on now; the test-copy switch-off never replaces a file (already true from K1007, covered by `TrialCopyOutwardChecks`).
