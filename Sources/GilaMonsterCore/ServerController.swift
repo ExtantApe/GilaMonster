@@ -583,6 +583,7 @@ public final class ServerController: Identifiable {
         if profile.launch.minMemoryMB > profile.launch.maxMemoryMB {
             out.append(Blocker(kind: .other, title: "Memory settings conflict", detail: "Minimum memory is above maximum."))
         }
+        if let stranded = await pluginArchiveBlocker() { out.append(stranded) }
         return out
     }
 
@@ -609,6 +610,11 @@ public final class ServerController: Identifiable {
         blockers = await preflight()
         guard blockers.isEmpty else { return }
         await applyPendingHoldingBusy()
+        // A plugin that was there before the changes and is now only in the archive stops Start (K1006).
+        if let stranded = await pluginArchiveBlocker() {
+            blockers = [stranded]
+            return
+        }
         // A copy of a server never starts with a plugin that reaches outside or shares the real server's database,
         // however it was started (K1009). This runs after the waiting changes, so nothing can turn one on after it.
         if let refused = await copyStartBlocker() {
@@ -1270,6 +1276,12 @@ public final class ServerController: Identifiable {
         }
         setActivity("Applying changes…")
         defer { setActivity(nil) }
+        // What the plugins folder held before anything moves, so a plugin left only in the archive is noticed (K1006).
+        let movesPlugins = pending.contains {
+            switch $0.kind { case .pluginInstall, .pluginRemove, .pluginToggle: $0.conflict == nil; default: false }
+        }
+        let pluginsBefore = movesPlugins ? await PluginScanner.scan(paths) : []
+        var removedOnPurpose: Set<String> = []
         var remaining: [PendingChange] = []
         for var change in pending {
             if change.conflict != nil { remaining.append(change); continue }
@@ -1281,6 +1293,7 @@ public final class ServerController: Identifiable {
                 } else {
                     appendWrapper("Applied: \(change.summary)", level: .info)
                     recordEvent(change.eventKind, change.summary)
+                    if case let .pluginRemove(fileName) = change.kind { removedOnPurpose.insert(fileName) }
                 }
             } catch {
                 change.conflict = error.localizedDescription
@@ -1290,6 +1303,7 @@ public final class ServerController: Identifiable {
         }
         pending = remaining
         savePending()
+        if movesPlugins { await notePluginsLeftInArchive(before: pluginsBefore, removedOnPurpose: removedOnPurpose) }
         await refreshPluginsAndConfigs()
     }
 
@@ -1359,6 +1373,10 @@ public final class ServerController: Identifiable {
             record.checkedJar = (try? Hashing.digests(of: installed))?.sha1
             records[name.lowercased()] = record
             saveRecords()
+            // A switched-off jar replaced by one that's on turns the plugin on: said, never silent (K1006).
+            if let line = PluginArchiveGuard.turnsOnLine(name: name, replaces: archivedOld == nil ? nil : replaces, finalName: finalName) {
+                appendWrapper(line, level: .warn)
+            }
             return nil
         case let .pluginRemove(fileName):
             let source = paths.plugins.appendingPathComponent(fileName)
@@ -2098,8 +2116,53 @@ public final class ServerController: Identifiable {
         }
     }
 
-    public var archivedPlugins: [String] {
-        FileOps.children(paths.pluginArchive).filter { $0.lastPathComponent.hasSuffix(".jar") }.map(\.lastPathComponent).sorted()
+    /// Switched-off jars too, so one archived by an update can be restored like any other (K1006).
+    public var archivedPlugins: [String] { PluginArchiveGuard.archived(paths) }
+
+    /// Why Start says no while a plugin that was there before an apply sits only in the archive (K1006). The list is
+    /// read again against the folders each time, so a restore ends it; one that can't be read says no.
+    func pluginArchiveBlocker() async -> Blocker? {
+        let fileThere = FileOps.exists(PluginArchiveGuard.file(paths))
+        guard fileThere || !strandedUnsaved.isEmpty else { return nil }
+        if fileThere && PluginArchiveGuard.unreadable(paths) {
+            return Blocker(kind: .other, title: "The plugin archive list can't be read",
+                           detail: "GilaMonster keeps a list of plugins left only in the plugin archive, in \(PluginArchiveGuard.file(paths).path), and it can't be read, so it can't tell whether the server would start without one. Check the plugins folder against the archive, then remove that file.")
+        }
+        let saved = PluginArchiveGuard.merged(fileThere ? PluginArchiveGuard.load(paths) : [], strandedUnsaved)
+        let still = PluginArchiveGuard.outstanding(saved, plugins: await PluginScanner.scan(paths), archive: archivedPlugins)
+        if still != saved || !strandedUnsaved.isEmpty {
+            do { try PluginArchiveGuard.save(still, paths); strandedUnsaved = [] } catch { strandedUnsaved = still }
+        }
+        return PluginArchiveGuard.blocker(still)
+    }
+
+    /// Entries that couldn't be written to the list, kept here so Start still says no until this app quits (K1006).
+    private var strandedUnsaved: [StrandedPlugin] = []
+
+    /// Writes entries down, or keeps them in memory when the list can't be written, so the guard never fails open.
+    private func recordStranded(_ new: [StrandedPlugin]) {
+        do {
+            // An unreadable list isn't written over: it could hold entries of its own.
+            if PluginArchiveGuard.unreadable(paths) { throw AppError("the list there can't be read") }
+            try PluginArchiveGuard.save(PluginArchiveGuard.merged(PluginArchiveGuard.load(paths), new), paths)
+        } catch {
+            strandedUnsaved = PluginArchiveGuard.merged(strandedUnsaved, new)
+            appendWrapper("GilaMonster couldn't write down which plugins are only in the plugin archive: \(error.localizedDescription). Start stays refused until GilaMonster quits.", level: .error)
+        }
+    }
+
+    /// After an apply: notes any plugin that was in the folder before and is now only in the archive (K1006).
+    private func notePluginsLeftInArchive(before: [InstalledPlugin], removedOnPurpose: Set<String>) async {
+        let after = await PluginScanner.scan(paths)
+        let gone = before.filter { b in !after.contains { $0.key == b.key } && !removedOnPurpose.contains(b.fileName) }
+        guard !gone.isEmpty else { return }
+        let archive = archivedPlugins.map { name in
+            (name: name, sha1: try? Hashing.digests(of: paths.pluginArchive.appendingPathComponent(name)).sha1)
+        }
+        let stranded = PluginArchiveGuard.stranded(before: before, after: after, removedOnPurpose: removedOnPurpose, archive: archive)
+        guard !stranded.isEmpty else { return }
+        recordStranded(stranded)
+        appendWrapper(PluginArchiveGuard.logLine(stranded), level: .error)
     }
 
     public func restorePlugin(fileName: String) async throws {
@@ -2124,6 +2187,11 @@ public final class ServerController: Identifiable {
             do {
                 try putBackPlugin(replaced.archived, to: replaced.original, after: failure)
             } catch {
+                // The jar in use is now only in the archive: Start says no until it's back (K1006).
+                let left = StrandedPlugin(key: descriptor.name.lowercased(), name: descriptor.name,
+                                          fileName: replaced.original.lastPathComponent, archivedAs: replaced.archived.lastPathComponent)
+                recordStranded([left])
+                appendWrapper(PluginArchiveGuard.logLine([left]), level: .error)
                 await refreshPlugins()
                 throw error
             }
