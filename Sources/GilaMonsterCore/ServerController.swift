@@ -964,6 +964,10 @@ public final class ServerController: Identifiable {
             appendWrapper("Not sent: the command has a control character, such as a tab inside it. Take it out and send again.", level: .warn)
             return
         }
+        guard !text.unicodeScalars.contains(where: ConsoleBlock.isFormat) else {
+            appendWrapper("Not sent: the command has an invisible character, such as a zero-width space or a text direction mark, so it may not be what it looks like. Type it again and send.", level: .warn)
+            return
+        }
         guard !text.isEmpty, let process else { return }
         append(">\u{00A0}\(text)", level: .info, origin: .command)
         let bare = text.hasPrefix("/") ? String(text.dropFirst()) : text
@@ -986,12 +990,15 @@ public final class ServerController: Identifiable {
     /// What the owner typed or pasted into the console page: one command, or a block of up to ConsoleBlock.maxLines
     /// lines sent one after another (K1132, K1080). Returns false when nothing was taken, so the page keeps the text.
     ///
-    /// A block goes only to a running server. The first line goes at once and each next one after
-    /// consoleBlockGap, strictly in order. Before each line the server has to be still running on the same process;
-    /// if not, the rest isn't sent and the console says which lines. A stop line goes last through send, so its
-    /// stop handling runs once; lines after it aren't sent. Not tier-checked: this is the owner's own console.
+    /// Text of more than one line is sent only with `approved` equal to its plan, the one the owner was shown in full
+    /// and said yes to (security review F1, F2); otherwise nothing is sent. A block goes only to a running server.
+    /// The first line goes at once and each next one after consoleBlockGap, in order, and a second command from the
+    /// owner waits for the block. Session, Lab and GilaMonster's own commands can still land between two lines, each
+    /// under its own rules. Before each line the server has to be still running on the same process; if not, the rest
+    /// isn't sent and the console says which lines. A line that stops or restarts the server goes last through send,
+    /// so a stop's handling runs once; lines after it aren't sent. Not tier-checked: this is the owner's own console.
     @discardableResult
-    public func sendConsole(_ raw: String) -> Bool {
+    public func sendConsole(_ raw: String, approved: ConsoleBlock.Plan? = nil) -> Bool {
         if !consoleBlockLeft.isEmpty {
             appendWrapper("Not sent: the last block is still being sent, with \(Self.lines(consoleBlockLeft.count)) to go. Wait for it, or press Stop Sending.", level: .warn)
             return false
@@ -1001,6 +1008,10 @@ public final class ServerController: Identifiable {
         case let .failure(problem): appendWrapper(problem.message, level: .warn); return false
         case let .success(p): plan = p
         }
+        if plan.needsYes, approved != plan {
+            appendWrapper("Not sent: text of several lines is sent only after you've seen every line and said yes. Nothing was sent.", level: .warn)
+            return false
+        }
         guard let first = plan.lines.first else { return true }
         if plan.lines.count > 1 {
             guard state == .running, let process, process.isRunning else {
@@ -1009,7 +1020,7 @@ public final class ServerController: Identifiable {
             }
             consoleBlockProcess = process
         }
-        if let note = ConsoleBlock.afterStopNote(plan) { appendWrapper(note, level: .warn) }
+        if let note = ConsoleBlock.afterEndNote(plan) { appendWrapper(note, level: .warn) }
         send(first)
         guard plan.lines.count > 1 else { return true }
         consoleBlockLeft = Array(plan.lines.dropFirst())

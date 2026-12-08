@@ -57,15 +57,48 @@ import Foundation
     equal(problem("list\nsay " + String(repeating: "a", count: ConsoleBlock.maxLineLength)), .tooLong(line: 2), "a line longer than Minecraft takes in one command is refused")
     if case let .success(plan) = ConsoleBlock.plan("say a\nminecraft:STOP\nsay b\nsay c") {
         equal(plan.lines, ["say a", "minecraft:STOP"], "a stop in the middle ends the block and goes last")
-        equal(plan.afterStop, ["say b", "say c"], "and the lines after it are held back")
-        equal(plan.stopAt, 2, "the stop's line number is known")
-        check(ConsoleBlock.afterStopNote(plan)?.contains("2 lines after it aren't sent: say b / say c") == true, "the note names them: \(ConsoleBlock.afterStopNote(plan) ?? "none")")
+        equal(plan.afterEnd, ["say b", "say c"], "and the lines after it are held back")
+        equal(plan.endAt, 2, "the stop's line number is known")
+        check(ConsoleBlock.afterEndNote(plan)?.contains("2 lines after it aren't sent: say b / say c") == true, "the note names them: \(ConsoleBlock.afterEndNote(plan) ?? "none")")
     } else { check(false, "a block with a stop in the middle is planned") }
     for stop in ["stop", "/stop", "STOP", "/Minecraft:Stop", "bukkit:stop now"] {
         equal(lines("say a\n\(stop)\nsay b"), ["say a", stop], "a stop under any namespace or case ends the block: \(stop)")
     }
-    equal(lines("say stop\nsay b"), ["say stop", "say b"], "stop as a later word isn't the root, so it doesn't end the owner's block")
-    if case let .success(plan) = ConsoleBlock.plan("say a\nsay b") { check(plan.stopAt == nil && ConsoleBlock.afterStopNote(plan) == nil, "no stop, no note") }
+    for power in ["restart", "spigot:restart", "execute run stop", "execute as @p run minecraft:restart", "/Minecraft:RESTART now"] {
+        equal(lines("say a\n\(power)\nsay b"), ["say a", power], "a line that restarts or stops the server in any word ends the block: \(power)")
+    }
+    equal(lines("say stop\nsay b"), ["say stop"], "stop as any word ends the block too, failing closed as the session tiers do")
+    if case let .success(plan) = ConsoleBlock.plan("say a\nsay b") { check(plan.endAt == nil && ConsoleBlock.afterEndNote(plan) == nil, "no stop, no note") }
+
+    section("Owner's console: invisible characters, the yes and the listing (K1132 review F1 to F3)")
+    for (cf, label) in [("\u{200B}", "a zero-width space"), ("\u{200E}", "a left-to-right mark"), ("\u{202E}", "a right-to-left override"),
+                        ("\u{2066}", "a left-to-right isolate"), ("\u{061C}", "the Arabic letter mark"), ("\u{FEFF}", "a byte order mark"),
+                        ("\u{00AD}", "a soft hyphen"), ("\u{2060}", "a word joiner")] {
+        equal(problem("list\nsay a\(cf)b"), .format(line: 2), "\(label) refuses the whole block, naming line 2")
+        equal(problem("op Made\(cf)UpKid"), .format(line: 1), "and one line with \(label) too")
+    }
+    check(ConsoleBlock.Problem.format(line: 2).message.contains("invisible character"), "the refusal says why in plain words")
+    func plan(_ raw: String) -> ConsoleBlock.Plan? { try? ConsoleBlock.plan(raw).get() }
+    check(plan("list")?.needsYes == false, "one line is sent without a question")
+    check(plan("\n  list \n\n")?.needsYes == false, "so is one line with blank lines around it")
+    check(plan("list\nsay a")?.needsYes == true, "two lines ask first, since the second may be out of sight in a one-line field")
+    check(plan("stop\nsay after")?.needsYes == true, "a stop with lines after it asks first, though only the stop would go")
+    let long = "say " + String(repeating: "abcdefghij", count: 200)
+    let shown = (1...ConsoleBlock.maxLines).map { $0 == 30 ? long : "say line \($0) with a few more words than eighty characters would hold, to be sure nothing is cut" }
+    if let p = plan(shown.joined(separator: "\n")) {
+        let listed = ConsoleBlock.confirmLines(p)
+        equal(listed.count, ConsoleBlock.maxLines, "the question lists every line of a block of \(ConsoleBlock.maxLines)")
+        equal(listed, shown.enumerated().map { "\($0.offset + 1). \($0.element)" }, "each in full and unchanged, numbered, a line of \(long.count) characters included")
+        check(!listed.joined().contains("…") && !ConsoleBlock.confirmNote(p).contains("more"), "with nothing cut short and no count of hidden lines")
+    } else { check(false, "a block of \(ConsoleBlock.maxLines) long lines is planned") }
+    if let p = plan("say a\nrestart\nsay b") {
+        equal(ConsoleBlock.confirmLines(p), ["1. say a", "2. restart"], "the question lists only what will be sent")
+        check(ConsoleBlock.confirmNote(p).contains("aren't sent") == false && ConsoleBlock.confirmNote(p).contains("isn't sent: say b"), "and names what won't be: \(ConsoleBlock.confirmNote(p))")
+        equal(ConsoleBlock.confirmTitle(p, server: "Made-up Realm"), "Send 2 lines to Made-up Realm?", "its title counts the lines that go")
+    }
+    let wide = (1...3).map { "say \($0) " + String(repeating: "x", count: 3_000) }.joined(separator: "\n")
+    if case .failure(.tooLongToShow) = ConsoleBlock.plan(wide) { check(true, "a block too long to show in full is refused") } else { check(false, "a block too long to show in full is refused") }
+    check(plan("say " + String(repeating: "x", count: 20_000)) != nil, "a single long line still goes, with only the line limit")
 
     section("Owner's console: a block reaches the process in order (K1132, K1080)")
     let savedGap = ServerController.consoleBlockGap
@@ -81,11 +114,13 @@ import Foundation
         c.setStateForChecks(.running)
         return (c, echo)
     }
+    /// Sends as the console page does after the owner's yes: with the plan of exactly this text.
+    func sendYes(_ c: ServerController, _ raw: String) -> Bool { c.sendConsole(raw, approved: try? ConsoleBlock.plan(raw).get()) }
     func echoed(_ c: ServerController) -> [String] { c.console.filter { $0.origin == .command }.map(\.text) }
     func warned(_ c: ServerController) -> [String] { c.console.filter { $0.origin == .wrapper }.map(\.text) }
 
     if let (c, echo) = running("order") {
-        check(c.sendConsole("list\n/say one\n\n   say two  \r\nsay three\rsay four\u{2028}say five"), "a block is taken")
+        check(sendYes(c, "list\n/say one\n\n   say two  \r\nsay three\rsay four\u{2028}say five"), "a block is taken")
         await checkUntil(5, "every line arrives") { echo.received.count >= 6 }
         equal(echo.received, ["list", "say one", "say two", "say three", "say four", "say five"], "the process gets each line once, in order, trimmed, each line's slash taken off")
         equal(echoed(c), ["list", "/say one", "say two", "say three", "say four", "say five"].map { ">\u{00A0}\($0)" }, "the console shows each line as its own > line, as typed")
@@ -93,49 +128,65 @@ import Foundation
     }
 
     if let (c, echo) = running("one") {
-        check(c.sendConsole("  /list  "), "one line still goes as before")
+        check(sendYes(c, "  /list  "), "one line still goes as before")
         await checkUntil(5, "the one line arrives") { echo.received.count >= 1 }
         equal(echo.received, ["list"], "trimmed, with its slash taken off")
         check(c.consoleBlockLeft.isEmpty, "a single line doesn't start a block")
     }
 
     if let (c, echo) = running("control") {
-        check(!c.sendConsole("list\nsay a\u{001B}[31mb\nsay c"), "a block with a control character isn't taken, so the page keeps the text")
+        check(!sendYes(c, "list\nsay a\u{001B}[31mb\nsay c"), "a block with a control character isn't taken, so the page keeps the text")
         try? await Task.sleep(for: .milliseconds(200))
         check(echo.received.isEmpty && echoed(c).isEmpty, "and nothing of it is sent, the good first line included")
         check(warned(c).last?.contains("line 2 has a control character") == true, "the console says which line: \(warned(c).last ?? "nothing")")
-        check(!c.sendConsole("say a\tb"), "a tab inside one line is refused too")
+        check(!sendYes(c, "say a\tb"), "a tab inside one line is refused too")
         try? await Task.sleep(for: .milliseconds(100))
         check(echo.received.isEmpty, "and isn't sent")
     }
 
     if let (c, echo) = running("cap") {
         let over = (1...(ConsoleBlock.maxLines + 1)).map { "say line \($0)" }.joined(separator: "\n")
-        check(!c.sendConsole(over), "a block over the cap isn't taken")
+        check(!sendYes(c, over), "a block over the cap isn't taken")
         try? await Task.sleep(for: .milliseconds(200))
         check(echo.received.isEmpty, "and nothing of it is sent")
         check(warned(c).last?.contains("at most \(ConsoleBlock.maxLines)") == true, "the console says why: \(warned(c).last ?? "nothing")")
-        check(c.sendConsole(fifty.joined(separator: "\n")), "a block of exactly \(ConsoleBlock.maxLines) is taken")
+        check(sendYes(c, fifty.joined(separator: "\n")), "a block of exactly \(ConsoleBlock.maxLines) is taken")
         await checkUntil(10, "all \(ConsoleBlock.maxLines) arrive") { echo.received.count >= ConsoleBlock.maxLines }
         equal(echo.received, fifty, "in order")
     }
 
     if let (c, echo) = running("busy") {
         ServerController.consoleBlockGap = .milliseconds(300)
-        check(c.sendConsole("say a\nsay b\nsay c"), "a block is taken")
-        check(!c.sendConsole("say d"), "a command typed while a block is still going isn't taken, so the order stays strict")
+        check(sendYes(c, "say a\nsay b\nsay c"), "a block is taken")
+        check(!sendYes(c, "say d"), "a command typed while a block is still going isn't taken, so the order stays strict")
         check(warned(c).last?.contains("still being sent, with 2 lines to go") == true, "and the console says so: \(warned(c).last ?? "nothing")")
         await checkUntil(5, "the first block finishes") { c.consoleBlockLeft.isEmpty }
         equal(echo.received, ["say a", "say b", "say c"], "the block arrives whole and the late command never went")
         ServerController.consoleBlockGap = .milliseconds(20)
     }
 
+    if let (c, echo) = running("unapproved") {
+        check(!c.sendConsole("say a\nsay b"), "a block without the owner's yes isn't taken")
+        check(!c.sendConsole("say a\nop MadeUpKid", approved: try? ConsoleBlock.plan("say a\nsay b").get()), "nor one whose yes was for different lines")
+        check(!c.sendConsole("stop\nsay after"), "nor a stop with lines after it")
+        try? await Task.sleep(for: .milliseconds(150))
+        check(echo.received.isEmpty && echoed(c).isEmpty, "and nothing of them is sent")
+        equal(c.state, .running, "the stop didn't go either")
+        check(warned(c).last?.contains("said yes") == true, "the console says why: \(warned(c).last ?? "nothing")")
+        check(!c.sendConsole("say a\u{200B}b"), "one line with an invisible character isn't taken")
+        c.send("op Made\u{202E}UpKid", by: .session(caller: "Made-up Session"))
+        try? await Task.sleep(for: .milliseconds(100))
+        check(echo.received.isEmpty, "and send refuses one too, from any caller")
+        check(c.sendConsole("say plain"), "one plain line still goes without a question")
+        await checkUntil(5, "it arrives") { echo.received == ["say plain"] }
+    }
+
     section("Owner's console: stop ends a block (K1132)")
     if let (c, echo) = running("stop") {
         let stopFile = StopLog.file(c.paths)
         let asksBefore = StopLog.read(stopFile).filter { $0.event == .asked }.count
-        check(c.sendConsole("say a\nMinecraft:Stop\nsay b\nsay c"), "a block with a stop in the middle is taken")
-        check(warned(c).contains { $0.contains("Line 2 stops the server") && $0.contains("say b / say c") }, "the console says up front which lines won't be sent: \(warned(c))")
+        check(sendYes(c, "say a\nMinecraft:Stop\nsay b\nsay c"), "a block with a stop in the middle is taken")
+        check(warned(c).contains { $0.contains("Line 2 stops or restarts the server") && $0.contains("say b / say c") }, "the console says up front which lines won't be sent: \(warned(c))")
         await checkUntil(5, "the stop arrives") { echo.received.count >= 2 }
         try? await Task.sleep(for: .milliseconds(150))
         equal(echo.received, ["say a", "Minecraft:Stop"], "the stop goes last and the lines after it never reach the process")
@@ -145,16 +196,26 @@ import Foundation
         check(c.consoleBlockLeft.isEmpty, "nothing is left waiting after the stop")
     }
     if let (c, echo) = running("stop-first") {
-        check(c.sendConsole("stop\nsay after"), "a block that starts with stop is taken")
+        check(sendYes(c, "stop\nsay after"), "a block that starts with stop is taken")
         try? await Task.sleep(for: .milliseconds(150))
         equal(echo.received, ["stop"], "only the stop is sent")
         equal(c.state, .stopping, "and handled as a stop")
     }
 
+    for (name, power) in [("restart", "spigot:restart"), ("execute", "execute run stop")] {
+        if let (c, echo) = running("power-\(name)") {
+            check(sendYes(c, "say a\n\(power)\nsay b"), "a block with \(power) in the middle is taken")
+            try? await Task.sleep(for: .milliseconds(200))
+            equal(echo.received, ["say a", power], "\(power) goes last and the line after it never reaches the process")
+            check(warned(c).contains { $0.contains("Line 2 stops or restarts the server") && $0.contains("say b") }, "and the console names it")
+            check(c.consoleBlockLeft.isEmpty, "nothing is left waiting")
+        }
+    }
+
     section("Owner's console: the rest is held back when the server goes (K1132)")
     if let (c, echo) = running("gone") {
         ServerController.consoleBlockGap = .milliseconds(400)
-        check(c.sendConsole("say a\nsay b\nsay c"), "a block is taken")
+        check(sendYes(c, "say a\nsay b\nsay c"), "a block is taken")
         await checkUntil(5, "the first line arrives") { echo.received.count >= 1 }
         await echo.end()
         await checkUntil(5, "the block gives up") { c.consoleBlockLeft.isEmpty }
@@ -166,7 +227,7 @@ import Foundation
     }
     if let (c, echo) = running("state") {
         ServerController.consoleBlockGap = .milliseconds(400)
-        check(c.sendConsole("say a\nsay b"), "a block is taken")
+        check(sendYes(c, "say a\nsay b"), "a block is taken")
         await checkUntil(5, "the first line arrives") { echo.received.count >= 1 }
         c.setStateForChecks(.stopping)
         await checkUntil(5, "the block gives up") { c.consoleBlockLeft.isEmpty }
@@ -177,7 +238,7 @@ import Foundation
     }
     if let (c, echo) = running("replaced") {
         ServerController.consoleBlockGap = .milliseconds(400)
-        check(c.sendConsole("say a\nsay b"), "a block is taken")
+        check(sendYes(c, "say a\nsay b"), "a block is taken")
         await checkUntil(5, "the first line arrives") { echo.received.count >= 1 }
         if let other = ConsoleEcho(folder("console-block-replaced-2")) {
             echoes.append(other)
@@ -189,7 +250,7 @@ import Foundation
     }
     if let (c, echo) = running("cancel") {
         ServerController.consoleBlockGap = .milliseconds(400)
-        check(c.sendConsole("say a\nsay b\nsay c"), "a block is taken")
+        check(sendYes(c, "say a\nsay b\nsay c"), "a block is taken")
         await checkUntil(5, "the first line arrives") { echo.received.count >= 1 }
         c.cancelConsoleBlock()
         try? await Task.sleep(for: .milliseconds(600))
@@ -199,8 +260,8 @@ import Foundation
     }
     if let (c, echo) = running("starting") {
         c.setStateForChecks(.starting)
-        check(!c.sendConsole("say a\nsay b"), "a block isn't taken while the server is still starting")
-        check(c.sendConsole("say one"), "one line still is, as before")
+        check(!sendYes(c, "say a\nsay b"), "a block isn't taken while the server is still starting")
+        check(sendYes(c, "say one"), "one line still is, as before")
         try? await Task.sleep(for: .milliseconds(150))
         equal(echo.received, ["say one"], "so only that line arrives")
         check(warned(c).contains { $0.contains("goes only to a running server") }, "and the console says why the block wasn't sent")
