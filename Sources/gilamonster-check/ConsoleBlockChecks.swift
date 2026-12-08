@@ -20,7 +20,9 @@ import Foundation
         do { try process.start() } catch { return nil }
     }
 
-    var received: [String] { box.all }
+    /// What reached the process, leaving out GilaMonster's own tps and mspt polling,
+    /// which can land between two lines on a slow machine. The blocks under test never send those.
+    var received: [String] { box.all.filter { $0 != "tps" && $0 != "mspt" } }
 
     /// Ends cat and waits for it to go, so nothing is left running.
     func end() async {
