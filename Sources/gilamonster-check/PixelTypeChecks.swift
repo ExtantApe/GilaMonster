@@ -372,6 +372,26 @@ import Foundation
         }
     }
     check(runOn.isEmpty, "no file says an ask with the session's words first: \(runOn.joined(separator: ", "))")
+    // K1004, from the K903 review: the text patterns above miss a caller-first line written another way, such as
+    // "(\(caller))". So every place a session's caller or recipe name is put into text goes through AskWords.quoted,
+    // which takes out the session's own quote marks and puts the name in GilaMonster's quotes.
+    for (sample, flagged) in [("x(\"(\\(caller))\")", true), ("say(\"\\(ask.caller) wants it\")", true), ("Text(caller)", true), ("Text(verbatim: e.caller)", true),
+                              ("let s = \"A \" + caller", true), ("refuse(\"\\(recipe) has no build\")", true),
+                              ("say(\"Asked by \\(AskWords.quoted(caller))\")", false), ("Text(AskWords.quoted(caller))", false), ("\"Share \\(recipe.name)\"", false),
+                              ("let x = request?.caller", false), ("\"other caller names\"", false)] {
+        equal(SessionNameScan.unquoted(sample), flagged, "the session-name scan \(flagged ? "flags" : "passes") \(sample)")
+    }
+    var bare: [String] = []
+    for dir in ["Sources/GilaMonster", "Sources/GilaMonsterCore"] {
+        let url = repo.appendingPathComponent(dir)
+        for file in (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? [] where file.pathExtension == "swift" {
+            for (n, line) in ((try? String(contentsOf: file, encoding: .utf8)) ?? "").split(separator: "\n", omittingEmptySubsequences: false).enumerated()
+            where SessionNameScan.unquoted(String(line)) && !SessionNameScan.allowed.contains("\(file.lastPathComponent):\(String(line).trimmingCharacters(in: .whitespaces))") {
+                bare.append("\(file.lastPathComponent):\(n + 1)")
+            }
+        }
+    }
+    check(bare.isEmpty, "every caller or recipe name a session gave is put into text through AskWords.quoted: \(bare.joined(separator: ", "))")
     check(prompts.contains("AskRow {") && prompts.contains("maxWidth: widest ?? AskPanelSize.shared.widest") && prompts.contains("SessionAskPlacement.contentWidth(ideal: fresh.view.fittingSize.width + Self.gutter, visible: visible)"), "the window is never wider than the screen, and the buttons move under the words when it is narrow")
     equal(SessionAskPlacement.contentWidth(ideal: 900, visible: 700), 700, "the window's content is capped to the usable screen")
     equal(SessionAskPlacement.contentWidth(ideal: 580, visible: 1400), 580, "and keeps its own width when the screen has room")
@@ -539,7 +559,7 @@ struct PixelLabelScan {
     // Pressing Wait says what it did, and a press of Keep Using or Cancel too soon after it is refused out loud.
     check(quit.contains("Announcer.say(QuitButtons.waitChosen(backups: !state.progress.isEmpty, testCopy: state.testCopy, reason: state.reason), urgent: true, force: true)"), "choosing Wait is announced, urgently, so the focus moving to Keep Using doesn't cut it off")
     check(quit.components(separatedBy: "guard SessionAskPlacement.acceptsAnyPress(sinceChange: ProcessInfo.processInfo.systemUptime - waitChosen) else {").count == 3
-          && quit.contains("refuse(QuitButtons.keepUsingIgnored(backups: !state.progress.isEmpty, testCopy: state.testCopy, reason: state.reason))\n                return false\n            }\n            finish(.keepUsing)"),
+          && quit.contains("refuse(QuitButtons.keepUsingIgnored(backups: !state.progress.isEmpty, testCopy: state.testCopy, reason: state.reason))\n                keepUsingRefused = true\n                return false\n            }\n            finish(.keepUsing)"),
           "Keep Using waits out the same 0.8 second guard after Wait as Cancel does, and says the press was ignored")
     check(quit.contains("refuse(QuitButtons.cancelIgnored(backups: !state.progress.isEmpty, testCopy: state.testCopy))") && !quit.contains("Press Cancel Backup and Quit again"), "a refused Cancel press names the button by its real label")
     equal(QuitButtons.cancelIgnored(backups: false, testCopy: true), "Wait was just pressed, so that press was ignored. Press Cancel Copy and Quit again to cancel the test copy.", "with only a test copy running, the refusal names Cancel Copy and Quit")
@@ -550,6 +570,22 @@ struct PixelLabelScan {
     check(quit.contains("private func refuse(_ why: String) {\n        Announcer.say(why, urgent: true, force: true)\n        state.refusal = why\n        DispatchQueue.main.async { [weak self] in self?.fit() }")
           && quit.contains("if let refusal = state.refusal {\n                Label(refusal, systemImage: \"exclamationmark.circle\").foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)\n            }\n            WrapRow(trailing: true) {")
           && quit.contains("func chose(_ choice: QuitChoice) -> Bool {\n        state.refusal = nil\n"), "a refused press is said and shown above the buttons until the next press")
+    // K1004 (K903 review): a backup that ends inside the guard after a refused Keep Using holds the quit a few
+    // seconds, so a deliberate press can be made again; unattended, it still quits.
+    equal(QuitButtons.afterDone(now: 10, holding: nil, keepUsingRefused: false), .quit, "done with no refused Keep Using press: quit now")
+    equal(QuitButtons.afterDone(now: 10, holding: nil, keepUsingRefused: true), .hold(until: 15), "done just after a refused Keep Using press: hold the quit five seconds")
+    equal(QuitButtons.afterDone(now: 14.9, holding: 15, keepUsingRefused: false), .hold(until: 15), "a running hold keeps its end time, even once the refusal is cleared")
+    equal(QuitButtons.afterDone(now: 15, holding: 15, keepUsingRefused: true), .quit, "when the hold runs out, it quits unattended, so a shutdown isn't blocked")
+    equal(QuitButtons.afterDone(now: .nan, holding: nil, keepUsingRefused: true), .quit, "a time that isn't a number fails toward the quit")
+    equal(QuitButtons.afterDone(now: 10, holding: .nan, keepUsingRefused: true), .quit, "a hold end that isn't a number ends the hold")
+    equal(QuitButtons.doneHolding(secondsLeft: 5), "It's done. Keep Using was pressed just after Wait, so GilaMonster waits 5 seconds before it quits. Press Keep Using GilaMonster again to stay open, or Wait, Then Quit to quit now.", "the hold line says what finished, how long is left and both ways out")
+    check(QuitButtons.doneHolding(secondsLeft: 0).contains("waits 1 second before"), "the hold line never counts below one second")
+    check(quit.contains("switch QuitButtons.afterDone(now: now, holding: holdUntil, keepUsingRefused: keepUsingRefused) {\n        case .quit: finish(.wait)")
+          && quit.contains("if first, let holding = state.holding { Announcer.say(holding, urgent: true, force: true) }")
+          && quit.contains("state.refusal = nil\n        keepUsingRefused = false\n")
+          && quit.contains("if holdUntil != nil { finish(.wait); return true }")
+          && quit.contains("if let holding = state.holding {\n                Text(holding)"),
+          "the panel holds a done quit after a refused Keep Using, shows and says the countdown, and any press clears the refusal")
     check(quit.contains("Text(QuitButtons.waiting(backups: !state.progress.isEmpty, testCopy: state.testCopy, reason: state.reason))") && !quit.contains("GilaMonster quits as soon as it's done."), "the line shown after Wait names what it waits for, and what the Mac does next")
     equal(QuitButtons.waiting(backups: true, testCopy: false, reason: .shutdown), "GilaMonster quits as soon as the backup is done, and then the Mac shuts down. Running servers are stopped with a save first.", "when the Mac is shutting down, it says the Mac goes ahead after")
     check(QuitButtons.waiting(backups: true, testCopy: false).contains("done. Running") && QuitButtons.waitChosen(backups: false, testCopy: true, reason: .restart).contains("the test copy is done, and then the Mac restarts.")
@@ -602,4 +638,50 @@ struct PixelLabelScan {
     equal(tall.minY, area.minY, "one taller than the screen keeps its bottom, with the buttons, in view")
     equal(QuitPanelPlacement.fitted(CGRect(x: -50, y: 20, width: 300, height: 300), to: CGSize(width: 300, height: 300), visible: area).origin, CGPoint(x: 0, y: 80), "one left below or beside the usable area is brought back onto it")
     equal(QuitPanelPlacement.fitted(CGRect(x: -9000, y: -9000, width: 300, height: 300), to: CGSize(width: 300, height: 340), visible: nil).origin, CGPoint(x: -9000, y: -9000), "with no usable area (the snapshot's off-screen question) it stays where it was put")
+}
+
+
+/// Finds a session's caller or recipe name put into text without AskWords.quoted (K1004). Still a scan of the
+/// source text, so a name passed through another variable first isn't followed; it covers the forms used in the app:
+/// an interpolation, a Text view and a string joined with +.
+enum SessionNameScan {
+    /// Lines that hold a caller but never show it: the call log entry's identity.
+    static let allowed: Set<String> = [
+        "SessionAccess.swift:public var id: String { \"\\(at.timeIntervalSince1970)-\\(call)-\\(caller)\" }",
+    ]
+
+    /// True when the word is a session-given name: `caller` or `recipe` (with any owner before a dot), but not a
+    /// pack recipe's own `.name`, or a key or list made from it.
+    static func names(_ expression: Substring) -> Bool {
+        let words = expression.split(whereSeparator: { !($0.isLetter || $0.isNumber || $0 == "_" || $0 == ".") })
+        return words.contains { word in
+            let parts = word.split(separator: ".")
+            guard let i = parts.firstIndex(where: { $0 == "caller" || $0 == "recipe" }) else { return false }
+            return i == parts.count - 1 || !["name"].contains(parts[i + 1])
+        }
+    }
+
+    static func unquoted(_ line: String) -> Bool {
+        let chars = Array(line)
+        var i = 0
+        while i < chars.count {
+            // An interpolation: \( up to its matching ).
+            if chars[i] == "\\", i + 1 < chars.count, chars[i + 1] == "(" {
+                var depth = 1, j = i + 2
+                while j < chars.count, depth > 0 {
+                    if chars[j] == "(" { depth += 1 } else if chars[j] == ")" { depth -= 1 }
+                    j += 1
+                }
+                let expression = String(chars[(i + 2)..<max(i + 2, j - 1)])
+                if names(Substring(expression)) && !expression.hasPrefix("AskWords.quoted(") { return true }
+                i = j
+                continue
+            }
+            i += 1
+        }
+        if line.range(of: #"Text\((verbatim: )?[A-Za-z_.?]*\b(caller|recipe)\)"#, options: .regularExpression) != nil { return true }
+        if line.range(of: #"\+ *[A-Za-z_.?]*\b(caller|recipe)\b(?!\.name)"#, options: .regularExpression) != nil { return true }
+        if line.range(of: #"\b(caller|recipe) *\+ *""#, options: .regularExpression) != nil { return true }
+        return false
+    }
 }

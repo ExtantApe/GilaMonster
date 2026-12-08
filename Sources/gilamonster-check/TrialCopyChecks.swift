@@ -385,7 +385,12 @@ func trialLog(_ log: URL) -> [String] {
     check(model.contains("if reason.unattended, Backups.writing || TrialCopies.copying, !Self.quitApproved {"), "and so does a shutdown, restart or log out")
     check(model.contains("TrialCopies.sweep(besideServers:") && model.contains("resumeSavingIfMarked()"), "the launch sweep and the save-off note are acted on at launch")
     let quitAsk = (try? String(contentsOf: app.appendingPathComponent("QuitDuringBackup.swift"), encoding: .utf8)) ?? ""
-    check(quitAsk.contains("if TrialCopies.waitIsOver(backupsRunning: state.progress.count) { finish(.wait) }"), "Wait, Then Quit goes ahead only through waitIsOver, which the lifecycle checks")
+    // K1004: the done quit can be held a few seconds after a refused Keep Using press, so the tick goes through
+    // waitIsOver first, and a hold (the only other way Wait finishes) ends when waitIsOver turns false again.
+    check(quitAsk.contains("guard TrialCopies.waitIsOver(backupsRunning: state.progress.count) else {\n            holdUntil = nil\n            state.holding = nil")
+          && quitAsk.components(separatedBy: "finish(.wait)").count == 3
+          && quitAsk.contains("case .quit: finish(.wait)") && quitAsk.contains("if holdUntil != nil { finish(.wait); return true }"),
+          "Wait, Then Quit goes ahead only through waitIsOver, which the lifecycle checks, and a hold ends if a backup starts again")
     check(quitAsk.contains("heading(for: \"a test copy is still being made\")") && !quitAsk.contains("being made and is"), "the test copy's heading reads plainly (K935 review)")
 }
 

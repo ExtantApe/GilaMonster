@@ -82,4 +82,33 @@ public enum QuitButtons {
     public static func keepUsingIgnored(backups: Bool, testCopy: Bool, reason: QuitReason = .user) -> String {
         "Wait was just pressed, so that press was ignored, and GilaMonster still quits as soon as \(running(backups: backups, testCopy: testCopy)) done\(then(reason)). Press \(keepUsing.label) again to stay open."
     }
+
+    /// How long the quit is held when what it waited for finishes while a refused Keep Using press still stands (K1004,
+    /// from the K903 review). Without it, a backup that ended inside the 0.8 second guard quit GilaMonster though Keep
+    /// Using had just been pressed. The guard's premise is that such a press is most likely a second press of Wait, so
+    /// the quit still goes ahead, and a Mac that's shutting down isn't held for long, but the owner gets a few seconds
+    /// to press Keep Using again.
+    public static let doneHold: Double = 5
+
+    /// What happens when everything the quit waited for is done.
+    public enum DoneStep: Equatable, Sendable {
+        /// Quit now.
+        case quit
+        /// Hold the quit until this time on the uptime clock, then quit unless Keep Using is pressed.
+        case hold(until: Double)
+    }
+
+    /// Whether to quit at once or hold, when the wait is over at `now`. `holding` is the end of a hold already
+    /// running; `keepUsingRefused` says a Keep Using press was refused and nothing was pressed since. Fails toward the
+    /// quit: a time that isn't a number ends the hold.
+    public static func afterDone(now: Double, holding: Double?, keepUsingRefused: Bool) -> DoneStep {
+        if let holding { return now < holding ? .hold(until: holding) : .quit }
+        return keepUsingRefused && now.isFinite ? .hold(until: now + doneHold) : .quit
+    }
+
+    /// Shown, and said, while the quit is held: what finished, when GilaMonster quits, and how to stay.
+    public static func doneHolding(secondsLeft: Int, reason: QuitReason = .user) -> String {
+        let left = max(1, secondsLeft)
+        return "It's done. Keep Using was pressed just after Wait, so GilaMonster waits \(left == 1 ? "1 second" : "\(left) seconds") before it quits\(then(reason)). Press \(keepUsing.label) again to stay open, or \(wait.label) to quit now."
+    }
 }

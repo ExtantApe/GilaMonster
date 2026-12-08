@@ -151,11 +151,8 @@ struct SessionAccessSection: View {
     }
 
     private func describe(_ e: SessionAccess.LogEntry) -> String {
-        var text = "\(e.at.formatted(date: .omitted, time: .shortened)) \(e.caller): \(e.call)"
-        if let c = e.command { text += " \(c)" }
-        if let s = e.server, !s.isEmpty { text += " on \(s)" }
-        if !e.allowed || !e.note.isEmpty { text += ". \(e.note)" }
-        return text
+        // The caller's own name goes last, in quotes (K1004): first, it could pass for an entry about another server.
+        "\(e.at.formatted(date: .omitted, time: .shortened)) \(e.summary)"
     }
 
     private func tier(_ name: String, _ commands: [String], note: String?) -> some View {

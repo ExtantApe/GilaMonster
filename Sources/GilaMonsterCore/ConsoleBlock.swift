@@ -7,18 +7,21 @@ import Foundation
 // reach the server through ServerController.sendConsole, line by line, after the owner has seen every line of it.
 //
 // The block is split on line breaks (LF, CR, CRLF, and the Unicode line and paragraph separators a rich-text paste can
-// carry). Each line is trimmed and blank lines are dropped. Any other control character, or an invisible format
-// character such as a zero-width space or a bidi control, refuses the whole block, so nothing is sent. A line that
-// stops or restarts the server ends the block: it goes last and the lines after it aren't sent.
+// carry). Each line is trimmed and blank lines are dropped. Any other control character, or an invisible character
+// (a format character such as a zero-width space or a bidi control, any other default-ignorable code point such as a
+// Hangul filler, U+034F or a variation selector, or the braille blank U+2800), refuses the whole block, so nothing is
+// sent. A line that stops or restarts the server ends the block: it goes last and the lines after it aren't sent.
+// Lengths are counted in Unicode scalars, so stacked accent marks count one by one (K1004).
 
 public enum ConsoleBlock {
     /// The most lines one block may hold, after blank lines are dropped.
     public static let maxLines = 50
-    /// The longest one line may be. Minecraft itself takes at most 32,500 characters in a command block, so no real
-    /// command is longer.
+    /// The longest one line may be, in Unicode scalars. Minecraft itself takes at most 32,500 characters in a command
+    /// block, so no real command is longer. Scalars, not characters: one character can stack any number of accent marks
+    /// (K1004), so a count of characters bounds nothing.
     public static let maxLineLength = 32_500
-    /// The most characters a block of several lines may hold in all, so the owner can read every line of it in full
-    /// before saying yes (security review F1). A single line has only the line limit above.
+    /// The most Unicode scalars a block of several lines may hold in all, so the owner can read every line of it in
+    /// full before saying yes (security review F1). A single line has only the line limit above.
     public static let maxBlockCharacters = 8_000
     /// The wait between lines. The console says nothing when a command is done, so a short gap keeps them in order
     /// without holding the owner up.
@@ -40,13 +43,13 @@ public enum ConsoleBlock {
             case let .control(line):
                 "Not sent: line \(line) has a control character, such as a tab inside the command. Take it out and send again. Nothing in the block was sent."
             case let .format(line):
-                "Not sent: line \(line) has an invisible character, such as a zero-width space or a text direction mark, so it may not be what it looks like. Type it again and send. Nothing in the block was sent."
+                "Not sent: line \(line) has an invisible character, such as a zero-width space, a text direction mark, a blank filler or an emoji style mark, so it may not be what it looks like. Type it again and send. Nothing in the block was sent."
             case let .tooLong(line):
-                "Not sent: line \(line) is longer than \(ConsoleBlock.maxLineLength.formatted()) characters, more than Minecraft takes in one command. Nothing in the block was sent."
+                "Not sent: line \(line) is longer than \(ConsoleBlock.maxLineLength.formatted()) characters (each accent mark counts as one), more than Minecraft takes in one command. Nothing in the block was sent."
             case let .tooMany(n):
                 "Not sent: the block has \(n) lines, and the console takes at most \(ConsoleBlock.maxLines) at once. Send it in smaller parts. Nothing was sent."
             case let .tooLongToShow(n):
-                "Not sent: the block has \(n.formatted()) characters, too many to show you in full before it's sent. Blocks of several lines take at most \(ConsoleBlock.maxBlockCharacters.formatted()). Send it in smaller parts. Nothing was sent."
+                "Not sent: the block has \(n.formatted()) characters (each accent mark counts as one), too many to show you in full before it's sent. Blocks of several lines take at most \(ConsoleBlock.maxBlockCharacters.formatted()). Send it in smaller parts. Nothing was sent."
             }
         }
     }
@@ -89,6 +92,24 @@ public enum ConsoleBlock {
         scalar.properties.generalCategory == .format
     }
 
+    /// True for a character that draws nothing, or nothing that tells it apart from a space, and so can make a line
+    /// read differently from what's sent (K1004): every format character (`isFormat`), every other default-ignorable
+    /// code point (Hangul fillers U+115F, U+1160, U+3164 and U+FFA0, the combining grapheme joiner U+034F, variation
+    /// selectors, the Mongolian free variation selectors and the like), and the braille blank U+2800, which isn't
+    /// default-ignorable but draws as an empty cell.
+    public static func isInvisible(_ scalar: Unicode.Scalar) -> Bool {
+        isFormat(scalar) || scalar.properties.isDefaultIgnorableCodePoint || scalar.value == 0x2800
+    }
+
+    /// A line as the question shows it: set apart left to right (U+2066 to U+2069), so strong right-to-left letters
+    /// can't reorder the line on screen or pull in its number or a neighbour (K1004). A line holding its own bidi
+    /// control is refused before it gets here, so nothing inside can close the isolate early. Only what's shown gets
+    /// the marks: the line sent is the line as typed.
+    public static func isolated(_ line: String) -> String { "\u{2066}\(line)\u{2069}" }
+
+    /// The length a line counts for, in Unicode scalars (K1004).
+    public static func length(_ line: String) -> Int { line.unicodeScalars.count }
+
     /// A line that stops or restarts the server, under any namespace or capitalization and in any word, so
     /// `execute run stop` and `spigot:restart` count (ConsoleTiers.isPower). Nothing after it is sent.
     public static func endsBlock(_ line: String) -> Bool { ConsoleTiers.isPower(line) }
@@ -100,10 +121,10 @@ public enum ConsoleBlock {
         guard lines.count <= maxLines else { return .failure(.tooMany(lines.count)) }
         for (i, line) in lines.enumerated() {
             if line.unicodeScalars.contains(where: isControl) { return .failure(.control(line: i + 1)) }
-            if line.unicodeScalars.contains(where: isFormat) { return .failure(.format(line: i + 1)) }
-            if line.count > maxLineLength { return .failure(.tooLong(line: i + 1)) }
+            if line.unicodeScalars.contains(where: isInvisible) { return .failure(.format(line: i + 1)) }
+            if length(line) > maxLineLength { return .failure(.tooLong(line: i + 1)) }
         }
-        let total = lines.reduce(0) { $0 + $1.count }
+        let total = lines.reduce(0) { $0 + length($1) }
         if lines.count > 1, total > maxBlockCharacters { return .failure(.tooLongToShow(total)) }
         if let end = lines.firstIndex(where: endsBlock) {
             return .success(Plan(lines: Array(lines[...end]), afterEnd: Array(lines[(end + 1)...])))
@@ -115,7 +136,7 @@ public enum ConsoleBlock {
     public static func afterEndNote(_ plan: Plan) -> String? {
         guard let at = plan.endAt, !plan.afterEnd.isEmpty else { return nil }
         let n = plan.afterEnd.count
-        return "Line \(at) stops or restarts the server, so it goes last and the \(n == 1 ? "line" : "\(n) lines") after it \(n == 1 ? "isn't" : "aren't") sent: \(plan.afterEnd.joined(separator: " / "))"
+        return "Line \(at) stops or restarts the server, so it goes last and the \(n == 1 ? "line" : "\(n) lines") after it \(n == 1 ? "isn't" : "aren't") sent: \(plan.afterEnd.map(isolated).joined(separator: " / "))"
     }
 
     /// The question's title.
@@ -126,6 +147,22 @@ public enum ConsoleBlock {
     /// Every line that will be sent, numbered, in full and unchanged, as the question lists them.
     public static func confirmLines(_ plan: Plan) -> [String] {
         plan.lines.enumerated().map { "\($0.offset + 1). \($0.element)" }
+    }
+
+    /// One listed line in the question: its number in a column of its own, and the line isolated left to right, so a
+    /// wrapped line hangs under its own text and never starts at the left edge where a number would be (K1004).
+    public struct Row: Equatable, Sendable {
+        /// "1." and so on, drawn in the number column.
+        public let number: String
+        /// The line, isolated left to right, drawn beside the number.
+        public let text: String
+        /// What VoiceOver reads for the row: "Line 1: ..." with the line as sent.
+        public let spoken: String
+    }
+
+    /// The question's rows, in order: every line that will be sent, in full.
+    public static func confirmRows(_ plan: Plan) -> [Row] {
+        plan.lines.enumerated().map { Row(number: "\($0.offset + 1).", text: isolated($0.element), spoken: "Line \($0.offset + 1): \($0.element)") }
     }
 
     /// What the question says under the lines.

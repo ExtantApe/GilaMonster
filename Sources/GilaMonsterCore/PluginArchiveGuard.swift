@@ -176,4 +176,63 @@ public enum PluginArchiveGuard {
         guard let replaces, replaces.lowercased().hasSuffix(".jar.disabled"), finalName.lowercased().hasSuffix(".jar") else { return nil }
         return "\(shown(name)) was switched off (\(shown(replaces))). Its update was installed as \(shown(finalName)), so it's on now. Switch it off on the Plugins page if it should stay off."
     }
+
+    /// The log line when a restore puts a jar that's on in place of a switched-off copy (K1004, from the PR 67 review):
+    /// Paper loads every `.jar`, so the restore turns the plugin on, and that's said.
+    public static func restoreTurnsOnLine(name: String, replaced: String?, restored: String) -> String? {
+        guard let replaced, replaced.lowercased().hasSuffix(".jar.disabled"), restored.lowercased().hasSuffix(".jar") else { return nil }
+        return "\(shown(name)) was switched off (\(shown(replaced))). \(shown(restored)) was restored in its place, so it's on now. Switch it off on the Plugins page if it should stay off."
+    }
+
+    // MARK: An apply cut off part way (K1004, from the PR 67 review)
+
+    /// Written before an apply moves any plugin and removed when it ends. If GilaMonster quits or crashes part way, the
+    /// note is still there, and the next Start check works out from it which plugins were left only in the archive.
+    public static func applyNoteFile(_ paths: ServerPaths) -> URL { paths.meta.appendingPathComponent("plugin-apply-in-progress.json") }
 }
+
+/// What the plugins folder held when an apply began, written down before anything moved (K1004).
+public struct PluginApplyNote: Codable, Equatable, Sendable {
+    public struct Plugin: Codable, Equatable, Sendable {
+        public var fileName: String
+        public var enabled: Bool
+        public var name: String
+        public var sha1: String?
+    }
+    public var before: [Plugin]
+    /// The archive's names when the apply began, or nil when it couldn't be read.
+    public var archiveBefore: [String]?
+    /// Plugins removed or switched by the apply so far, on purpose.
+    public var removedOnPurpose: [String]
+
+    public init(before: [InstalledPlugin], archiveBefore: Set<String>?, removedOnPurpose: Set<String>) {
+        self.before = before.map { Plugin(fileName: $0.fileName, enabled: $0.enabled, name: $0.name, sha1: $0.digests?.sha1) }
+        self.archiveBefore = archiveBefore.map { $0.sorted() }
+        self.removedOnPurpose = removedOnPurpose.sorted()
+    }
+
+    /// The plugins as `PluginArchiveGuard.stranded` reads them. Only the name, file name, state and SHA-1 are used.
+    public var plugins: [InstalledPlugin] {
+        before.map { p in
+            InstalledPlugin(fileName: p.fileName, enabled: p.enabled, descriptor: PluginDescriptor(name: p.name),
+                            digests: p.sha1.map { Hashing.Digests(sha1: $0, sha256: "", sha512: "", md5: "") }, size: 0)
+        }
+    }
+
+    public static func save(_ note: PluginApplyNote, _ paths: ServerPaths) throws {
+        try JSONStore.save(note, to: PluginArchiveGuard.applyNoteFile(paths))
+    }
+
+    /// Nil when there's no note. Throws when there's one that can't be read, so it's never taken for none.
+    public static func load(_ paths: ServerPaths) throws -> PluginApplyNote? {
+        let file = PluginArchiveGuard.applyNoteFile(paths)
+        guard FileOps.exists(file) else { return nil }
+        return try JSONDecoder().decode(PluginApplyNote.self, from: Data(contentsOf: file))
+    }
+
+    public static func remove(_ paths: ServerPaths) throws {
+        let file = PluginArchiveGuard.applyNoteFile(paths)
+        if FileOps.exists(file) { try FileManager.default.removeItem(at: file) }
+    }
+}
+

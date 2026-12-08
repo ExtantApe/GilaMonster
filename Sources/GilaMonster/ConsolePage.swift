@@ -238,14 +238,26 @@ private struct ConsoleBlockSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             SheetTitle(ConsoleBlock.confirmTitle(plan, server: server))
+            // Each line's number sits in a column of its own and the line wraps beside it, so a wrapped part hangs
+            // under its own text and can't pass for a numbered line. Each line is set apart left to right, so
+            // right-to-left letters can't reorder it on screen (K1004).
             ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(ConsoleBlock.confirmLines(plan).enumerated()), id: \.offset) { _, line in
-                        Text(verbatim: line)
-                            .type(.mono)
-                            .foregroundStyle(Theme.ink)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 8, verticalSpacing: 6) {
+                    ForEach(Array(ConsoleBlock.confirmRows(plan).enumerated()), id: \.offset) { _, row in
+                        GridRow {
+                            Text(verbatim: row.number)
+                                .type(.mono)
+                                .foregroundStyle(Theme.muted)
+                                .gridColumnAlignment(.trailing)
+                            Text(verbatim: row.text)
+                                .type(.mono)
+                                .foregroundStyle(Theme.ink)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .environment(\.layoutDirection, .leftToRight)
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(row.spoken)
                     }
                 }
                 .textSelection(.enabled)
@@ -253,6 +265,7 @@ private struct ConsoleBlockSheet: View {
             }
             .frame(minHeight: 120, maxHeight: 360 * Theme.textFactor)
             .background(Theme.surface)
+            .accessibilityElement(children: .contain)
             .accessibilityLabel("The lines to send")
             Text(ConsoleBlock.confirmNote(plan))
                 .foregroundStyle(Theme.muted)

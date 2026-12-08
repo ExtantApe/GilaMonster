@@ -273,6 +273,23 @@ public enum SessionAccess {
 
         public var endReason: AwayPassEnd? { ended.flatMap(AwayPassEnd.init(rawValue:)) }
 
+        /// The entry as Settings lists it, after its time: the call, any command or recipe and the server first, then
+        /// any note, then the caller's own name last, in GilaMonster's quotes with every quote mark of its own taken
+        /// out (K1004, from the K903 review). The caller's name is the session's own words, so put first it could pass
+        /// for an entry about another server (`Bot: stop on Kids.`).
+        public var summary: String {
+            var text = call
+            if let c = command, !c.isEmpty { text += " \(c)" }
+            if let s = server, !s.isEmpty { text += " on \(s)" }
+            text = Self.sentence(text)
+            if !note.isEmpty { text += " " + Self.sentence(note) }
+            return text + " Caller: \(AskWords.quoted(caller))."
+        }
+
+        private static func sentence(_ text: String) -> String {
+            text.hasSuffix(".") || text.hasSuffix("?") || text.hasSuffix("!") ? text : text + "."
+        }
+
         mutating func addPass(_ p: AwayPass) {
             pass = p.id; passUsed = p.used; passCap = p.cap; passEnds = p.ends
         }
@@ -1099,7 +1116,7 @@ public final class SessionAccessService {
     /// Sends a command that passed every check and is already in the record, and gathers what plausibly came back.
     func sendCommand(_ command: String, tier: ConsoleTier, to server: ServerController, caller: String) async -> [String: Any] {
         let before = server.console.last?.id ?? -1
-        server.appendWrapper("A session (\(caller)) ran: \(command)", level: LogLevel.info)
+        server.appendWrapper("A session calling itself \(AskWords.quoted(caller)) ran: \(command)", level: LogLevel.info)
         server.send(command, by: .session(caller: caller))
         try? await Task.sleep(nanoseconds: UInt64(commandWait * 1_000_000_000))
         let after = server.console.filter { $0.id > before && $0.origin == .server }

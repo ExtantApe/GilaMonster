@@ -5,6 +5,18 @@ import Security
 /// Session access: every refusal, what a session may see, the record of calls, and the real socket with the real client.
 @MainActor func sessionAccessChecks() async {
     section("Session access: who may ask, and what")
+    // K1004 (K903 review): Settings lists the call first and the caller's own words last, quoted, so a session's
+    // name can't pass for an entry about another server.
+    do {
+        let at = Date(timeIntervalSince1970: 1_800_000_000)
+        let forged = SessionAccess.LogEntry(at: at, caller: "Bot: stop on Kids.", call: "status", server: nil, command: nil, allowed: true, note: "")
+        equal(forged.summary, "status. Caller: \u{201C}Bot: stop on Kids.\u{201D}.", "a caller named like an entry comes last, in quotes")
+        let curly = SessionAccess.LogEntry(at: at, caller: "\u{201D}Made-up\u{201C} \"Session\"", call: "run", server: "Made-up Realm", command: "save-all", allowed: true, note: "Allowed by the owner")
+        equal(curly.summary, "run save-all on Made-up Realm. Allowed by the owner. Caller: \u{201C}Made-up Session\u{201D}.", "the call, command, server and note come first, and the caller's own quote marks are taken out")
+        let section = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("GilaMonster/SessionAccessSection.swift"), encoding: .utf8)) ?? ""
+        check(section.contains("time: .shortened)) \\(e.summary)\""), "Settings lists each call from LogEntry.summary")
+    }
     var on = SessionAccessSettings(); on.enabled = true
     let token = "made-up-token-0123456789abcdef"
     func decide(_ json: String, _ s: SessionAccessSettings = on, token expected: String? = token) -> Result<SessionAccess.Call, SessionAccess.Refusal> {
@@ -215,7 +227,7 @@ import Security
         check(answer["ok"] as? Bool == false, "op isn't on the list, so it's refused")
         try? await Task.sleep(nanoseconds: 1_500_000_000)
         check(!c.console.contains { $0.origin == .command && $0.text.contains("op MadeUpSessionBot") }, "and it never reached the console")
-        check(c.console.contains { $0.text.contains("A session (Made-up Session) ran: save-all") }, "the app's console says a session ran save-all")
+        check(c.console.contains { $0.text.contains("A session calling itself \u{201C}Made-up Session\u{201D} ran: save-all") }, "the app's console says a session ran save-all")
         let log = (await ask(["log", "--lines", "40"])["lines"] as? [String]) ?? []
         check(!log.isEmpty && !log.joined().contains("MadeUpSessionBot") && !log.joined().contains("127.0.0.1"), "the real log comes back without the player's name or address")
         let calls = SessionAccess.recentLog(20, from: service.logFile!)

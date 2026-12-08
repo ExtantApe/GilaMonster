@@ -13,7 +13,7 @@ import Foundation
     equal(StopSource.keyboardShortcut.words(), "the Stop keyboard shortcut", "the keyboard shortcut")
     equal(StopSource.menu(keyPress: true), .keyboardShortcut, "the Server menu's item by a key press is the shortcut")
     equal(StopSource.menu(keyPress: false), .menu, "and by the pointer is the menu")
-    equal(StopSource.session(caller: "helper").words(), "a session (helper)", "a session, with the name it gave")
+    equal(StopSource.session(caller: "helper").words(), "a session calling itself \u{201C}helper\u{201D}", "a session, with the name it gave, in quotes")
     equal(StopSource.session(caller: "helper").caller, "helper", "and that name is kept on its own too")
     equal(StopSource.quit.words(), "quitting GilaMonster", "a quit")
     equal(StopSource.mac(.shutdown).words(), "the Mac shutting down", "the Mac shutting down")
@@ -86,7 +86,7 @@ import Foundation
     equal(say(StopRecord.asked(.mac(.shutdown), restart: false, date: at)),
           "Last stop: asked for on Nov 26, 2026 at 12:02 AM, from the Mac shutting down. GilaMonster didn't see the server exit.", "an ask with no exit seen")
     equal(say(StopRecord.exited(code: 0, outcome: .stopped, ask: StopRecord.asked(.session(caller: "helper"), restart: true, date: at), date: at)),
-          "Last restart: Nov 26, 2026 at 12:02 AM, from a session (helper). Exit code 0.", "a restart")
+          "Last restart: Nov 26, 2026 at 12:02 AM, from a session calling itself \u{201C}helper\u{201D}. Exit code 0.", "a restart")
     equal(say(StopRecord.exited(code: 137, outcome: .stopped, ask: StopRecord.asked(.quit, restart: false, date: at), note: "GilaMonster forced it to stop after it didn't shut down", date: at)),
           "Last stop: Nov 26, 2026 at 12:02 AM, from quitting GilaMonster. Exit code 137. GilaMonster forced it to stop after it didn't shut down.", "a forced stop says so")
     for line in [say(alone), say(exit)] { check(!line.contains("—") && !line.contains("–"), "no dashes in it") }
@@ -99,7 +99,7 @@ import Foundation
     check(controller.contains("public func stop(by source: StopSource) {") && controller.contains("public func forceStop(by source: StopSource) {")
           && controller.contains("public func restart(reason: String = \"Restart\", by source: StopSource) {") && controller.contains("public func stopExternalServer(by source: StopSource) async -> Bool {"),
           "stop, force stop, restart and stopping a left-over server can't be called without a source")
-    check(controller.contains("if ConsoleTiers.root(text) == \"stop\" {\n            noteStopAsked(source)"), "stop typed in the console is noted before it's sent")
+    check(controller.contains("if ConsoleTiers.stopsServer(text) {\n            noteStopAsked(source)"), "stop typed in the console, or `execute run stop`, is noted before it's sent (K1004)")
     check(controller.contains("ask: stopAsk,\n                                     ownShutdown: sawShutdown, crashInLog: sawCrash, note: stopNote)"), "every exit is written with what asked, or as from outside")
     check(source(app, "OverviewPage.swift").contains("server.stop(by: .button(\"Overview\"))") && source(app, "RootView.swift").contains("server.stop(by: .button(\"toolbar\"))"), "the Stop buttons say which they are")
     let model = source(app, "AppModel.swift")
