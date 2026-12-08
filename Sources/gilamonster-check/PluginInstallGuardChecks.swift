@@ -128,6 +128,7 @@ import Foundation
 
     await installGuardServerChecks()
     await pluginMoveRollbackChecks()
+    await pluginArchiveGuardChecks()
     await trialCopyOutwardChecks()
     await culpritSearchOutwardChecks()
     await copyLaunchGuardChecks()
