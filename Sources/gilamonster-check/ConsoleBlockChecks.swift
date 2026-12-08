@@ -61,7 +61,7 @@ import Foundation
         equal(plan.lines, ["say a", "minecraft:STOP"], "a stop in the middle ends the block and goes last")
         equal(plan.afterEnd, ["say b", "say c"], "and the lines after it are held back")
         equal(plan.endAt, 2, "the stop's line number is known")
-        check(ConsoleBlock.afterEndNote(plan)?.contains("2 lines after it aren't sent: say b / say c") == true, "the note names them: \(ConsoleBlock.afterEndNote(plan) ?? "none")")
+        check(ConsoleBlock.afterEndNote(plan)?.contains("2 lines after it aren't sent: \u{2066}say b\u{2069} / \u{2066}say c\u{2069}") == true, "the note names them: \(ConsoleBlock.afterEndNote(plan) ?? "none")")
     } else { check(false, "a block with a stop in the middle is planned") }
     for stop in ["stop", "/stop", "STOP", "/Minecraft:Stop", "bukkit:stop now"] {
         equal(lines("say a\n\(stop)\nsay b"), ["say a", stop], "a stop under any namespace or case ends the block: \(stop)")
@@ -95,12 +95,96 @@ import Foundation
     } else { check(false, "a block of \(ConsoleBlock.maxLines) long lines is planned") }
     if let p = plan("say a\nrestart\nsay b") {
         equal(ConsoleBlock.confirmLines(p), ["1. say a", "2. restart"], "the question lists only what will be sent")
-        check(ConsoleBlock.confirmNote(p).contains("aren't sent") == false && ConsoleBlock.confirmNote(p).contains("isn't sent: say b"), "and names what won't be: \(ConsoleBlock.confirmNote(p))")
+        check(ConsoleBlock.confirmNote(p).contains("aren't sent") == false && ConsoleBlock.confirmNote(p).contains("isn't sent: \u{2066}say b\u{2069}"), "and names what won't be: \(ConsoleBlock.confirmNote(p))")
         equal(ConsoleBlock.confirmTitle(p, server: "Made-up Realm"), "Send 2 lines to Made-up Realm?", "its title counts the lines that go")
     }
     let wide = (1...3).map { "say \($0) " + String(repeating: "x", count: 3_000) }.joined(separator: "\n")
     if case .failure(.tooLongToShow) = ConsoleBlock.plan(wide) { check(true, "a block too long to show in full is refused") } else { check(false, "a block too long to show in full is refused") }
     check(plan("say " + String(repeating: "x", count: 20_000)) != nil, "a single long line still goes, with only the line limit")
+
+    section("Owner's console: blank fillers, accent marks, line order and the stop rule (K1004, PR 68 review)")
+    // Default-ignorable code points and the braille blank show nothing, so they're refused like format characters.
+    for (cf, label) in [("\u{3164}", "the Hangul filler"), ("\u{115F}", "the Hangul choseong filler"), ("\u{1160}", "the Hangul jungseong filler"),
+                        ("\u{FFA0}", "the halfwidth Hangul filler"), ("\u{2800}", "the braille blank"), ("\u{034F}", "the combining grapheme joiner"),
+                        ("\u{FE0F}", "an emoji style mark"), ("\u{E0100}", "a variation selector supplement")] {
+        check(ConsoleBlock.isInvisible(cf.unicodeScalars.first!), "\(label) counts as invisible")
+        equal(problem("list\nsay a\(cf)b"), .format(line: 2), "\(label) refuses the whole block, naming line 2")
+        equal(problem("op Made\(cf)UpKid"), .format(line: 1), "and one line with \(label) too")
+    }
+    check(!ConsoleBlock.isInvisible("a") && !ConsoleBlock.isInvisible("\u{00E9}") && !ConsoleBlock.isInvisible("\u{05D0}"), "letters, accented or right-to-left, aren't invisible")
+    check(ConsoleBlock.Problem.format(line: 1).message.contains("blank filler"), "the refusal names blank fillers among the invisible characters")
+    // Caps count Unicode scalars, so stacked accent marks can't fit far more than the limit into one line.
+    let stacked = "say a" + String(repeating: "\u{0301}", count: ConsoleBlock.maxLineLength)
+    equal(stacked.count, 5, "a line of stacked accent marks is only 5 characters to Swift")
+    equal(problem("list\n" + stacked), .tooLong(line: 2), "and still refused as too long, counting each mark")
+    equal(ConsoleBlock.length("e\u{0301}"), 2, "an accented letter written with a combining mark counts as two")
+    check(ConsoleBlock.Problem.tooLong(line: 1).message.contains("each accent mark counts as one"), "the refusal says how characters are counted")
+    let wideMarks = (1...3).map { "say \($0) " + String(repeating: "\u{0301}", count: 3_000) }.joined(separator: "\n")
+    if case .failure(.tooLongToShow) = ConsoleBlock.plan(wideMarks) { check(true, "the block total counts accent marks too") } else { check(false, "the block total counts accent marks too") }
+    // Each listed line is isolated left to right, so right-to-left letters can't reorder it or its neighbours.
+    equal(ConsoleBlock.isolated("say \u{05D0}\u{05D1} 1"), "\u{2066}say \u{05D0}\u{05D1} 1\u{2069}", "a listed line is wrapped in a left-to-right isolate")
+    if let p = plan("say \u{05E9}\u{05DC}\u{05D5}\u{05DD} 2\nlist") {
+        let rows = ConsoleBlock.confirmRows(p)
+        equal(rows.map(\.number), ["1.", "2."], "each row's number sits in its own column")
+        equal(rows.first?.text, "\u{2066}say \u{05E9}\u{05DC}\u{05D5}\u{05DD} 2\u{2069}", "and its text is isolated, unchanged inside")
+        equal(rows.last?.spoken, "Line 2: list", "VoiceOver hears the line number, then the line")
+    } else { check(false, "a block with right-to-left letters is planned") }
+    if let p = plan("say a\nstop\nsay \u{05D0}b") {
+        check(ConsoleBlock.afterEndNote(p)?.contains("\u{2066}say \u{05D0}b\u{2069}") == true, "the lines held back after a stop are isolated too")
+    }
+    // Only a real stop gets a typed stop's handling; stop as any other word just ends the block.
+    for (command, stops) in [("stop", true), ("minecraft:stop", true), ("/Minecraft:STOP now", true), ("execute run stop", true),
+                             ("execute run execute run minecraft:stop", true), ("Execute Run Stop", true),
+                             ("say stop", false), ("restart", false), ("spigot:restart", false), ("execute run say stop", false), ("execute as stop", false),
+                             // K1004 review: a condition may fail and a context may match no one, so these get no stop handling.
+                             ("execute if entity @a run stop", false), ("execute unless entity @a run stop", false),
+                             ("execute run execute if score x y matches 1 run stop", false), ("execute as @a at @s run stop", false),
+                             ("execute positioned 0 0 0 run stop", false), ("execute", false), ("execute run", false), ("execute if run stop", false)] {
+        equal(ConsoleTiers.stopsServer(command), stops, "\(command) \(stops ? "stops" : "doesn't stop") the server")
+    }
+    for power in ["execute if entity @a run stop", "execute unless entity @a run stop", "execute as @a at @s run stop"] {
+        check(ConsoleBlock.endsBlock(power), "\(power) still ends a block, though it gets no stop handling")
+    }
+    let sheet = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("GilaMonster/ConsolePage.swift"), encoding: .utf8)) ?? ""
+    check(sheet.contains("ConsoleBlock.confirmRows(plan)") && sheet.contains(".gridColumnAlignment(.trailing)"), "the sheet lists rows from confirmRows, with the numbers in their own column")
+    check(sheet.contains(".environment(\\.layoutDirection, .leftToRight)"), "each listed line is laid out left to right")
+    check(sheet.contains(".accessibilityElement(children: .contain)\n            .accessibilityLabel(\"The lines to send\")"), "the sheet's list is one container VoiceOver can enter")
+    check(sheet.contains(".accessibilityLabel(row.spoken)"), "and each row is read as its line number and line")
+    // K1004 review: the label sits on the line's own cell and the number cell is hidden, so nothing is read twice.
+    check(sheet.contains(".gridColumnAlignment(.trailing)\n                                .accessibilityHidden(true)"), "the number cell is hidden from VoiceOver")
+    check(sheet.contains(".environment(\\.layoutDirection, .leftToRight)\n                                .accessibilityLabel(row.spoken)"), "and the line's own cell carries the Line N label")
+    check(!sheet.contains(".accessibilityElement(children: .ignore)"), "no grid row folds its cells into one element")
+
+    section("Owner's console: a listed line copied back, and unusual spaces (K1004 review)")
+    // Selecting a listed line copies its isolate marks; pasting it back sends the line without them.
+    equal(ConsoleBlock.unwrapped("\u{2066}say b\u{2069}"), "say b", "one whole-line isolate pair is taken off")
+    equal(ConsoleBlock.unwrapped("say b"), "say b", "a plain line is left alone")
+    equal(plan(ConsoleBlock.isolated("say b"))?.lines, ["say b"], "a listed line pasted back is planned without its marks")
+    equal(plan("  \u{2066}say b\u{2069}  ")?.lines, ["say b"], "with spaces round it too")
+    if let p = plan("say a\nsay \u{05D0}\u{05D1} 2\nlist") {
+        let copied = ConsoleBlock.confirmRows(p).map(\.text).joined(separator: "\n")
+        equal(plan(copied)?.lines, p.lines, "every listed line copied together plans back to the same lines")
+    } else { check(false, "a three-line block is planned") }
+    for (raw, label) in [("\u{2066}say b", "an opening mark with no closing one"), ("say b\u{2069}", "a closing mark with no opening one"),
+                         ("say \u{2066}b\u{2069}", "a pair inside the line"), ("\u{2066}\u{2066}say b\u{2069}\u{2069}", "a double pair"),
+                         ("\u{2066}say \u{202E}b\u{2069}", "another invisible character inside the pair")] {
+        equal(problem(raw), .format(line: 1), "\(label) is still refused")
+    }
+    if let p = plan("say a\nstop\nsay b\nsay c"), let note = ConsoleBlock.afterEndNote(p) {
+        // Its marks sit mid-line, so the whole-line unwrap doesn't apply.
+        check(problem(note) == .format(line: 1), "the held-back note copied whole is still refused")
+    } else { check(false, "a block with lines after a stop has a note") }
+    // Spaces other than the plain one look like a space but aren't one to the server, so they're refused.
+    for (space, label) in [("\u{00A0}", "a no-break space"), ("\u{3000}", "an ideographic space"), ("\u{2000}", "an en quad"),
+                           ("\u{2009}", "a thin space"), ("\u{200A}", "a hair space"), ("\u{202F}", "a narrow no-break space"),
+                           ("\u{205F}", "a medium mathematical space"), ("\u{1680}", "the Ogham space mark"), ("\u{FFFC}", "the object replacement character")] {
+        check(ConsoleBlock.isInvisible(space.unicodeScalars.first!), "\(label) counts as invisible")
+        equal(problem("list\nop Made\(space)UpKid"), .format(line: 2), "\(label) refuses the whole block, naming line 2")
+        equal(problem("op Made\(space)UpKid"), .format(line: 1), "and one line with \(label) too")
+    }
+    check(!ConsoleBlock.isInvisible(" ") && !ConsoleBlock.isInvisible("\t"), "the plain space and a tab aren't invisible")
+    check(ConsoleBlock.Problem.format(line: 1).message.contains("unusual space"), "the refusal names unusual spaces")
 
     section("Owner's console: a block reaches the process in order (K1132, K1080)")
     let savedGap = ServerController.consoleBlockGap
@@ -179,6 +263,10 @@ import Foundation
         c.send("op Made\u{202E}UpKid", by: .session(caller: "Made-up Session"))
         try? await Task.sleep(for: .milliseconds(100))
         check(echo.received.isEmpty, "and send refuses one too, from any caller")
+        c.send("say Made\u{3164}UpKid", by: .session(caller: "Made-up Session"))
+        c.send("say \u{2800}", by: .console)
+        try? await Task.sleep(for: .milliseconds(100))
+        check(echo.received.isEmpty, "send refuses a Hangul filler and the braille blank too")
         check(c.sendConsole("say plain"), "one plain line still goes without a question")
         await checkUntil(5, "it arrives") { echo.received == ["say plain"] }
     }
@@ -188,7 +276,7 @@ import Foundation
         let stopFile = StopLog.file(c.paths)
         let asksBefore = StopLog.read(stopFile).filter { $0.event == .asked }.count
         check(sendYes(c, "say a\nMinecraft:Stop\nsay b\nsay c"), "a block with a stop in the middle is taken")
-        check(warned(c).contains { $0.contains("Line 2 stops or restarts the server") && $0.contains("say b / say c") }, "the console says up front which lines won't be sent: \(warned(c))")
+        check(warned(c).contains { $0.contains("Line 2 stops or restarts the server") && $0.contains("\u{2066}say b\u{2069} / \u{2066}say c\u{2069}") }, "the console says up front which lines won't be sent: \(warned(c))")
         await checkUntil(5, "the stop arrives") { echo.received.count >= 2 }
         try? await Task.sleep(for: .milliseconds(150))
         equal(echo.received, ["say a", "Minecraft:Stop"], "the stop goes last and the lines after it never reach the process")
@@ -211,7 +299,29 @@ import Foundation
             equal(echo.received, ["say a", power], "\(power) goes last and the line after it never reaches the process")
             check(warned(c).contains { $0.contains("Line 2 stops or restarts the server") && $0.contains("say b") }, "and the console names it")
             check(c.consoleBlockLeft.isEmpty, "nothing is left waiting")
+            // K1004: execute run stop is handled as a stop; a restart is passed on as typed.
+            if name == "execute" { equal(c.state, .stopping, "execute run stop is handled as a stop") } else { equal(c.state, .running, "a restart is passed on as typed, with no stop handling") }
         }
+    }
+    if let (c, echo) = running("say-stop") {
+        check(sendYes(c, "say stop\nsay b"), "a block with stop as a word is taken")
+        try? await Task.sleep(for: .milliseconds(150))
+        equal(echo.received, ["say stop"], "it ends the block")
+        equal(c.state, .running, "but isn't handled as a stop, so a running server isn't shown as stopping")
+    }
+    if let (c, echo) = running("if-stop") {
+        check(sendYes(c, "execute if entity @a run stop\nsay b"), "a block with a stop under a condition is taken")
+        try? await Task.sleep(for: .milliseconds(150))
+        equal(echo.received, ["execute if entity @a run stop"], "it ends the block")
+        equal(c.state, .running, "but the condition may fail, so it isn't handled as a stop")
+    }
+    if let (c, echo) = running("copied-back") {
+        check(c.sendConsole(ConsoleBlock.isolated("say b")), "a listed line copied from the question and pasted back is taken")
+        c.send("op Made\u{00A0}UpKid")
+        check(!c.sendConsole("say a\u{3000}b"), "a line with an ideographic space is refused")
+        try? await Task.sleep(for: .milliseconds(150))
+        equal(echo.received, ["say b"], "only the pasted line reaches the server, without its marks")
+        check(warned(c).contains { $0.contains("invisible character") && $0.contains("unusual space") }, "and a one-line send with a no-break space is refused, saying why")
     }
 
     section("Owner's console: the rest is held back when the server goes (K1132)")

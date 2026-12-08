@@ -307,6 +307,159 @@ import Foundation
         check(!oddText.unicodeScalars.contains { [0x202E, 0x0A, 0x0D, 0x200B, 0x2066].contains($0.value) }, "control and bidi characters are taken out of the names shown")
         check(oddText.contains("MadeUpOdd"), "and the rest of the name is kept")
 
+        // K1004 (PR 67 review lows). Each starts from empty folders and no list or note.
+        func resetAll() throws {
+            try reset()
+            try PluginApplyNote.remove(paths)
+        }
+        let note = PluginArchiveGuard.applyNoteFile(paths)
+
+        // 19. The note is written before any plugin moves and removed when the apply ends.
+        try resetAll()
+        makeJar(paths.plugins.appendingPathComponent("MadeUpPost-1.0.jar"), yaml: yaml("MadeUpPost", "1.0"))
+        await r.refreshPlugins()
+        var noteDuringMove = false
+        r.pluginMoveFault = { _, _ in if FileOps.exists(note) { noteDuringMove = true } }
+        r.enqueue(PendingChange(kind: .pluginToggle(fileName: "MadeUpPost-1.0.jar", enable: false), summary: "Switch off MadeUpPost"))
+        await r.applyPending()
+        r.pluginMoveFault = nil
+        check(noteDuringMove, "the in-progress note is there while plugins move")
+        check(!FileOps.exists(note), "and removed when the apply ends")
+
+        // 20. An apply cut off part way: a note left behind, and a jar that went to the archive and never came back.
+        try resetAll()
+        makeJar(paths.plugins.appendingPathComponent("MadeUpLamp-1.0.jar"), yaml: yaml("MadeUpLamp", "1.0"))
+        makeJar(paths.plugins.appendingPathComponent("MadeUpRope-1.0.jar"), yaml: yaml("MadeUpRope", "1.0"))
+        try PluginApplyNote.save(PluginApplyNote(before: await PluginScanner.scan(paths), archiveBefore: [], removedOnPurpose: []), paths)
+        try FileOps.ensureDir(paths.pluginArchive)
+        try FileManager.default.moveItem(at: paths.plugins.appendingPathComponent("MadeUpLamp-1.0.jar"), to: paths.pluginArchive.appendingPathComponent("MadeUpLamp-1.0.jar"))
+        let afterCrash = controller()
+        await afterCrash.refreshPlugins()
+        do {
+            let b = await afterCrash.pluginArchiveBlocker()
+            equal(b?.title, "MadeUpLamp is only in the plugin archive", "after a cut-off apply, a relaunch refuses Start for the plugin left in the archive")
+        }
+        check(logged(afterCrash, "An earlier plugin change was cut off before it finished. Only in the plugin archive now: MadeUpLamp (kept as MadeUpLamp-1.0.jar)"), "and the log says why")
+        check(!FileOps.exists(note), "the note goes once the entry is written down")
+        check(PluginArchiveGuard.load(paths).contains { $0.key == "madeuplamp" } && !PluginArchiveGuard.load(paths).contains { $0.key == "madeuprope" }, "only the missing plugin is written down")
+
+        // 21. A plugin removed on purpose before the cut is noted as such and doesn't refuse Start.
+        try resetAll()
+        makeJar(paths.plugins.appendingPathComponent("MadeUpRope-1.0.jar"), yaml: yaml("MadeUpRope", "1.0"))
+        try PluginApplyNote.save(PluginApplyNote(before: await PluginScanner.scan(paths), archiveBefore: [], removedOnPurpose: ["MadeUpRope-1.0.jar"]), paths)
+        try FileManager.default.moveItem(at: paths.plugins.appendingPathComponent("MadeUpRope-1.0.jar"), to: paths.pluginArchive.appendingPathComponent("MadeUpRope-1.0.jar"))
+        do { let b = await afterCrash.pluginArchiveBlocker(); check(b == nil, "a plugin the cut-off apply removed on purpose doesn't refuse Start") }
+        check(!FileOps.exists(note), "and the note is gone")
+
+        // 22. A note that can't be read refuses Start and holds plugin changes back, and is left as it was.
+        try resetAll()
+        makeJar(paths.plugins.appendingPathComponent("MadeUpRope-1.0.jar"), yaml: yaml("MadeUpRope", "1.0"))
+        write("{ not a note", note)
+        await afterCrash.refreshPlugins()
+        do { let b = await afterCrash.pluginArchiveBlocker(); equal(b?.title, "An unfinished plugin change can't be checked", "an unreadable note refuses Start") }
+        afterCrash.enqueue(PendingChange(kind: .pluginRemove(fileName: "MadeUpRope-1.0.jar"), summary: "Remove MadeUpRope"))
+        await afterCrash.applyPending()
+        equal(names(paths.plugins), ["MadeUpRope-1.0.jar"], "and a plugin change is held back while it stands")
+        check(afterCrash.pending.first?.conflict?.contains("Plugin changes were held back") == true, "with the reason on the change")
+        equal(try? String(contentsOf: note, encoding: .utf8), "{ not a note", "the unreadable note is left as it was")
+        for p in afterCrash.pending { afterCrash.discard(p) }
+
+        // 23. A note that can't be written holds plugin changes back: nothing moves without one.
+        try resetAll()
+        makeJar(paths.plugins.appendingPathComponent("MadeUpRope-1.0.jar"), yaml: yaml("MadeUpRope", "1.0"))
+        await afterCrash.refreshPlugins()
+        do {
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: paths.meta.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: paths.meta.path) }
+            afterCrash.enqueue(PendingChange(kind: .pluginRemove(fileName: "MadeUpRope-1.0.jar"), summary: "Remove MadeUpRope"))
+            await afterCrash.applyPending()
+        }
+        equal(names(paths.plugins), ["MadeUpRope-1.0.jar"], "a plugin change is held back when the note can't be written")
+        for p in afterCrash.pending { afterCrash.discard(p) }
+
+        // 23b. K1004 review: the note can't be updated after an on-purpose remove (its folder turns read-only during
+        // the move). The failure is logged, the stale note keeps the safe direction, and a relaunch refuses Start.
+        let jsonStore = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("GilaMonsterCore/Support.swift"), encoding: .utf8)) ?? ""
+        let guardSource = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("GilaMonsterCore/PluginArchiveGuard.swift"), encoding: .utf8)) ?? ""
+        check(jsonStore.contains("try encoder.encode(value).write(to: url, options: .atomic)"), "JSONStore writes through a temp file and a rename")
+        check(guardSource.contains("try JSONStore.save(note, to: PluginArchiveGuard.applyNoteFile(paths))"), "and the apply note is saved through JSONStore")
+        try resetAll()
+        makeJar(paths.plugins.appendingPathComponent("MadeUpRope-1.0.jar"), yaml: yaml("MadeUpRope", "1.0"))
+        await afterCrash.refreshPlugins()
+        do {
+            afterCrash.pluginMoveFault = { _, _ in try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: paths.meta.path) }
+            defer {
+                afterCrash.pluginMoveFault = nil
+                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: paths.meta.path)
+            }
+            afterCrash.enqueue(PendingChange(kind: .pluginRemove(fileName: "MadeUpRope-1.0.jar"), summary: "Remove MadeUpRope"))
+            await afterCrash.applyPending()
+        }
+        if getuid() != 0 {
+            equal(names(paths.plugins), [], "the plugin is removed though its note can't be updated")
+            check(logged(afterCrash, "GilaMonster couldn't note that MadeUpRope-1.0.jar was removed on purpose"), "the failed note update is logged")
+            check(logged(afterCrash, "GilaMonster couldn't clear its note of this plugin change"), "and so is the note that couldn't be cleared")
+            let stale = try? PluginApplyNote.load(paths)
+            equal(stale?.removedOnPurpose, [], "the note left behind still lists nothing as on purpose")
+            let relaunched = controller()
+            await relaunched.refreshPlugins()
+            do {
+                let b = await relaunched.pluginArchiveBlocker()
+                equal(b?.title, "MadeUpRope is only in the plugin archive", "so a relaunch refuses Start, the safe direction")
+            }
+        }
+        for p in afterCrash.pending { afterCrash.discard(p) }
+
+        // 24. A switch that found no file isn't counted as on purpose: an update that left the jar in the archive,
+        // followed by a switch of that same jar, still refuses Start.
+        try resetAll()
+        makeJar(paths.plugins.appendingPathComponent("MadeUpGate-1.0.jar"), yaml: yaml("MadeUpGate", "1.0"))
+        await r.refreshPlugins()
+        r.pluginMoveFault = failBoth("MadeUpGate-1.1.jar", "MadeUpGate-1.0.jar")
+        r.enqueue(update("MadeUpGate", from: "1.0", to: "1.1"))
+        r.enqueue(PendingChange(kind: .pluginToggle(fileName: "MadeUpGate-1.0.jar", enable: false), summary: "Switch off MadeUpGate"))
+        await r.applyPending()
+        r.pluginMoveFault = nil
+        for p in r.pending { r.discard(p) }
+        do { let b = await r.pluginArchiveBlocker(); equal(b?.title, "MadeUpGate is only in the plugin archive", "a switch that found no file doesn't hide the plugin left in the archive") }
+
+        // 25. Restore reads the folder again: a jar that's on, added since the last scan, isn't replaced by a switched-off copy.
+        try resetAll()
+        await r.refreshPlugins()
+        makeJar(paths.plugins.appendingPathComponent("MadeUpHorn-2.0.jar"), yaml: yaml("MadeUpHorn", "2.0"))
+        makeJar(paths.pluginArchive.appendingPathComponent("MadeUpHorn-1.0.jar.disabled"), yaml: yaml("MadeUpHorn", "1.0"))
+        var stale = ""
+        do { try await r.restorePlugin(fileName: "MadeUpHorn-1.0.jar.disabled") } catch { stale = error.localizedDescription }
+        check(stale.contains("Restoring it would turn the plugin off"), "a restore checks the folder as it is now, not the last scan: \(stale)")
+        equal(names(paths.plugins), ["MadeUpHorn-2.0.jar"], "and the jar that's on stays")
+
+        // 26. A restore of a jar that's on over a switched-off copy says it turns the plugin on.
+        try resetAll()
+        makeJar(paths.plugins.appendingPathComponent("MadeUpHorn-1.0.jar.disabled"), yaml: yaml("MadeUpHorn", "1.0"))
+        makeJar(paths.pluginArchive.appendingPathComponent("MadeUpHorn-2.0.jar"), yaml: yaml("MadeUpHorn", "2.0"))
+        r.clearConsole()
+        do { try await r.restorePlugin(fileName: "MadeUpHorn-2.0.jar") } catch { failures.append("restoring MadeUpHorn-2.0.jar threw: \(error)") }
+        equal(names(paths.plugins), ["MadeUpHorn-2.0.jar"], "the restored jar took the switched-off copy's place")
+        check(logged(r, "MadeUpHorn was switched off (MadeUpHorn-1.0.jar.disabled). MadeUpHorn-2.0.jar was restored in its place, so it's on now."), "and the log says the plugin is on now")
+        check(PluginArchiveGuard.restoreTurnsOnLine(name: "MadeUpHorn", replaced: "MadeUpHorn-1.0.jar", restored: "MadeUpHorn-2.0.jar") == nil, "a restore over a jar that was on says nothing extra")
+        check(PluginArchiveGuard.restoreTurnsOnLine(name: "MadeUpHorn", replaced: nil, restored: "MadeUpHorn-2.0.jar") == nil, "nor does one with nothing to replace")
+
+        // 27. Names from inside a jar are cleaned in restore and put-back messages.
+        try resetAll()
+        makeJar(paths.plugins.appendingPathComponent("MadeUpOdd-2.0.jar"), yaml: yaml("Made\u{202E}UpOdd", "2.0"))
+        makeJar(paths.pluginArchive.appendingPathComponent("MadeUpOdd-1.0.jar"), yaml: yaml("Made\u{202E}UpOdd", "1.0"))
+        r.pluginMoveFault = { _, to in
+            if to.deletingLastPathComponent().lastPathComponent == "plugins", to.lastPathComponent == "MadeUpOdd-1.0.jar" { throw madeUpError }
+        }
+        var oddRestore = ""
+        do { try await r.restorePlugin(fileName: "MadeUpOdd-1.0.jar") } catch { oddRestore = error.localizedDescription }
+        r.pluginMoveFault = nil
+        check(oddRestore.contains("MadeUpOdd's jar was put back") && !oddRestore.unicodeScalars.contains { $0.value == 0x202E },
+              "a restore message shows the plugin's name with its bidi marks taken out: \(oddRestore)")
+        try resetAll()
+
         // 9. Start and the start checks both ask the guard, after the waiting changes as well as before them, and Start stops there.
         let core = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("GilaMonsterCore/ServerController.swift")
         let text = (try? String(contentsOf: core, encoding: .utf8)) ?? ""

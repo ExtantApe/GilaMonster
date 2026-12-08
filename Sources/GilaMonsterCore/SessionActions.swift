@@ -481,7 +481,7 @@ extension SessionAccessService {
         if needsRecipe.contains(action) {
             guard !recipe.isEmpty, recipe.count <= 64, !recipeKey.isEmpty else { return refuse("Name a recipe.") }
             if action != .recipeSet, action != .hostingRemove, !ResourcePacks.recipeNames().contains(recipeKey) {
-                return refuse("There's no recipe called \"\(recipe.prefix(64))\". Recipes: \(ResourcePacks.recipeNames().joined(separator: ", ")).")
+                return refuse("There's no recipe called \(AskWords.quoted(String(recipe.prefix(64)))). Recipes: \(ResourcePacks.recipeNames().joined(separator: ", ")).")
             }
         }
         let player = request.player?.trimmingCharacters(in: .whitespaces) ?? ""
@@ -514,8 +514,8 @@ extension SessionAccessService {
                 return refuse(OutsideCopy.stopRefusal(server.outsideCopy, server: server.profile.name)!)
             case .stop where server.state != .running && outsidePID == nil, .restart where server.state != .running:
                 return refuse("\(server.profile.name) isn't running under GilaMonster (it's \(server.state.inSentence)).")
-            case .publish where ResourcePacks.history(recipe).isEmpty: return refuse("\(recipe) has no build yet. Build it first.")
-            case .hostingRemove where server.packHostSettings.recipes[recipeKey] == nil: return refuse("\(recipe) has no pack address here.")
+            case .publish where ResourcePacks.history(recipe).isEmpty: return refuse("\(AskWords.quoted(recipe)) has no build yet. Build it first.")
+            case .hostingRemove where server.packHostSettings.recipes[recipeKey] == nil: return refuse("\(AskWords.quoted(recipe)) has no pack address here.")
             default: break
             }
         }
@@ -747,7 +747,7 @@ extension SessionAccessService {
 
             case .start:
                 let server = server!
-                server.appendWrapper("A session (\(caller)) started the server.", level: .info)
+                server.appendWrapper("A session calling itself \(AskWords.quoted(caller)) started the server.", level: .info)
                 await server.start()
                 var out: [String: Any] = ["state": server.state.title]
                 if !server.blockers.isEmpty { out["blockers"] = server.blockers.map(\.title) }
@@ -756,24 +756,24 @@ extension SessionAccessService {
             case .stop:
                 let server = server!
                 if let pid = outsidePID {
-                    server.appendWrapper("A session (\(caller)) asked to stop the copy running outside GilaMonster (process \(pid)), with the owner's yes.", level: .info)
+                    server.appendWrapper("A session calling itself \(AskWords.quoted(caller)) asked to stop the copy running outside GilaMonster (process \(pid)), with the owner's yes.", level: .info)
                     guard await server.stopExternalServer(by: .session(caller: caller)) else {
                         return refuse("GilaMonster didn't signal process \(pid): it was no longer the copy of \(server.profile.name) the owner was asked about, or the stop was called off. Nothing was stopped.")
                     }
                     return done(Self.stopReply(server))
                 }
-                server.appendWrapper("A session (\(caller)) stopped the server.", level: .info)
+                server.appendWrapper("A session calling itself \(AskWords.quoted(caller)) stopped the server.", level: .info)
                 server.stop(by: .session(caller: caller))
                 return done(Self.stopReply(server))
 
             case .restart:
                 let server = server!
-                server.restart(reason: "Restart asked for by a session (\(caller))", by: .session(caller: caller))
+                server.restart(reason: "Restart asked for by a session calling itself \(AskWords.quoted(caller))", by: .session(caller: caller))
                 return done(Self.stopReply(server))
 
             case .publish:
                 let server = server!
-                guard let newest = ResourcePacks.history(recipeKey).first else { return refuse("\(recipe) has no build yet.") }
+                guard let newest = ResourcePacks.history(recipeKey).first else { return refuse("\(AskWords.quoted(recipe)) has no build yet.") }
                 let made = try server.publishPack(recipe: recipeKey, sha1: newest.sha1)
                 return done(["recipe": recipeKey, "sha1": made.sha1, "url": made.url])
 

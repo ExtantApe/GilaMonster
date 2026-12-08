@@ -56,7 +56,7 @@ public enum StopSource: Equatable, Sendable {
         }
     }
 
-    /// In words, to follow "from": "the Stop button (Overview)", "a session (helper)".
+    /// In words, to follow "from": "the Stop button (Overview)", "a session calling itself “helper”".
     public func words(restart: Bool = false) -> String {
         let verb = restart ? "Restart" : "Stop"
         switch self {
@@ -64,7 +64,7 @@ public enum StopSource: Equatable, Sendable {
         case .menu: return "\(verb) in the Server menu"
         case .menuBar: return "\(verb) in the menu bar"
         case .keyboardShortcut: return "the \(verb) keyboard shortcut"
-        case .session(let caller): return "a session (\(StopLog.clip(caller)))"
+        case .session(let caller): return "a session calling itself \(AskWords.quoted(StopLog.clip(caller)))"
         case .quit: return "quitting GilaMonster"
         case .mac(let reason):
             switch reason {

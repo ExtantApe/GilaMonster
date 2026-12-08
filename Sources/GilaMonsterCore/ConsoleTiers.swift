@@ -54,6 +54,30 @@ public enum ConsoleTiers {
         command.split(separator: " ").contains { powerRoots.contains(lookupName($0)) }
     }
 
+    /// True when the command surely stops the server: `stop` under any namespace or capitalization, or `execute run`
+    /// straight before one, nested included (`execute run execute run minecraft:stop`). GilaMonster does a typed stop's
+    /// bookkeeping only for these (K1004). Any other `execute` part before the `run` counts as not a stop: `if` and
+    /// `unless` may fail, `as`, `at`, `on` and `facing entity` may match no one, and their arguments can't be told from
+    /// the parts without parsing every selector (K1004 review). Narrower than `isPower`, which still ends a block at
+    /// any of these and at a stop in any word (`say stop`): marking one that doesn't stop as stopping would leave a
+    /// running server shown as stopping, and the server's exit is then seen as an exit. A restart isn't counted: what
+    /// it does depends on the server's restart script, so its exit is seen as it always was.
+    public static func stopsServer(_ command: String) -> Bool {
+        var words = command.split(separator: " ")[...]
+        while let first = words.first {
+            switch lookupName(first) {
+            case "stop": return true
+            case "execute":
+                // Only `execute run ...`: anything between the two is a condition or a context that may not hold.
+                let rest = words.dropFirst()
+                guard let next = rest.first, lookupName(next) == "run" else { return false }
+                words = rest.dropFirst()
+            default: return false
+            }
+        }
+        return false
+    }
+
     /// The fixed tier this exact, normalized command is in, or nil.
     public static func fixedTier(_ command: String) -> ConsoleTier? {
         if read.contains(command) { return .read }

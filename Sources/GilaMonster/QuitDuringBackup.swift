@@ -37,6 +37,8 @@ extension QuitReason {
     /// Why the last press was ignored, shown above the buttons until the next press (K903 review): the announcement
     /// alone reaches only VoiceOver, so a keyboard user who sees the screen saw nothing happen.
     var refusal: String?
+    /// While the quit is held after a refused Keep Using (K1004): the line saying how long is left.
+    var holding: String?
     var now = Date()
     init(reason: QuitReason, progress: [BackupProgress] = []) { self.reason = reason; self.progress = progress }
 }
@@ -87,7 +89,9 @@ struct QuitDuringBackupView: View {
                 Text("A test copy of a server is being made. Cancelling it deletes the unfinished copy and turns the server's saving back on.")
                     .foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             }
-            if state.waiting {
+            if let holding = state.holding {
+                Text(holding).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
+            } else if state.waiting {
                 Text(QuitButtons.waiting(backups: !state.progress.isEmpty, testCopy: state.testCopy, reason: state.reason))
                     .foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
             } else if state.progress.isEmpty, state.testCopy {
@@ -103,7 +107,8 @@ struct QuitDuringBackupView: View {
             // panel is at least as wide as the widest of them, so no label is cut.
             // Once Wait is clicked its place stays, empty and the same size (K860 review). The row hugs the trailing
             // edge, so without it Cancel Backup and Quit slid into Wait's spot, and a second click on the same place
-            // cancelled the backup and quit. The empty place can't be pressed, focused or read out.
+            // cancelled the backup and quit. The empty place can't be pressed, focused or read out. While a done quit
+            // is held (K1004), Wait is back in its place, live, since the hold line says Wait quits now.
             // The words, kinds and keys come from QuitButtons in GilaMonsterCore, where the check holds them (K903
             // review): Cancel and Quit is destructive and has no key, so it is never the default; Return presses Wait,
             // and Escape presses Keep Using.
@@ -116,7 +121,7 @@ struct QuitDuringBackupView: View {
                 quitButton(QuitButtons.keepUsing, .keepUsing).modifier(reported(.keepUsing)).modifier(measured(.keepUsing))
                     .focused($focus, equals: .keepUsing).accessibilityFocused($voiceOver, equals: .keepUsing)
                 quitButton(QuitButtons.cancel(testCopyOnly: testCopyOnly), .cancelAndQuit).modifier(reported(.cancelAndQuit)).modifier(measured(.cancelAndQuit))
-                if state.waiting {
+                if state.waiting, state.holding == nil {
                     Button(QuitButtons.wait.label) {}.buttonStyle(.themedPrimary).fixedSize().hidden().disabled(true).accessibilityHidden(true).modifier(reported(.waitSpace)).modifier(measured(.waitSpace))
                 } else {
                     quitButton(QuitButtons.wait, .wait).modifier(reported(.wait)).modifier(measured(.wait))
@@ -202,6 +207,10 @@ private final class QuitPanel: NSPanel {
     /// When Wait was clicked, on the uptime clock (which never jumps with the Mac's clock), for the guard on Cancel
     /// Backup and Quit. Minus infinity until then, so the guard holds nothing back before Wait.
     private var waitChosen = -TimeInterval.infinity
+    /// A Keep Using press was refused by the guard and nothing has been pressed since (K1004).
+    private var keepUsingRefused = false
+    /// When a held quit goes ahead, on the uptime clock, or nil when the quit isn't held (K1004).
+    private var holdUntil: TimeInterval?
     #if DEBUG
     /// Set for the snapshot's made-up question: where the panel goes, far off every real screen. With it set the panel
     /// is invisible, takes no clicks, starts no timer and never becomes the current question, and its answer leaves a
@@ -268,8 +277,29 @@ private final class QuitPanel: NSPanel {
         state.now = Date()
         state.progress = Backups.running()
         state.testCopy = TrialCopies.copying
-        // Done: the quit that was asked for goes ahead, whether or not Wait was clicked.
-        if TrialCopies.waitIsOver(backupsRunning: state.progress.count) { finish(.wait) } else { fit() }
+        // Done: the quit that was asked for goes ahead, whether or not Wait was clicked. A Keep Using press refused
+        // just before holds it a few seconds, so a deliberate press can be made again (K1004). A backup that starts
+        // again during the hold ends the hold, so Wait goes back to waiting for it.
+        guard TrialCopies.waitIsOver(backupsRunning: state.progress.count) else {
+            holdUntil = nil
+            state.holding = nil
+            fit()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let length = QuitButtons.holdLength(voiceOver: NSWorkspace.shared.isVoiceOverEnabled)
+        switch QuitButtons.afterDone(now: now, holding: holdUntil, keepUsingRefused: keepUsingRefused, length: length) {
+        case .quit: finish(.wait)
+        case let .hold(until):
+            let first = holdUntil == nil
+            holdUntil = until
+            state.refusal = nil
+            state.holding = QuitButtons.doneHolding(secondsLeft: Int((until - now).rounded(.up)))
+            // Said once, at the normal priority, so it queues after the refusal that was just said urgently instead
+            // of cutting it off (K1004 review).
+            if first, let holding = state.holding { Announcer.say(holding, force: true) }
+            fit()
+        }
     }
 
     /// Fits the panel to its content, keeping its bottom edge, so the buttons stay where they are (K860 review). It
@@ -299,8 +329,21 @@ private final class QuitPanel: NSPanel {
     @discardableResult
     func chose(_ choice: QuitChoice) -> Bool {
         state.refusal = nil
+        keepUsingRefused = false
         switch choice {
         case .wait:
+            // While a done quit is held, Wait quits now (K1004), but only if everything is still done at the press:
+            // a backup that started since the last tick ends the hold, and Wait goes back to waiting for it.
+            if holdUntil != nil {
+                switch QuitButtons.waitInHold(waitIsOver: TrialCopies.waitIsOver(backupsRunning: Backups.running().count)) {
+                case .quitNow: finish(.wait)
+                case .backToWaiting:
+                    holdUntil = nil
+                    state.holding = nil
+                    fit()
+                }
+                return true
+            }
             if !state.waiting {
                 waitChosen = ProcessInfo.processInfo.systemUptime
                 // Said, as Cancel's refusal is, so a VoiceOver user hears what Wait did (K903 review).
@@ -321,6 +364,7 @@ private final class QuitPanel: NSPanel {
             // the quit. It waits out the same guard, and says so (K903 review).
             guard SessionAskPlacement.acceptsAnyPress(sinceChange: ProcessInfo.processInfo.systemUptime - waitChosen) else {
                 refuse(QuitButtons.keepUsingIgnored(backups: !state.progress.isEmpty, testCopy: state.testCopy, reason: state.reason))
+                keepUsingRefused = true
                 return false
             }
             finish(.keepUsing)

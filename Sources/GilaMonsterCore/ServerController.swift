@@ -970,15 +970,16 @@ public final class ServerController: Identifiable {
             appendWrapper("Not sent: the command has a control character, such as a tab inside it. Take it out and send again.", level: .warn)
             return
         }
-        guard !text.unicodeScalars.contains(where: ConsoleBlock.isFormat) else {
-            appendWrapper("Not sent: the command has an invisible character, such as a zero-width space or a text direction mark, so it may not be what it looks like. Type it again and send.", level: .warn)
+        guard !text.unicodeScalars.contains(where: ConsoleBlock.isInvisible) else {
+            appendWrapper("Not sent: the command has an invisible character, such as a zero-width space, a text direction mark, an unusual space, a blank filler or an emoji style mark, so it may not be what it looks like. Type it again and send.", level: .warn)
             return
         }
         guard !text.isEmpty, let process else { return }
         append(">\u{00A0}\(text)", level: .info, origin: .command)
         let bare = text.hasPrefix("/") ? String(text.dropFirst()) : text
-        // Any namespace or capitalization counts (K1024 H1): `minecraft:stop` stops the server just the same.
-        if ConsoleTiers.root(text) == "stop" {
+        // Any namespace or capitalization counts (K1024 H1): `minecraft:stop` stops the server just the same, and so
+        // does `execute run stop`, from a block or typed alone (K1004).
+        if ConsoleTiers.stopsServer(text) {
             noteStopAsked(source)
             // The person's own command isn't held (K943), but they're told when it cuts another tool's copy short.
             stopWait = nil
@@ -1001,8 +1002,9 @@ public final class ServerController: Identifiable {
     /// The first line goes at once and each next one after consoleBlockGap, in order, and a second command from the
     /// owner waits for the block. Session, Lab and GilaMonster's own commands can still land between two lines, each
     /// under its own rules. Before each line the server has to be still running on the same process; if not, the rest
-    /// isn't sent and the console says which lines. A line that stops or restarts the server goes last through send,
-    /// so a stop's handling runs once; lines after it aren't sent. Not tier-checked: this is the owner's own console.
+    /// isn't sent and the console says which lines. A line that stops or restarts the server goes last through send;
+    /// lines after it aren't sent. A stop (`stop`, `execute run stop`) gets a typed stop's handling there, once; a
+    /// restart is passed on as typed (ConsoleTiers.stopsServer). Not tier-checked: this is the owner's own console.
     @discardableResult
     public func sendConsole(_ raw: String, approved: ConsoleBlock.Plan? = nil) -> Bool {
         if !consoleBlockLeft.isEmpty {
@@ -1379,9 +1381,32 @@ public final class ServerController: Identifiable {
         let pluginsBefore = movesPlugins ? await PluginScanner.scan(paths) : []
         let archiveBefore = movesPlugins ? (try? PluginArchiveGuard.archived(paths)).map(Set.init) : nil
         var removedOnPurpose: Set<String> = []
+        var noteWritten = false
+        // Written down before anything moves, so an apply cut off part way still stops Start for a plugin it left only
+        // in the archive (K1004). A note that can't be written holds the plugin changes back: fail closed.
+        if movesPlugins {
+            await resolveInterruptedApply()
+            do {
+                if FileOps.exists(PluginArchiveGuard.applyNoteFile(paths)) { throw AppError("the note from an earlier apply is still there") }
+                try PluginApplyNote.save(PluginApplyNote(before: pluginsBefore, archiveBefore: archiveBefore, removedOnPurpose: []), paths)
+                noteWritten = true
+            } catch {
+                holdBack(reason: "Plugin changes were held back because GilaMonster couldn't write down what the plugins folder holds before they're made: \(error.localizedDescription)") {
+                    switch $0.kind { case .pluginInstall, .pluginRemove, .pluginToggle: true; default: false }
+                }
+            }
+        }
         var remaining: [PendingChange] = []
         for var change in pending {
             if change.conflict != nil { remaining.append(change); continue }
+            // Whether a plugin file a remove or switch names is there, so one that found nothing isn't taken as moved
+            // on purpose (K1004): an earlier change could have left that very jar only in the archive.
+            var movedFile: String?
+            switch change.kind {
+            case let .pluginRemove(fileName), let .pluginToggle(fileName, _):
+                if let source = FileOps.child(fileName, of: paths.plugins), FileOps.exists(source) { movedFile = fileName }
+            default: break
+            }
             do {
                 if let conflict = try applyOne(change) {
                     change.conflict = conflict
@@ -1390,10 +1415,18 @@ public final class ServerController: Identifiable {
                 } else {
                     appendWrapper("Applied: \(change.summary)", level: .info)
                     recordEvent(change.eventKind, change.summary)
-                    // Removed or switched on purpose: not a plugin left behind.
-                    switch change.kind {
-                    case let .pluginRemove(fileName), let .pluginToggle(fileName, _): removedOnPurpose.insert(fileName)
-                    default: break
+                    // Removed or switched on purpose: not a plugin left behind, but only when the file was there and has moved.
+                    if let movedFile, let source = FileOps.child(movedFile, of: paths.plugins), !FileOps.exists(source) {
+                        removedOnPurpose.insert(movedFile)
+                        // A note that can't be updated lists fewer as on purpose, so a cut-off apply records more: fail
+                        // closed. The failure is logged, so a later report of this plugin can be explained (K1004 review).
+                        if noteWritten {
+                            do {
+                                try PluginApplyNote.save(PluginApplyNote(before: pluginsBefore, archiveBefore: archiveBefore, removedOnPurpose: removedOnPurpose), paths)
+                            } catch {
+                                appendWrapper("GilaMonster couldn't note that \(movedFile) was removed on purpose: \(error.localizedDescription). If this change is cut off, \(movedFile) may be reported as left in the plugin archive, and Start refused for it.", level: .warn)
+                            }
+                        }
                     }
                 }
             } catch {
@@ -1404,7 +1437,16 @@ public final class ServerController: Identifiable {
         }
         pending = remaining
         savePending()
-        if movesPlugins { await notePluginsLeftInArchive(before: pluginsBefore, archiveBefore: archiveBefore, removedOnPurpose: removedOnPurpose) }
+        if movesPlugins {
+            await notePluginsLeftInArchive(before: pluginsBefore, archiveBefore: archiveBefore, removedOnPurpose: removedOnPurpose)
+            // Only this apply's own note goes, and it's kept while an entry is only in memory, so a relaunch works it out
+            // again from the note. A note it didn't write (one that can't be read) is left as it was.
+            if noteWritten, strandedUnsaved.isEmpty {
+                do { try PluginApplyNote.remove(paths) } catch {
+                    appendWrapper("GilaMonster couldn't clear its note of this plugin change: \(error.localizedDescription). At the next launch it may report a plugin removed on purpose as left in the plugin archive.", level: .warn)
+                }
+            }
+        }
         await refreshPluginsAndConfigs()
     }
 
@@ -2213,7 +2255,7 @@ public final class ServerController: Identifiable {
         do {
             try movePluginFile(archived, to: original)
         } catch {
-            throw AppError("\(failure) Its old jar couldn't be put back as \(original.lastPathComponent) either (\(error.localizedDescription)), so it's kept in the plugin archive as \(archived.lastPathComponent). Restore it from the archive before starting the server.")
+            throw AppError("\(failure) Its old jar couldn't be put back as \(PluginArchiveGuard.shown(original.lastPathComponent)) either (\(error.localizedDescription)), so it's kept in the plugin archive as \(PluginArchiveGuard.shown(archived.lastPathComponent)). Restore it from the archive before starting the server.")
         }
     }
 
@@ -2223,6 +2265,11 @@ public final class ServerController: Identifiable {
     /// Why Start says no while a plugin that was there before an apply sits only in the archive (K1006). The list is
     /// read again against the folders each time, so a restore ends it; one that can't be read says no.
     func pluginArchiveBlocker() async -> Blocker? {
+        // An apply cut off part way is worked out first; a note that can't be read says no (K1004).
+        if await !resolveInterruptedApply() {
+            return Blocker(kind: .other, title: "An unfinished plugin change can't be checked",
+                           detail: "GilaMonster was changing plugins when it stopped, and its note of what the plugins folder held, in \(PluginArchiveGuard.applyNoteFile(paths).path), can't be read. It can't tell whether a plugin was left only in the plugin archive. Check the plugins folder against the archive, then remove that file.")
+        }
         let fileThere = FileOps.exists(PluginArchiveGuard.file(paths))
         guard fileThere || !strandedUnsaved.isEmpty else { return nil }
         if fileThere && PluginArchiveGuard.unreadable(paths) {
@@ -2251,6 +2298,35 @@ public final class ServerController: Identifiable {
             strandedUnsaved = PluginArchiveGuard.merged(strandedUnsaved, new)
             appendWrapper("GilaMonster couldn't write down which plugins are only in the plugin archive: \(error.localizedDescription). Start stays refused until GilaMonster quits.", level: .error)
         }
+    }
+
+    /// Works out an apply that was cut off part way from its note (K1004): every plugin that was there when it began,
+    /// isn't now and wasn't removed on purpose is written down, so Start says no. The note goes once that's saved.
+    /// Returns false when a note is there and can't be read.
+    @discardableResult
+    private func resolveInterruptedApply() async -> Bool {
+        let note: PluginApplyNote
+        do {
+            guard let read = try PluginApplyNote.load(paths) else { return true }
+            note = read
+        } catch { return false }
+        let before = note.plugins
+        let after = await PluginScanner.scan(paths)
+        let names = try? PluginArchiveGuard.archived(paths)
+        let archiveBefore = note.archiveBefore.map(Set.init)
+        let archive = names.map { list in
+            list.map { name in
+                (name: name, sha1: try? Hashing.digests(of: paths.pluginArchive.appendingPathComponent(name)).sha1,
+                 isNew: !(archiveBefore?.contains(name) ?? false))
+            }
+        }
+        let stranded = PluginArchiveGuard.stranded(before: before, after: after, removedOnPurpose: Set(note.removedOnPurpose), archive: archive)
+        if !stranded.isEmpty {
+            recordStranded(stranded)
+            appendWrapper("An earlier plugin change was cut off before it finished. " + PluginArchiveGuard.logLine(stranded), level: .error)
+        }
+        if strandedUnsaved.isEmpty { try? PluginApplyNote.remove(paths) }
+        return true
     }
 
     /// After an apply: notes any plugin that was in the folder before and is now only in the archive (K1006).
@@ -2282,6 +2358,8 @@ public final class ServerController: Identifiable {
         guard let descriptor = await PluginYAML.read(jar: archived) else { throw AppError("That jar can't be read.") }
         var replaced: (archived: URL, original: URL)?
         let key = descriptor.name.lowercased()
+        // Read from the folder now, not the last scan: a jar added or switched since would be missed (K1004).
+        let plugins = await PluginScanner.scan(paths)
         // A switched-off copy never takes the place of a jar that's on: that would turn the plugin off unasked (K1006).
         if fileName.lowercased().hasSuffix(".jar.disabled"), let on = plugins.first(where: { $0.key == key && $0.enabled }) {
             throw AppError("\(PluginArchiveGuard.shown(fileName)) is a switched-off copy, and \(PluginArchiveGuard.shown(descriptor.name)) is on as \(PluginArchiveGuard.shown(on.fileName)). Restoring it would turn the plugin off, so nothing was changed. To use it, switch the plugin off on the Plugins page first.")
@@ -2296,7 +2374,7 @@ public final class ServerController: Identifiable {
         } catch {
             // The jar in use was archived to make room: it goes back, so the plugin isn't left without one (K1003).
             guard let replaced else { throw error }
-            let failure = Self.sentence("\(fileName) wasn't restored: \(error.localizedDescription)")
+            let failure = Self.sentence("\(PluginArchiveGuard.shown(fileName)) wasn't restored: \(error.localizedDescription)")
             do {
                 try putBackPlugin(replaced.archived, to: replaced.original, after: failure)
             } catch {
@@ -2309,7 +2387,11 @@ public final class ServerController: Identifiable {
                 await refreshPlugins()
                 throw error
             }
-            throw AppError("\(failure) \(descriptor.name)'s jar was put back as \(replaced.original.lastPathComponent), so nothing was changed.")
+            throw AppError("\(failure) \(PluginArchiveGuard.shown(descriptor.name))'s jar was put back as \(PluginArchiveGuard.shown(replaced.original.lastPathComponent)), so nothing was changed.")
+        }
+        // A jar that's on restored in place of a switched-off copy turns the plugin on: said, never silent (K1004).
+        if let line = PluginArchiveGuard.restoreTurnsOnLine(name: descriptor.name, replaced: replaced?.original.lastPathComponent, restored: fileName) {
+            appendWrapper(line, level: .warn)
         }
         records[descriptor.name.lowercased()]?.available = nil
         await refreshPlugins()
