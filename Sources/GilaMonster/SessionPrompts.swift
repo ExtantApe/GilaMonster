@@ -397,7 +397,8 @@ extension Notification.Name {
 /// wraps at its spaces, or anywhere only when a single word is wider than the window. Nothing is measured: the layout
 /// decides, with the font as it is really drawn, Bold Text included.
 /// The pieces come apart from the start (`AskWords`, K903): the finished sentence is never searched for the name.
-/// GilaMonster's part comes first: the action, then a muted "Server:" and the name in bold. The session's words come
+/// GilaMonster's part comes first: the action, then a muted "Server:" and the name in bold, as the main window's
+/// headline shows it, with the folder beside it when the two differ (K826). The session's words come
 /// last, in curly quotes and the regular weight, after a muted "Asked by a session calling itself", so a session name
 /// that copies the prompt's wording can't pass for the real name, by order, quotes and weight as well as colour.
 /// VoiceOver hears the same order (`AskWords.spoken`).
@@ -413,12 +414,12 @@ struct AskSentence: View {
         VStack(alignment: .leading, spacing: 6 * Theme.grow) {
             if let command = words.command {
                 // "Run a command on <server>", then the command exactly as it will be sent.
-                (Text(words.heading + " ") + Text(words.shownServer).bold()).type(.prompt).fixedSize(horizontal: false, vertical: true)
+                (Text(words.heading + " ") + Text(words.shownServer).bold() + folderText).type(.prompt).fixedSize(horizontal: false, vertical: true)
                 Text(command).type(.mono).foregroundStyle(Theme.ink).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     .padding(6).background(Theme.muted.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
             } else {
                 Text(words.heading).type(.prompt).fixedSize(horizontal: false, vertical: true)
-                (Text("Server: ").foregroundStyle(Theme.muted) + Text(words.shownServer).bold()).type(.prompt).fixedSize(horizontal: false, vertical: true)
+                (Text("Server: ").foregroundStyle(Theme.muted) + Text(words.shownServer).bold() + folderText).type(.prompt).fixedSize(horizontal: false, vertical: true)
             }
             if let recipe = words.shownRecipe {
                 (Text("Recipe: ").foregroundStyle(Theme.muted) + Text(AskWords.quoted(recipe))).type(.prompt).fixedSize(horizontal: false, vertical: true)
@@ -434,6 +435,13 @@ struct AskSentence: View {
         .foregroundStyle(Theme.ink)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(words.spoken)
+    }
+
+    /// The folder beside the name (K826), when it differs from the name the headline shows: a muted ", folder" and the
+    /// folder at the regular weight, so the bold name stays the one the headline shows.
+    private var folderText: Text {
+        guard let folder = words.shownFolder else { return Text("") }
+        return Text(AskWords.folderLead).foregroundStyle(Theme.muted) + Text(folder)
     }
 }
 

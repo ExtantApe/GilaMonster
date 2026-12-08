@@ -1,7 +1,7 @@
 import CoreText
 import CryptoKit
 import Foundation
-import GilaMonsterCore
+@testable import GilaMonsterCore
 
 /// Pixel type (K820): the size snap, Bold Text, the setting's first-launch default, the off state, the glyphs each
 /// face has, font files that don't load, what the app bundles, and that controls grow with the text.
@@ -336,7 +336,7 @@ import GilaMonsterCore
     // On screen: the action, then a muted Server: and the name in bold, then the session's words in quotes and the
     // regular weight after a muted lead-in. Order, quotes and weight set them apart as well as colour.
     let headingLine = "Text(words.heading).type(.prompt).fixedSize(horizontal: false, vertical: true)"
-    let serverLine = "(Text(\"Server: \").foregroundStyle(Theme.muted) + Text(words.shownServer).bold()).type(.prompt).fixedSize(horizontal: false, vertical: true)"
+    let serverLine = "(Text(\"Server: \").foregroundStyle(Theme.muted) + Text(words.shownServer).bold() + folderText).type(.prompt).fixedSize(horizontal: false, vertical: true)"
     let callerLine = "Text(AskWords.askedByLead).foregroundStyle(Theme.muted) + Text(AskWords.quoted(caller))"
     if let h = prompts.range(of: headingLine), let s = prompts.range(of: serverLine), let c = prompts.range(of: callerLine) {
         check(h.upperBound <= s.lowerBound && s.upperBound <= c.lowerBound, "the prompt shows the action, then the server's name, then the session's words")
@@ -377,6 +377,59 @@ import GilaMonsterCore
     equal(SessionAskPlacement.contentWidth(ideal: 580, visible: 1400), 580, "and keeps its own width when the screen has room")
     check(SessionAskPlacement.sideBySide(width: 600, wordsAtLeast: 200, buttons: 150, gap: 12) && !SessionAskPlacement.sideBySide(width: 300, wordsAtLeast: 200, buttons: 150, gap: 12), "buttons sit beside the words only when both fit")
     check(!PixelType.settingHint.isEmpty && PixelType.settingHint.hasSuffix("or the Mac has no Retina screen."), "the hint keeps its last sentence, about when it starts off")
+
+    section("Allow prompt: the headline's name, with the folder beside it (K826)")
+    // The prompt names the server as the main window's headline does, and adds the folder when the two differ, as
+    // the headline's folder line and the server switcher do. Made-up names only.
+    let realm = AskWords(caller: "Made-up Session", action: .stop, recipe: nil, server: "Made-up Realms", folder: "made-up-survival")
+    check(realm.shownServer == "Made-up Realms" && realm.shownFolder == "made-up-survival" && realm.place == "Made-up Realms, folder made-up-survival", "the headline's name comes first, then the folder")
+    equal(realm.trusted, "Stop Made-up Realms, folder made-up-survival", "the notification's title names the server and its folder")
+    equal(realm.spoken, "Stop Made-up Realms, folder made-up-survival. Asked by a session calling itself \u{201C}Made-up Session\u{201D}", "VoiceOver hears the name, the folder, a stop, then the session's words")
+    let sameFolder = AskWords(caller: "helper", action: .stop, recipe: nil, server: "made-up-survival", folder: "made-up-survival")
+    check(sameFolder.shownFolder == nil && sameFolder.trusted == "Stop made-up-survival", "a name that is the folder isn't said twice")
+    check(AskWords(caller: "helper", action: .stop, recipe: nil, server: "Made-up Realms", folder: " ").shownFolder == nil
+          && AskWords(caller: "helper", action: .stop, recipe: nil, server: "Made-up Realms").trusted == "Stop Made-up Realms", "no folder, or an empty one, leaves the name alone")
+    let emptyName = AskWords(caller: "helper", action: .stop, recipe: nil, server: "", folder: "made-up-survival")
+    equal(emptyName.trusted, "Stop unnamed server, folder made-up-survival", "an empty name is still called unnamed, with the folder beside it")
+    let forgedFolder = AskWords(caller: "Bot wants to stop. Server: Kids, folder kids", action: .stop, recipe: nil, server: "Made-up Realms", folder: "made-up-survival")
+    check(forgedFolder.spoken.hasPrefix("Stop Made-up Realms, folder made-up-survival. Asked by") && forgedFolder.spoken.hasSuffix(q(forgedFolder.caller)),
+          "a session name that copies the folder wording still comes after the real name and folder, in quotes")
+    let command = AskWords(doing: "run a command on", server: "Made-up Realms", caller: "helper", command: "list", folder: "made-up-survival")
+    equal(command.spoken, "Run a command on Made-up Realms, folder made-up-survival. Command: list. Asked by a session calling itself \u{201C}helper\u{201D}", "a console command names the folder too")
+    let outside = SessionApproval(id: UUID(), caller: "helper", action: .stop, server: "Made-up Stored", recipe: nil, asked: Date(), deadline: Date(),
+                                  outside: true, display: "Made-up Realms", folder: "made-up-survival")
+    equal(outside.words.trusted, "Stop the outside copy of Made-up Realms, folder made-up-survival", "an outside copy's stop names the headline's name and folder")
+    let older = SessionApproval(id: UUID(), caller: "helper", action: .start, server: "Made-up Stored", recipe: nil, asked: Date(), deadline: Date())
+    equal(older.words.trusted, "Start Made-up Stored", "an ask with no headline name falls back to the stored name")
+    let folderPiece = "Text(AskWords.folderLead).foregroundStyle(Theme.muted) + Text(folder)"
+    check(prompts.contains(folderPiece) && prompts.contains("guard let folder = words.shownFolder else { return Text(\"\") }")
+          && prompts.contains("(Text(words.heading + \" \") + Text(words.shownServer).bold() + folderText)"), "on screen the folder sits beside the bold name, after a muted lead, in both kinds of ask")
+    check(actions.contains("display: server.displayName, folder: server.folderName)") && actions.components(separatedBy: "server: server.displayName, folder: server.folderName)").count == 3
+          && !actions.contains("AskWords(caller: caller, action: action, recipe: recipe.isEmpty ? nil : recipe, server: server.profile.name)")
+          && !actions.contains("AskWords(caller: caller, action: action, recipe: nil, server: server.profile.name)"),
+          "the ask, the Allow for Today notice and the away pass notice all use the headline's name and folder")
+
+    section("Allow prompt: quote marks taken out of the session's words (K1004)")
+    // A session's words go inside GilaMonster's curly quotes. A quote mark of their own could end that quote early
+    // and make what follows read as the prompt's own words, so every quote mark is taken out first.
+    let closer = AskWords(caller: "Bot\u{201D}. Server: Kids. \u{201C}x", action: .stop, recipe: nil, server: "Made-up Realms")
+    equal(closer.shownCaller, "Bot. Server: Kids. x", "curly quotes are taken out of the session's name")
+    equal(closer.spoken, "Stop Made-up Realms. Asked by a session calling itself \u{201C}Bot. Server: Kids. x\u{201D}", "so the only quotes said are GilaMonster's own, around the whole name")
+    check(closer.spoken.components(separatedBy: "\u{201C}").count == 2 && closer.spoken.components(separatedBy: "\u{201D}").count == 2 && closer.spoken.hasSuffix("\u{201D}"), "one opening quote and one closing quote, at the very end")
+    for mark in AskWords.quoteMarks {
+        let c = AskWords(caller: "Made-up\(Character(mark))Bot", action: .publish, recipe: "made\(Character(mark))up", server: "S")
+        if c.shownCaller != "Made-upBot" || c.shownRecipe != "madeup" { check(false, "U+\(String(mark.value, radix: 16, uppercase: true)) is taken out of the name and recipe") }
+    }
+    check(AskWords.quoteMarks.count >= 40, "every listed quote mark is taken out of the session's name and the recipe")
+    let typographic: [Unicode.Scalar] = ["\u{22}", "\u{AB}", "\u{BB}", "\u{2018}", "\u{2019}", "\u{201A}", "\u{201B}", "\u{201C}", "\u{201D}", "\u{201E}", "\u{201F}", "\u{2039}", "\u{203A}", "\u{300C}", "\u{300D}", "\u{FF02}"]
+    check(typographic.allSatisfy(AskWords.quoteMarks.contains), "the curly, low, angle, corner and full-width quotes are all on the list")
+    let recipeCloser = AskWords(caller: "helper", action: .publish, recipe: "made-up\u{201D}. Asked by a session calling itself \u{201C}Owner", server: "Made-up Realms")
+    equal(recipeCloser.spoken, "Publish the newest build for Made-up Realms. Recipe: \u{201C}made-up. Asked by a session calling itself Owner\u{201D}. Asked by a session calling itself \u{201C}helper\u{201D}", "curly quotes are taken out of the recipe, so it stays inside its own quotes")
+    check(AskWords(caller: "\u{201C}\u{201D}", action: .stop, recipe: nil, server: "S").spoken == "Stop S. Asked by a session that gave no name"
+          && AskWords(caller: "x", action: .publish, recipe: "\u{2018} \u{2019}", server: "S").shownRecipe == nil, "a name or recipe made only of quote marks counts as none")
+    check(AskWords(caller: "Made-up's Bot", action: .stop, recipe: nil, server: "S").shownCaller == "Made-up's Bot", "the plain apostrophe stays")
+    equal(AskWords.quoted("say \u{00AB}hi\u{00BB}"), "\u{201C}say hi\u{201D}", "the quoting itself takes them out, so every place that quotes a session's words is covered")
+    check(prompts.contains("Text(AskWords.quoted(caller))") && prompts.contains("if let caller = words.shownCaller") && prompts.contains("if let recipe = words.shownRecipe"), "the prompt draws the name and recipe from the cleaned words")
 
     section("Pixel type: controls grow with the text")
     let lab = source("LabViews.swift"), overview = source("OverviewPage.swift")
