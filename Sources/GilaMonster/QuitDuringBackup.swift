@@ -107,7 +107,8 @@ struct QuitDuringBackupView: View {
             // panel is at least as wide as the widest of them, so no label is cut.
             // Once Wait is clicked its place stays, empty and the same size (K860 review). The row hugs the trailing
             // edge, so without it Cancel Backup and Quit slid into Wait's spot, and a second click on the same place
-            // cancelled the backup and quit. The empty place can't be pressed, focused or read out.
+            // cancelled the backup and quit. The empty place can't be pressed, focused or read out. While a done quit
+            // is held (K1004), Wait is back in its place, live, since the hold line says Wait quits now.
             // The words, kinds and keys come from QuitButtons in GilaMonsterCore, where the check holds them (K903
             // review): Cancel and Quit is destructive and has no key, so it is never the default; Return presses Wait,
             // and Escape presses Keep Using.
@@ -120,7 +121,7 @@ struct QuitDuringBackupView: View {
                 quitButton(QuitButtons.keepUsing, .keepUsing).modifier(reported(.keepUsing)).modifier(measured(.keepUsing))
                     .focused($focus, equals: .keepUsing).accessibilityFocused($voiceOver, equals: .keepUsing)
                 quitButton(QuitButtons.cancel(testCopyOnly: testCopyOnly), .cancelAndQuit).modifier(reported(.cancelAndQuit)).modifier(measured(.cancelAndQuit))
-                if state.waiting {
+                if state.waiting, state.holding == nil {
                     Button(QuitButtons.wait.label) {}.buttonStyle(.themedPrimary).fixedSize().hidden().disabled(true).accessibilityHidden(true).modifier(reported(.waitSpace)).modifier(measured(.waitSpace))
                 } else {
                     quitButton(QuitButtons.wait, .wait).modifier(reported(.wait)).modifier(measured(.wait))
@@ -286,14 +287,17 @@ private final class QuitPanel: NSPanel {
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
-        switch QuitButtons.afterDone(now: now, holding: holdUntil, keepUsingRefused: keepUsingRefused) {
+        let length = QuitButtons.holdLength(voiceOver: NSWorkspace.shared.isVoiceOverEnabled)
+        switch QuitButtons.afterDone(now: now, holding: holdUntil, keepUsingRefused: keepUsingRefused, length: length) {
         case .quit: finish(.wait)
         case let .hold(until):
             let first = holdUntil == nil
             holdUntil = until
             state.refusal = nil
-            state.holding = QuitButtons.doneHolding(secondsLeft: Int((until - now).rounded(.up)), reason: state.reason)
-            if first, let holding = state.holding { Announcer.say(holding, urgent: true, force: true) }
+            state.holding = QuitButtons.doneHolding(secondsLeft: Int((until - now).rounded(.up)))
+            // Said once, at the normal priority, so it queues after the refusal that was just said urgently instead
+            // of cutting it off (K1004 review).
+            if first, let holding = state.holding { Announcer.say(holding, force: true) }
             fit()
         }
     }
@@ -328,8 +332,18 @@ private final class QuitPanel: NSPanel {
         keepUsingRefused = false
         switch choice {
         case .wait:
-            // While a done quit is held, Wait quits now (K1004).
-            if holdUntil != nil { finish(.wait); return true }
+            // While a done quit is held, Wait quits now (K1004), but only if everything is still done at the press:
+            // a backup that started since the last tick ends the hold, and Wait goes back to waiting for it.
+            if holdUntil != nil {
+                switch QuitButtons.waitInHold(waitIsOver: TrialCopies.waitIsOver(backupsRunning: Backups.running().count)) {
+                case .quitNow: finish(.wait)
+                case .backToWaiting:
+                    holdUntil = nil
+                    state.holding = nil
+                    fit()
+                }
+                return true
+            }
             if !state.waiting {
                 waitChosen = ProcessInfo.processInfo.systemUptime
                 // Said, as Cancel's refusal is, so a VoiceOver user hears what Wait did (K903 review).

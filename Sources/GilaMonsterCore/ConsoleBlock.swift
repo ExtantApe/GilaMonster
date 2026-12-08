@@ -43,7 +43,7 @@ public enum ConsoleBlock {
             case let .control(line):
                 "Not sent: line \(line) has a control character, such as a tab inside the command. Take it out and send again. Nothing in the block was sent."
             case let .format(line):
-                "Not sent: line \(line) has an invisible character, such as a zero-width space, a text direction mark, a blank filler or an emoji style mark, so it may not be what it looks like. Type it again and send. Nothing in the block was sent."
+                "Not sent: line \(line) has an invisible character, such as a zero-width space, a text direction mark, an unusual space, a blank filler or an emoji style mark, so it may not be what it looks like. Type it again and send. Nothing in the block was sent."
             case let .tooLong(line):
                 "Not sent: line \(line) is longer than \(ConsoleBlock.maxLineLength.formatted()) characters (each accent mark counts as one), more than Minecraft takes in one command. Nothing in the block was sent."
             case let .tooMany(n):
@@ -96,9 +96,12 @@ public enum ConsoleBlock {
     /// read differently from what's sent (K1004): every format character (`isFormat`), every other default-ignorable
     /// code point (Hangul fillers U+115F, U+1160, U+3164 and U+FFA0, the combining grapheme joiner U+034F, variation
     /// selectors, the Mongolian free variation selectors and the like), and the braille blank U+2800, which isn't
-    /// default-ignorable but draws as an empty cell.
+    /// default-ignorable but draws as an empty cell. Also the object replacement character U+FFFC, and every space
+    /// other than the plain one (no-break, ideographic, the en and em spaces U+2000 to U+200A and the rest of Zs),
+    /// which look like a space but aren't one to Minecraft (K1004 review).
     public static func isInvisible(_ scalar: Unicode.Scalar) -> Bool {
-        isFormat(scalar) || scalar.properties.isDefaultIgnorableCodePoint || scalar.value == 0x2800
+        isFormat(scalar) || scalar.properties.isDefaultIgnorableCodePoint || scalar.value == 0x2800 || scalar.value == 0xFFFC
+            || (scalar.properties.generalCategory == .spaceSeparator && scalar.value != 0x20)
     }
 
     /// A line as the question shows it: set apart left to right (U+2066 to U+2069), so strong right-to-left letters
@@ -106,6 +109,18 @@ public enum ConsoleBlock {
     /// control is refused before it gets here, so nothing inside can close the isolate early. Only what's shown gets
     /// the marks: the line sent is the line as typed.
     public static func isolated(_ line: String) -> String { "\u{2066}\(line)\u{2069}" }
+
+    /// A line without the one left-to-right isolate `isolated` put round it, so a line copied from the question and
+    /// pasted back is taken as the line it shows (K1004 review). SwiftUI's text selection copies the text as drawn,
+    /// marks included, and gives no way to change what's copied. Only one pair round the whole line comes off; any
+    /// other bidi control, an unmatched mark or a second pair is still refused by the invisible-character check.
+    public static func unwrapped(_ line: String) -> String {
+        let scalars = line.unicodeScalars
+        guard scalars.count >= 2, scalars.first?.value == 0x2066, scalars.last?.value == 0x2069 else { return line }
+        var inner = String.UnicodeScalarView()
+        inner.append(contentsOf: scalars.dropFirst().dropLast())
+        return String(inner)
+    }
 
     /// The length a line counts for, in Unicode scalars (K1004).
     public static func length(_ line: String) -> Int { line.unicodeScalars.count }
@@ -117,7 +132,7 @@ public enum ConsoleBlock {
     /// What would be sent, or why nothing will be. Spaces and tabs at either end of a line are trimmed first, so an
     /// indented paste is fine; a control or format character inside a line refuses the block.
     public static func plan(_ raw: String) -> Result<Plan, Problem> {
-        let lines = split(raw).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let lines = split(raw).map { unwrapped($0.trimmingCharacters(in: .whitespaces)).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         guard lines.count <= maxLines else { return .failure(.tooMany(lines.count)) }
         for (i, line) in lines.enumerated() {
             if line.unicodeScalars.contains(where: isControl) { return .failure(.control(line: i + 1)) }

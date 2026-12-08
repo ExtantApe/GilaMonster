@@ -377,6 +377,41 @@ import Foundation
         equal(names(paths.plugins), ["MadeUpRope-1.0.jar"], "a plugin change is held back when the note can't be written")
         for p in afterCrash.pending { afterCrash.discard(p) }
 
+        // 23b. K1004 review: the note can't be updated after an on-purpose remove (its folder turns read-only during
+        // the move). The failure is logged, the stale note keeps the safe direction, and a relaunch refuses Start.
+        let jsonStore = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("GilaMonsterCore/Support.swift"), encoding: .utf8)) ?? ""
+        let guardSource = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("GilaMonsterCore/PluginArchiveGuard.swift"), encoding: .utf8)) ?? ""
+        check(jsonStore.contains("try encoder.encode(value).write(to: url, options: .atomic)"), "JSONStore writes through a temp file and a rename")
+        check(guardSource.contains("try JSONStore.save(note, to: PluginArchiveGuard.applyNoteFile(paths))"), "and the apply note is saved through JSONStore")
+        try resetAll()
+        makeJar(paths.plugins.appendingPathComponent("MadeUpRope-1.0.jar"), yaml: yaml("MadeUpRope", "1.0"))
+        await afterCrash.refreshPlugins()
+        do {
+            afterCrash.pluginMoveFault = { _, _ in try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: paths.meta.path) }
+            defer {
+                afterCrash.pluginMoveFault = nil
+                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: paths.meta.path)
+            }
+            afterCrash.enqueue(PendingChange(kind: .pluginRemove(fileName: "MadeUpRope-1.0.jar"), summary: "Remove MadeUpRope"))
+            await afterCrash.applyPending()
+        }
+        if getuid() != 0 {
+            equal(names(paths.plugins), [], "the plugin is removed though its note can't be updated")
+            check(logged(afterCrash, "GilaMonster couldn't note that MadeUpRope-1.0.jar was removed on purpose"), "the failed note update is logged")
+            check(logged(afterCrash, "GilaMonster couldn't clear its note of this plugin change"), "and so is the note that couldn't be cleared")
+            let stale = try? PluginApplyNote.load(paths)
+            equal(stale?.removedOnPurpose, [], "the note left behind still lists nothing as on purpose")
+            let relaunched = controller()
+            await relaunched.refreshPlugins()
+            do {
+                let b = await relaunched.pluginArchiveBlocker()
+                equal(b?.title, "MadeUpRope is only in the plugin archive", "so a relaunch refuses Start, the safe direction")
+            }
+        }
+        for p in afterCrash.pending { afterCrash.discard(p) }
+
         // 24. A switch that found no file isn't counted as on purpose: an update that left the jar in the archive,
         // followed by a switch of that same jar, still refuses Start.
         try resetAll()

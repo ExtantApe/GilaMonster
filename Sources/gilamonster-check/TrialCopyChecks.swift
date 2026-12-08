@@ -389,7 +389,7 @@ func trialLog(_ log: URL) -> [String] {
     // waitIsOver first, and a hold (the only other way Wait finishes) ends when waitIsOver turns false again.
     check(quitAsk.contains("guard TrialCopies.waitIsOver(backupsRunning: state.progress.count) else {\n            holdUntil = nil\n            state.holding = nil")
           && quitAsk.components(separatedBy: "finish(.wait)").count == 3
-          && quitAsk.contains("case .quit: finish(.wait)") && quitAsk.contains("if holdUntil != nil { finish(.wait); return true }"),
+          && quitAsk.contains("case .quit: finish(.wait)") && quitAsk.contains("switch QuitButtons.waitInHold(waitIsOver: TrialCopies.waitIsOver(backupsRunning: Backups.running().count)) {\n                case .quitNow: finish(.wait)"),
           "Wait, Then Quit goes ahead only through waitIsOver, which the lifecycle checks, and a hold ends if a backup starts again")
     check(quitAsk.contains("heading(for: \"a test copy is still being made\")") && !quitAsk.contains("being made and is"), "the test copy's heading reads plainly (K935 review)")
 }

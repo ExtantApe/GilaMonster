@@ -545,7 +545,7 @@ struct PixelLabelScan {
     check(quit.components(separatedBy: ".defaultAction").count == 2 && quit.components(separatedBy: ".keyboardShortcut(").count == 2 && !quit.contains("role: .destructive)"),
           "the default key and any key at all are set in exactly one place each, and no button is made destructive by hand")
     // Cancel's whole button block, from its line to the next button, has no key and no default anywhere in its chain.
-    if let from = quit.range(of: "quitButton(QuitButtons.cancel(testCopyOnly: testCopyOnly), .cancelAndQuit)"), let to = quit.range(of: "if state.waiting {", range: from.upperBound..<quit.endIndex) {
+    if let from = quit.range(of: "quitButton(QuitButtons.cancel(testCopyOnly: testCopyOnly), .cancelAndQuit)"), let to = quit.range(of: "if state.waiting, state.holding == nil {", range: from.upperBound..<quit.endIndex) {
         let block = String(quit[from.lowerBound..<to.lowerBound])
         check(!block.contains("keyboardShortcut") && !block.contains("defaultAction") && !block.contains("cancelAction") && !block.contains(".prominent"), "Cancel's button block adds no key and no default to its chain")
     } else { check(false, "Cancel and Quit is drawn from QuitButtons.cancel") }
@@ -578,14 +578,28 @@ struct PixelLabelScan {
     equal(QuitButtons.afterDone(now: 15, holding: 15, keepUsingRefused: true), .quit, "when the hold runs out, it quits unattended, so a shutdown isn't blocked")
     equal(QuitButtons.afterDone(now: .nan, holding: nil, keepUsingRefused: true), .quit, "a time that isn't a number fails toward the quit")
     equal(QuitButtons.afterDone(now: 10, holding: .nan, keepUsingRefused: true), .quit, "a hold end that isn't a number ends the hold")
-    equal(QuitButtons.doneHolding(secondsLeft: 5), "It's done. Keep Using was pressed just after Wait, so GilaMonster waits 5 seconds before it quits. Press Keep Using GilaMonster again to stay open, or Wait, Then Quit to quit now.", "the hold line says what finished, how long is left and both ways out")
-    check(QuitButtons.doneHolding(secondsLeft: 0).contains("waits 1 second before"), "the hold line never counts below one second")
-    check(quit.contains("switch QuitButtons.afterDone(now: now, holding: holdUntil, keepUsingRefused: keepUsingRefused) {\n        case .quit: finish(.wait)")
-          && quit.contains("if first, let holding = state.holding { Announcer.say(holding, urgent: true, force: true) }")
+    // K1004 review: longer with VoiceOver, a short line naming only buttons that are on screen, Wait re-checked at the press.
+    equal(QuitButtons.holdLength(voiceOver: false), 5, "the hold is five seconds without VoiceOver")
+    equal(QuitButtons.holdLength(voiceOver: true), 15, "and fifteen with VoiceOver, so the refusal and the hold line can both be heard")
+    equal(QuitButtons.afterDone(now: 10, holding: nil, keepUsingRefused: true, length: 15), .hold(until: 25), "the VoiceOver length is the one used")
+    equal(QuitButtons.afterDone(now: 10, holding: nil, keepUsingRefused: true, length: .infinity), .quit, "a length that isn't a number fails toward the quit")
+    equal(QuitButtons.afterDone(now: 10, holding: nil, keepUsingRefused: true, length: 0), .quit, "and so does no length at all")
+    equal(QuitButtons.waitInHold(waitIsOver: true), .quitNow, "Wait during a hold quits when everything is still done")
+    equal(QuitButtons.waitInHold(waitIsOver: false), .backToWaiting, "and goes back to waiting when a backup started again since the last tick")
+    equal(QuitButtons.doneHolding(secondsLeft: 15), "It's done. GilaMonster quits in 15 seconds. Keep Using stays open. Wait quits now.", "the hold line is short and names both ways out by their short names")
+    check(QuitButtons.doneHolding(secondsLeft: 15).split(separator: " ").count < 15, "the hold line is under fifteen words")
+    check(!QuitButtons.doneHolding(secondsLeft: 5).contains(","), "and has no comma to misread a button name by")
+    check(QuitButtons.doneHolding(secondsLeft: 0).contains("quits in 1 second."), "the hold line never counts below one second")
+    check(quit.contains("let length = QuitButtons.holdLength(voiceOver: NSWorkspace.shared.isVoiceOverEnabled)")
+          && quit.contains("switch QuitButtons.afterDone(now: now, holding: holdUntil, keepUsingRefused: keepUsingRefused, length: length) {\n        case .quit: finish(.wait)")
+          && quit.contains("if first, let holding = state.holding { Announcer.say(holding, force: true) }")
           && quit.contains("state.refusal = nil\n        keepUsingRefused = false\n")
-          && quit.contains("if holdUntil != nil { finish(.wait); return true }")
           && quit.contains("if let holding = state.holding {\n                Text(holding)"),
-          "the panel holds a done quit after a refused Keep Using, shows and says the countdown, and any press clears the refusal")
+          "the panel holds a done quit after a refused Keep Using, shows the countdown, says it once without cutting off the refusal, and any press clears the refusal")
+    check(quit.contains("if holdUntil != nil {\n                switch QuitButtons.waitInHold(waitIsOver: TrialCopies.waitIsOver(backupsRunning: Backups.running().count)) {\n                case .quitNow: finish(.wait)\n                case .backToWaiting:\n                    holdUntil = nil\n                    state.holding = nil"),
+          "Wait during a hold reads the backups again at the press before it quits")
+    check(quit.contains("if state.waiting, state.holding == nil {\n                    Button(QuitButtons.wait.label) {}") && quit.contains("quitButton(QuitButtons.wait, .wait)"),
+          "during a hold the real Wait button is back on screen, so the hold line's Wait can be pressed")
     check(quit.contains("Text(QuitButtons.waiting(backups: !state.progress.isEmpty, testCopy: state.testCopy, reason: state.reason))") && !quit.contains("GilaMonster quits as soon as it's done."), "the line shown after Wait names what it waits for, and what the Mac does next")
     equal(QuitButtons.waiting(backups: true, testCopy: false, reason: .shutdown), "GilaMonster quits as soon as the backup is done, and then the Mac shuts down. Running servers are stopped with a save first.", "when the Mac is shutting down, it says the Mac goes ahead after")
     check(QuitButtons.waiting(backups: true, testCopy: false).contains("done. Running") && QuitButtons.waitChosen(backups: false, testCopy: true, reason: .restart).contains("the test copy is done, and then the Mac restarts.")

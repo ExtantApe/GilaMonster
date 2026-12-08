@@ -249,15 +249,17 @@ private struct ConsoleBlockSheet: View {
                                 .type(.mono)
                                 .foregroundStyle(Theme.muted)
                                 .gridColumnAlignment(.trailing)
+                                .accessibilityHidden(true)
+                            // VoiceOver reads each line once, from its text cell, as "Line N: ..."; the number cell
+                            // is hidden, so the number isn't read twice (K1004 review).
                             Text(verbatim: row.text)
                                 .type(.mono)
                                 .foregroundStyle(Theme.ink)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .environment(\.layoutDirection, .leftToRight)
+                                .accessibilityLabel(row.spoken)
                         }
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(row.spoken)
                     }
                 }
                 .textSelection(.enabled)

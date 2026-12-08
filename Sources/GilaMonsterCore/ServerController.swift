@@ -971,7 +971,7 @@ public final class ServerController: Identifiable {
             return
         }
         guard !text.unicodeScalars.contains(where: ConsoleBlock.isInvisible) else {
-            appendWrapper("Not sent: the command has an invisible character, such as a zero-width space, a text direction mark, a blank filler or an emoji style mark, so it may not be what it looks like. Type it again and send.", level: .warn)
+            appendWrapper("Not sent: the command has an invisible character, such as a zero-width space, a text direction mark, an unusual space, a blank filler or an emoji style mark, so it may not be what it looks like. Type it again and send.", level: .warn)
             return
         }
         guard !text.isEmpty, let process else { return }
@@ -1418,8 +1418,15 @@ public final class ServerController: Identifiable {
                     // Removed or switched on purpose: not a plugin left behind, but only when the file was there and has moved.
                     if let movedFile, let source = FileOps.child(movedFile, of: paths.plugins), !FileOps.exists(source) {
                         removedOnPurpose.insert(movedFile)
-                        // A note that can't be updated lists fewer as on purpose, so a cut-off apply records more: fail closed.
-                        if noteWritten { try? PluginApplyNote.save(PluginApplyNote(before: pluginsBefore, archiveBefore: archiveBefore, removedOnPurpose: removedOnPurpose), paths) }
+                        // A note that can't be updated lists fewer as on purpose, so a cut-off apply records more: fail
+                        // closed. The failure is logged, so a later report of this plugin can be explained (K1004 review).
+                        if noteWritten {
+                            do {
+                                try PluginApplyNote.save(PluginApplyNote(before: pluginsBefore, archiveBefore: archiveBefore, removedOnPurpose: removedOnPurpose), paths)
+                            } catch {
+                                appendWrapper("GilaMonster couldn't note that \(movedFile) was removed on purpose: \(error.localizedDescription). If this change is cut off, \(movedFile) may be reported as left in the plugin archive, and Start refused for it.", level: .warn)
+                            }
+                        }
                     }
                 }
             } catch {
@@ -1434,7 +1441,11 @@ public final class ServerController: Identifiable {
             await notePluginsLeftInArchive(before: pluginsBefore, archiveBefore: archiveBefore, removedOnPurpose: removedOnPurpose)
             // Only this apply's own note goes, and it's kept while an entry is only in memory, so a relaunch works it out
             // again from the note. A note it didn't write (one that can't be read) is left as it was.
-            if noteWritten, strandedUnsaved.isEmpty { try? PluginApplyNote.remove(paths) }
+            if noteWritten, strandedUnsaved.isEmpty {
+                do { try PluginApplyNote.remove(paths) } catch {
+                    appendWrapper("GilaMonster couldn't clear its note of this plugin change: \(error.localizedDescription). At the next launch it may report a plugin removed on purpose as left in the plugin archive.", level: .warn)
+                }
+            }
         }
         await refreshPluginsAndConfigs()
     }
