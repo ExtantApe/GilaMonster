@@ -577,6 +577,7 @@ Off by default. Turn it on and the same list is served as a web page that only p
 
 - GilaMonster has no sign-in of its own. It reads WelcomeWagon's session file on every request, so a session lasts as long as WelcomeWagon says (1 to 30 days) and survives GilaMonster quitting.
 - No session file, a file that can't be read for certain, an expiry that isn't after the sign-in time, an expiry more than 30 days after it, and a file WelcomeWagon deleted on revoke all mean no entry. Leaving the allowlist or being banned ends access at once.
+- **What ends a session:** a revoke (Sign Out Everywhere, or WelcomeWagon's `session revoke`), taking the player off the allowlist, a ban, and `online-mode` going off. **What doesn't:** taking away the `welcomewagon.signin` permission. WelcomeWagon checks that permission only when it makes a sign-in link, and GilaMonster doesn't check it, so a session already open stays open until it expires, which can be up to 30 days. To shut someone out now, use Sign Out Everywhere on their sheet as well as removing the permission.
 - WelcomeWagon's cookie only reaches pages at its own address, so this page has to be served at that address too. That setup hasn't been tried with a real tunnel yet.
 - Nothing has an age or account type of its own: children's accounts follow the same permission.
 - GilaMonster keeps no list or log of who's signed in. Each player's sheet on the Allowlist page shows how many browsers they're signed in on, with **Sign Out Everywhere**, where WelcomeWagon offers it. Players sign out on WelcomeWagon's page.

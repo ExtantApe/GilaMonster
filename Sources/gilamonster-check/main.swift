@@ -3558,14 +3558,17 @@ final class FakeBlueMap: @unchecked Sendable {
             ("a session that has run out", plantWelcomeWagonSession(paths, uuid: allowed, expires: now.addingTimeInterval(-1))),
             ("a session for someone not on the allowlist", plantWelcomeWagonSession(paths, uuid: outsider, name: "Outsider")),
         ]
-        for (label, cookie) in bad { check(!signedIn(cookie, now: now), "refused: \(label)") }
+        for (label, cookie) in bad {
+            check(existsAsItself(welcomeWagonSessionFile(paths, cookie: cookie)), "the file for \(label) is there before the refusal is checked")
+            check(!signedIn(cookie, now: now), "refused: \(label)")
+        }
         let thirty = plantWelcomeWagonSession(paths, uuid: allowed, since: now.addingTimeInterval(-86400), expires: now.addingTimeInterval(-86400 + 30 * 86400))
         check(signedIn(thirty, now: now), "a session of exactly 30 days from sign-in is let in")
         let later = plantWelcomeWagonSession(paths, uuid: allowed, since: now, expires: now.addingTimeInterval(86400))
         check(signedIn(later, now: now.addingTimeInterval(86400 - 60)), "in until WelcomeWagon's expiry")
         check(!signedIn(later, now: now.addingTimeInterval(86400 + 1)), "and out after it")
         let revoked = plantWelcomeWagonSession(paths, uuid: allowed)
-        check(signedIn(revoked), "a session is in")
+        check(existsAsItself(welcomeWagonSessionFile(paths, cookie: revoked)) && signedIn(revoked), "a session is in, with its file there")
         try FileManager.default.removeItem(at: welcomeWagonSessionFile(paths, cookie: revoked))
         check(!signedIn(revoked), "until WelcomeWagon deletes its file on revoke, which ends it at once")
         write(#"[{"uuid":"\#(allowed)","name":"MadeUp"}]"#, root.appendingPathComponent("banned-players.json"))
