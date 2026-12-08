@@ -2939,18 +2939,17 @@ if let flag = CommandLine.arguments.firstIndex(of: "--links-browser"), flag + 1 
     let player = "00000000-0000-4000-8000-00000000000a"
     write("online-mode=true\n", paths.properties)
     write(#"[{"uuid":"\#(player)","name":"MadeUp"}]"#, root.appendingPathComponent("whitelist.json"))
-    let token = LinksWeb.randomSecret()
-    write(#"{"uuid":"\#(player)","name":"MadeUp","expires":\#(Int(Date().timeIntervalSince1970) + 120)}"#, paths.plugins.appendingPathComponent("WelcomeWagon/pending/\(LinksWeb.hash(token)).json"))
+    // A made-up WelcomeWagon session (K62). The browser needs its cookie set by hand, in the developer tools.
+    let cookie = plantWelcomeWagonSession(paths, uuid: player, expires: Date().addingTimeInterval(180))
     let web = LinksWeb(paths: paths, settings: { LinksPageSettings() }, content: {
         LinksPageContent(serverVersion: "Paper 1.21.11", plugins: [.init(name: "MadeUpWarps", version: "2.4.1", link: "https://docs.example.com/warps"), .init(name: "MadeUpChat", version: nil, link: nil)])
     })
     web.testOrigin = "http://localhost:25591"
     let listener = LinksListener(web: web)
     try! listener.start(port: 25591)
-    try! FileOps.writeAtomic("http://localhost:25591/signin#\(token)\n", to: URL(fileURLWithPath: CommandLine.arguments[flag + 1]))
+    try! FileOps.writeAtomic("http://localhost:25591/\nSet this cookie for localhost in the browser's developer tools: \(welcomeWagonCookieHeader(cookie))\n", to: URL(fileURLWithPath: CommandLine.arguments[flag + 1]))
     print("  serving")
     try? await Task.sleep(for: .seconds(120))
-    print("  log: \(web.log.map(\.kind.rawValue))")
     listener.stop()
     exit(0)
 }
@@ -3073,12 +3072,8 @@ if CommandLine.arguments.contains("--real-paper") {
         c.linksWeb?.testOrigin = "http://localhost:\(pagePort)"
         c.linksWeb?.requireOnlineMode = false
         try? await Task.sleep(for: .milliseconds(300))
-        func signIn(_ uuid: String) -> String {
-            let token = LinksWeb.randomSecret()
-            write(#"{"uuid":"\#(uuid)","name":"MadeUp","expires":\#(Int(Date().timeIntervalSince1970) + 120)}"#, c.paths.plugins.appendingPathComponent("WelcomeWagon/pending/\(LinksWeb.hash(token)).json"))
-            let response = c.linksWeb!.handle(.init(method: "POST", path: "/signin", headers: ["host": "localhost:\(pagePort)", "origin": "http://localhost:\(pagePort)"], body: Data("token=\(token)".utf8)))
-            return response.headers["Set-Cookie"]?.split(separator: ";").first.map(String.init) ?? ""
-        }
+        // A made-up WelcomeWagon session file per player, as WelcomeWagon's page would leave after sign-in (K62).
+        func signIn(_ uuid: String) -> String { welcomeWagonCookieHeader(plantWelcomeWagonSession(c.paths, uuid: uuid)) }
         func get(_ path: String, _ cookie: String) async -> Data {
             await rawData(port: pagePort, "GET \(path) HTTP/1.1\r\nHost: localhost:\(pagePort)\r\nCookie: \(cookie)\r\nAccept-Encoding: gzip\r\n\r\n")
         }
@@ -3351,7 +3346,7 @@ final class FakeBlueMap: @unchecked Sendable {
     equal(MapGateway.filterSettings(Data("nonsense".utf8), allowed: allowed), nil, "an unreadable list isn't served")
     let head = MapGateway.rewriteHead("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nSet-Cookie: bluemap=1\r\nCache-Control: public, max-age=86400\r\nConnection: keep-alive") ?? ""
     check(!head.contains("bluemap=1") && !head.contains("public") && head.contains("Cache-Control: private, no-cache") && head.contains("Content-Type: image/png"), "BlueMap's cookies and public caching are dropped")
-    let upstream = String(decoding: MapGateway.upstreamRequest(method: "GET", path: "/x", port: 1, headers: ["cookie": "__Host-gilamonster=secret", "accept-encoding": "gzip", "authorization": "x", "origin": "o"]), as: UTF8.self)
+    let upstream = String(decoding: MapGateway.upstreamRequest(method: "GET", path: "/x", port: 1, headers: ["cookie": "welcomewagon_session=secret", "accept-encoding": "gzip", "authorization": "x", "origin": "o"]), as: UTF8.self)
     check(upstream.contains("accept-encoding: gzip") && !upstream.contains("secret") && !upstream.contains("authorization") && !upstream.contains("origin"), "the sign-in cookie never reaches BlueMap")
 
     // The whole way through, with a stand-in BlueMap.
@@ -3382,12 +3377,8 @@ final class FakeBlueMap: @unchecked Sendable {
         try listener.start(port: port)
         defer { listener.stop() }
         try? await Task.sleep(for: .milliseconds(200))
-        func signIn(_ uuid: String) -> String {
-            let token = LinksWeb.randomSecret()
-            write(#"{"uuid":"\#(uuid)","name":"MadeUp","expires":\#(Int(Date().timeIntervalSince1970) + 120)}"#, paths.plugins.appendingPathComponent("WelcomeWagon/pending/\(LinksWeb.hash(token)).json"))
-            let response = web.handle(.init(method: "POST", path: "/signin", headers: ["host": "localhost:\(port)", "origin": "http://localhost:\(port)"], body: Data("token=\(token)".utf8)))
-            return response.headers["Set-Cookie"]?.split(separator: ";").first.map(String.init) ?? ""
-        }
+        // Signed in on WelcomeWagon's page: only its session file and cookie (K62).
+        func signIn(_ uuid: String) -> String { welcomeWagonCookieHeader(plantWelcomeWagonSession(paths, uuid: uuid)) }
         func get(_ path: String, cookie: String? = nil, method: String = "GET") async -> String {
             await rawRequest(port: port, "\(method) \(path) HTTP/1.1\r\nHost: localhost:\(port)\r\n\(cookie.map { "Cookie: \($0)\r\n" } ?? "")Accept-Encoding: gzip\r\n\r\n")
         }
@@ -3397,7 +3388,7 @@ final class FakeBlueMap: @unchecked Sendable {
         // Signed out: nothing from BlueMap.
         let before = fake.requests.count
         let signedOut = await get("/map/")
-        check(status(signedOut).contains("200") && signedOut.contains("/signin") && !signedOut.contains("BlueMap"), "signed out, the map page says how to sign in")
+        check(status(signedOut).contains("200") && signedOut.contains("/login") && !signedOut.contains("BlueMap"), "signed out, the map page says how to sign in")
         let v1 = await get("/map/maps/world/tiles/0/x1/z1.prbm")
         equal(status(v1), "HTTP/1.1 404 Not Found", "and its tiles aren't there")
         let v2 = await get("/map/settings.json")
@@ -3407,7 +3398,9 @@ final class FakeBlueMap: @unchecked Sendable {
         equal(status(wrongHost), "HTTP/1.1 421 Misdirected Request", "another host is refused")
 
         let cookie = signIn(viewer)
-        check(cookie.hasPrefix("__Host-gilamonster="), "signed in")
+        check(cookie.hasPrefix("\(WelcomeWagonSessions.cookie)="), "signed in on WelcomeWagon's page")
+        let oldCookie = await get("/map/", cookie: "__Host-gilamonster=\(madeUpSessionCookie())")
+        check(status(oldCookie).contains("200") && !oldCookie.contains("BlueMap") && oldCookie.contains("/login"), "the retired cookie gets no map")
         let v3 = await get("/", cookie: cookie)
         check(body(v3).contains("/map/"), "the plugin page links to the map")
         let v4 = await get("/map", cookie: cookie)
@@ -3415,7 +3408,8 @@ final class FakeBlueMap: @unchecked Sendable {
         let page = await get("/map/", cookie: cookie)
         check(body(page) == "<html>BlueMap</html>", "BlueMap's page comes through")
         check(!page.contains("bluemap=1") && page.contains("Cache-Control: private, no-cache"), "without BlueMap's cookie, and not for shared caches")
-        check(fake.requests.last.map { !$0.contains("gilamonster") && $0.contains("accept-encoding: gzip") } == true, "BlueMap never sees the sign-in cookie")
+        let cookieValue = String(cookie.dropFirst(WelcomeWagonSessions.cookie.count + 1))
+        check(fake.requests.last.map { !$0.contains(cookieValue) && !$0.contains(WelcomeWagonSessions.cookie) && $0.contains("accept-encoding: gzip") } == true, "BlueMap never sees the sign-in cookie")
         let list = (try? JSONSerialization.jsonObject(with: Data(body(await get("/map/settings.json", cookie: cookie)).utf8))) as? [String: Any]
         equal(list?["maps"] as? [String], ["world"], "the map list has only their map")
         let tile = await rawData(port: port, "GET /map/maps/world/tiles/0/x1/z1.prbm HTTP/1.1\r\nHost: localhost:\(port)\r\nCookie: \(cookie)\r\n\r\n")
@@ -3433,6 +3427,13 @@ final class FakeBlueMap: @unchecked Sendable {
         let headOnly = await get("/map/", cookie: cookie, method: "HEAD")
         check(status(headOnly).contains("200"), "HEAD works too")
 
+        // WelcomeWagon revoking the session deletes its file, which ends the map at once.
+        let revoking = signIn(viewer)
+        let beforeRevoke = await get("/map/settings.json", cookie: revoking)
+        check(status(beforeRevoke).contains("200"), "a second browser sees the map list")
+        try FileManager.default.removeItem(at: welcomeWagonSessionFile(paths, cookie: String(revoking.dropFirst(WelcomeWagonSessions.cookie.count + 1))))
+        let afterRevoke = await get("/map/settings.json", cookie: revoking)
+        equal(status(afterRevoke), "HTTP/1.1 404 Not Found", "and once WelcomeWagon deletes the file, it gets nothing")
         // Losing access: someone off the allowlist, or a world they can no longer enter.
         access[viewer] = .maps([])
         let none = await get("/map/", cookie: cookie)
@@ -3466,7 +3467,8 @@ final class FakeBlueMap: @unchecked Sendable {
     } catch { failures.append("map gateway threw: \(error)") }
 }
 
-/// The page for players, without a real server: who gets in, what they see and what's written down.
+/// The page for players, without a real server: who gets in, what they see, and that GilaMonster keeps no sign-in of
+/// its own (K62). The only way in is WelcomeWagon's session file.
 @MainActor func linksWebChecks() async {
     do {
         let root = folder("links-web")
@@ -3474,6 +3476,10 @@ final class FakeBlueMap: @unchecked Sendable {
         let allowed = "00000000-0000-4000-8000-00000000000a", outsider = "00000000-0000-4000-8000-00000000000b"
         write("online-mode=true\n", paths.properties)
         write(#"[{"uuid":"\#(allowed)","name":"MadeUp"}]"#, root.appendingPathComponent("whitelist.json"))
+        // A log left by the retired sign-in, as an older GilaMonster would have written it. It must stay exactly as it is.
+        let oldLog = paths.meta.appendingPathComponent("sign-in-log.json")
+        let oldLogText = #"[{"date":786000000,"uuid":"\#(allowed)","name":"MadeUp","kind":"signedIn"}]"#
+        write(oldLogText, oldLog)
         var settings = LinksPageSettings()
         settings.address = "https://links.example.test/"
         var shown = LinksPageContent(serverVersion: "Paper 1.21.11", plugins: [.init(name: "Shared<Plugin>", version: "1.2", link: "https://docs.example.test/a"), .init(name: "NoLink", version: nil, link: nil)])
@@ -3482,18 +3488,15 @@ final class FakeBlueMap: @unchecked Sendable {
         func get(_ path: String, _ extra: [String: String] = [:], now: Date = Date()) -> LinksWeb.Response {
             web.handle(.init(method: "GET", path: path, headers: host.merging(extra) { $1 }, body: Data()), now: now)
         }
-        func post(_ path: String, _ body: String, cookie: String? = nil, origin: String? = "https://links.example.test", now: Date = Date()) -> LinksWeb.Response {
+        func post(_ path: String, _ body: String, cookie: String? = nil, origin: String? = "https://links.example.test") -> LinksWeb.Response {
             var headers = host
             headers["origin"] = origin
             headers["cookie"] = cookie
-            return web.handle(.init(method: "POST", path: path, headers: headers, body: Data(body.utf8)), now: now)
-        }
-        func issue(_ uuid: String, name: String = "MadeUp", expires: Date = Date().addingTimeInterval(120), token: String = LinksWeb.randomSecret()) -> String {
-            write(#"{"uuid":"\#(uuid)","name":"\#(name)","expires":\#(Int(expires.timeIntervalSince1970))}"#, paths.plugins.appendingPathComponent("WelcomeWagon/pending/\(LinksWeb.hash(token)).json"))
-            return token
+            return web.handle(.init(method: "POST", path: path, headers: headers, body: Data(body.utf8)))
         }
         func text(_ response: LinksWeb.Response) -> String { String(decoding: response.body, as: UTF8.self) }
-        func cookie(_ response: LinksWeb.Response) -> String? { response.headers["Set-Cookie"]?.split(separator: ";").first.map(String.init) }
+        func session(_ cookie: String) -> [String: String] { ["cookie": welcomeWagonCookieHeader(cookie)] }
+        func signedIn(_ cookie: String, now: Date = Date()) -> Bool { text(get("/", session(cookie), now: now)).contains("Signed in as") }
 
         // Addresses.
         equal(settings.origin, "https://links.example.test", "an address is tidied")
@@ -3505,90 +3508,90 @@ final class FakeBlueMap: @unchecked Sendable {
 
         // Before signing in, nothing about the server shows.
         let outside = text(get("/"))
-        check(outside.contains("/signin") && !outside.contains("Shared") && !outside.contains("Paper"), "signed out, the page says only how to sign in")
+        check(outside.contains("/login") && outside.contains("welcome page") && !outside.contains("Shared") && !outside.contains("Paper"), "signed out, the page says only how to sign in, on WelcomeWagon's page")
+        check(!outside.contains("/signin") && !outside.contains("<form") && !outside.contains("<script"), "and offers no sign-in, form or script of its own")
         equal(web.handle(.init(method: "GET", path: "/", headers: ["host": "other.example.test"], body: Data())).status, 421, "another host is refused")
         equal(web.handle(.init(method: "GET", path: "/", headers: [:], body: Data())).status, 421, "and so is none")
         equal(get("/.gilamonster/server.json").status, 404, "files can't be asked for"); equal(get("/../whitelist.json").status, 404, "not even by climbing")
         equal(web.handle(.init(method: "PUT", path: "/", headers: host, body: Data())).status, 405, "only the methods it uses")
+        equal(web.handle(.init(method: "POST", path: "/", headers: host, body: Data())).status, 405, "and nothing is posted to it")
         let security = get("/").headers
         check(security["Content-Security-Policy"]?.contains("default-src 'none'") == true, "strict content policy"); equal(security["Cache-Control"], "no-store", "never cached"); equal(security["X-Robots-Tag"], "noindex", "not for search engines")
-        equal(security["Referrer-Policy"], "same-origin", "a no-referrer policy would make browsers send Origin: null and refuse sign-in")
-        check(text(get("/signin")).contains("signin.js"), "the sign-in page reads the link in the browser"); equal(get("/signin.js").status, 200, "from its own script")
+        check(security["Content-Security-Policy"]?.contains("script-src 'none'") == true && security["Content-Security-Policy"]?.contains("form-action 'none'") == true, "no scripts and no forms, now that there's nothing to sign in to here")
+        equal(security["Referrer-Policy"], "same-origin", "the page's own links keep their referrer")
 
-        // Signing in.
-        let token = issue(allowed)
-        let pending = paths.plugins.appendingPathComponent("WelcomeWagon/pending/\(LinksWeb.hash(token)).json")
-        equal(post("/signin", "token=\(token)", origin: "https://evil.example.test").status, 403, "another site can't use a link")
-        equal(post("/signin", "token=\(token)", origin: nil).status, 403, "or a request with no origin")
-        check(FileOps.exists(pending), "and that doesn't burn it")
-        equal(post("/signin", "token=short").status, 400, "a malformed link fails"); equal(post("/signin", "token=../../../../whitelist").status, 400, "and can't reach another file")
-        let signedIn = post("/signin", "token=\(token)")
-        equal(signedIn.status, 303, "a good link signs in"); check(!FileOps.exists(pending), "and is used up")
-        let flags = signedIn.headers["Set-Cookie"] ?? ""
-        check(flags.hasPrefix("__Host-gilamonster=") && flags.contains("Secure") && flags.contains("HttpOnly") && flags.contains("SameSite=Strict") && flags.contains("Max-Age=43200"), "the cookie is locked down, for 12 hours: \(flags.prefix(20))")
-        equal(post("/signin", "token=\(token)").status, 400, "a link works once")
-        equal(web.signedIn.map(\.name), ["MadeUp"], "the app knows who's signed in")
-        let session = ["cookie": cookie(signedIn) ?? ""]
-        let inside = text(get("/", session))
+        // The retired sign-in (K62): its addresses sign nobody in, set no cookie and never touch WelcomeWagon's links.
+        let oldLink = madeUpSessionCookie()
+        let pending = paths.plugins.appendingPathComponent("WelcomeWagon/pending/\(sha256Hex(oldLink)).json")
+        write(#"{"uuid":"\#(allowed)","name":"MadeUp","expires":\#(Int(Date().timeIntervalSince1970) + 120)}"#, pending)
+        let oldPage = get("/signin")
+        check(oldPage.status == 200 && text(oldPage).contains("/login") && text(oldPage).contains("welcome page") && !text(oldPage).contains("<form"), "an old sign-in link lands on help pointing to WelcomeWagon's page")
+        let oldPost = post("/signin", "token=\(oldLink)")
+        equal(oldPost.status, 405, "posting an in-game link here does nothing")
+        check(FileOps.exists(pending), "and leaves WelcomeWagon's one-time link where it is, for WelcomeWagon's page to use")
+        equal(post("/signout", "").status, 404, "there's no sign-out here to post to")
+        equal(get("/signin.js").status, 404, "and the old sign-in script is gone")
+        let everyAnswer = [get("/"), oldPage, oldPost, get("/signin.js"), post("/signout", "")]
+        check(everyAnswer.allSatisfy { $0.headers["Set-Cookie"] == nil }, "no answer sets a cookie")
+        check(text(get("/", ["cookie": "__Host-gilamonster=\(oldLink)"])).contains("/login"), "the retired cookie is nobody")
+        check(!signedIn(oldLink), "and a one-time link isn't a session either")
+
+        // WelcomeWagon's session file is the only way in.
+        let good = plantWelcomeWagonSession(paths, uuid: allowed)
+        let inside = text(get("/", session(good)))
         check(inside.contains("Shared&lt;Plugin&gt;") && !inside.contains("Shared<Plugin>"), "what's shared shows, escaped"); check(inside.contains("Paper 1.21.11"), "with the server's version"); check(inside.contains("docs.example.test"), "and the link"); check(inside.contains("No link yet"), "a plugin without one says so"); check(inside.contains("Signed in as MadeUp"), "and who you are")
+        check(inside.contains("welcome page") && !inside.contains("<form") && !inside.contains("/signout"), "signing out is on WelcomeWagon's page, with no sign-out button here")
         shown.serverVersion = nil; shown.plugins[0].version = nil
-        check(!text(get("/", session)).contains("Paper") && !text(get("/", session)).contains("1.2"), "versions can be left out")
+        check(!text(get("/", session(good))).contains("Paper") && !text(get("/", session(good))).contains("1.2"), "versions can be left out")
         shown.plugins = []
-        check(text(get("/", session)).contains("Nothing has been shared"), "nothing shared, nothing shown")
-        check(text(get("/", ["cookie": "__Host-gilamonster=made-up"])).contains("/signin") , "a made-up cookie is nobody")
-        equal(web.signedIn.count, 1, "and doesn't count")
+        check(text(get("/", session(good))).contains("Nothing has been shared"), "nothing shared, nothing shown")
+        check(!signedIn(madeUpSessionCookie()), "a made-up cookie with no file is nobody")
 
-        // Links that shouldn't work.
-        equal(post("/signin", "token=\(issue(allowed, expires: Date().addingTimeInterval(-1)))").status, 400, "an expired link fails")
-        equal(post("/signin", "token=\(issue(outsider, name: "Outsider"))").status, 403, "someone not on the allowlist is refused")
-        equal(post("/signin", "token=\(issue("not-a-uuid"))").status, 400, "a damaged file is refused")
-        check(!web.signedIn.contains { $0.name == "Outsider" }, "and gets no session")
-
-        // Access ends when it should.
-        let early = Date()
-        let late = post("/signin", "token=\(issue(allowed))", now: early)
-        let later = ["cookie": cookie(late) ?? ""]
-        equal(web.signedIn.count, 1, "signing in again replaces the old session")
-        check(text(get("/", session)).contains("/signin") , "and the old cookie stops working")
-        check(text(get("/", later, now: early.addingTimeInterval(LinksWeb.sessionLength - 60))).contains("Signed in as"), "still in, just under 12 hours")
-        check(!text(get("/", later, now: early.addingTimeInterval(LinksWeb.sessionLength + 1))).contains("Signed in as"), "out after 12 hours")
-        let ban = post("/signin", "token=\(issue(allowed))")
-        let banned = ["cookie": cookie(ban) ?? ""]
+        // Fail closed: every file WelcomeWagon wouldn't have written, or has since removed, is refused.
+        let now = Date()
+        let bad: [(String, String)] = [
+            ("a file that isn't JSON", plantWelcomeWagonSession(paths, uuid: allowed, body: "nope")),
+            ("a file with no since", plantWelcomeWagonSession(paths, uuid: allowed, body: #"{"uuid":"\#(allowed)","name":"MadeUp","expires":\#(Int(now.timeIntervalSince1970) + 3600)}"#)),
+            ("an expiry the same second as sign-in", plantWelcomeWagonSession(paths, uuid: allowed, since: now.addingTimeInterval(30), expires: now.addingTimeInterval(30))),
+            ("an expiry before sign-in", plantWelcomeWagonSession(paths, uuid: allowed, since: now.addingTimeInterval(30), expires: now.addingTimeInterval(20))),
+            ("an expiry one second past 30 days from sign-in", plantWelcomeWagonSession(paths, uuid: allowed, since: now.addingTimeInterval(-86400), expires: now.addingTimeInterval(-86400 + 30 * 86400 + 1))),
+            ("a session that has run out", plantWelcomeWagonSession(paths, uuid: allowed, expires: now.addingTimeInterval(-1))),
+            ("a session for someone not on the allowlist", plantWelcomeWagonSession(paths, uuid: outsider, name: "Outsider")),
+        ]
+        for (label, cookie) in bad {
+            check(existsAsItself(welcomeWagonSessionFile(paths, cookie: cookie)), "the file for \(label) is there before the refusal is checked")
+            check(!signedIn(cookie, now: now), "refused: \(label)")
+        }
+        let thirty = plantWelcomeWagonSession(paths, uuid: allowed, since: now.addingTimeInterval(-86400), expires: now.addingTimeInterval(-86400 + 30 * 86400))
+        check(signedIn(thirty, now: now), "a session of exactly 30 days from sign-in is let in")
+        let later = plantWelcomeWagonSession(paths, uuid: allowed, since: now, expires: now.addingTimeInterval(86400))
+        check(signedIn(later, now: now.addingTimeInterval(86400 - 60)), "in until WelcomeWagon's expiry")
+        check(!signedIn(later, now: now.addingTimeInterval(86400 + 1)), "and out after it")
+        let revoked = plantWelcomeWagonSession(paths, uuid: allowed)
+        check(existsAsItself(welcomeWagonSessionFile(paths, cookie: revoked)) && signedIn(revoked), "a session is in, with its file there")
+        try FileManager.default.removeItem(at: welcomeWagonSessionFile(paths, cookie: revoked))
+        check(!signedIn(revoked), "until WelcomeWagon deletes its file on revoke, which ends it at once")
         write(#"[{"uuid":"\#(allowed)","name":"MadeUp"}]"#, root.appendingPathComponent("banned-players.json"))
-        check(!text(get("/", banned)).contains("Signed in as"), "a ban ends it at once")
+        check(!signedIn(good), "a ban ends it at once")
         try FileManager.default.removeItem(at: root.appendingPathComponent("banned-players.json"))
-        let removed = ["cookie": cookie(post("/signin", "token=\(issue(allowed))")) ?? ""]
+        write("not json", root.appendingPathComponent("banned-players.json"))
+        check(!signedIn(good), "and a ban list that can't be read is a no")
+        try FileManager.default.removeItem(at: root.appendingPathComponent("banned-players.json"))
         write("[]", root.appendingPathComponent("whitelist.json"))
-        check(!text(get("/", removed)).contains("Signed in as"), "leaving the allowlist ends it at once")
+        check(!signedIn(good), "leaving the allowlist ends it at once")
         write("not json", root.appendingPathComponent("whitelist.json"))
-        equal(post("/signin", "token=\(issue(allowed))").status, 403, "an unreadable allowlist is a no")
+        check(!signedIn(good), "an unreadable allowlist is a no")
         write(#"[{"uuid":"\#(allowed)","name":"MadeUp"}]"#, root.appendingPathComponent("whitelist.json"))
         write("online-mode=false\n", paths.properties)
-        equal(post("/signin", "token=\(issue(allowed))").status, 403, "with online-mode off, nobody gets in")
+        check(!signedIn(good), "with online-mode off, nobody gets in")
         write("online-mode=true\n", paths.properties)
+        check(signedIn(good), "and with all of that put back, the same session is in again")
 
-        // Signing out.
-        let leaving = post("/signin", "token=\(issue(allowed))")
-        let leavingHeaders = ["cookie": cookie(leaving) ?? ""]
-        equal(post("/signout", "", cookie: leavingHeaders["cookie"], origin: "https://evil.example.test").status, 403, "another site can't sign you out")
-        equal(post("/signout", "", cookie: leavingHeaders["cookie"]).status, 303, "signing out works")
-        check(!text(get("/", leavingHeaders)).contains("Signed in as"), "and ends it")
-        let kicked = ["cookie": cookie(post("/signin", "token=\(issue(allowed))")) ?? ""]
-        web.signOut(uuid: allowed)
-        check(!text(get("/", kicked)).contains("Signed in as"), "the app can end a session too")
-
-        // The log holds account, time and event, and nothing else.
-        let raw = (try? String(contentsOf: web.logFile, encoding: .utf8)) ?? ""
-        check(web.log.contains { $0.kind == .signedIn } && web.log.contains { $0.kind == .refused } && web.log.contains { $0.kind == .removed } && web.log.contains { $0.kind == .signedOut } && web.log.contains { $0.kind == .expired }, "each kind of event is written")
-        check(!raw.contains(token) && !raw.contains("token") && !raw.contains("address") && !raw.contains("127.0.0.1"), "no secrets or addresses in the log")
-        let keys = Set((try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [[String: Any]] ?? []).flatMap(\.keys))
-        equal(keys, ["date", "uuid", "name", "kind"], "the log's fields")
-        let waiting = post("/signin", "token=\(issue(allowed))")
-        check(cookie(waiting) != nil, "one more session")
-        web.tidy(now: Date().addingTimeInterval(Double(LinksWeb.logDays + 1) * 24 * 60 * 60))
-        equal(web.signedIn.count, 0, "tidying closes what's run out")
-        check(web.log.allSatisfy { $0.kind == .expired }, "and forgets entries past 30 days")
-
+        // Nothing about players is written down any more, and the old log is left as it was.
+        check(!FileManager.default.fileExists(atPath: welcomeWagonSessionFile(paths, cookie: oldLink).path), "GilaMonster never writes a session file of its own")
+        equal(try String(contentsOf: oldLog, encoding: .utf8), oldLogText, "the retired sign-in's log is left exactly as it was")
+        let meta = Set(FileOps.children(paths.meta).map(\.lastPathComponent))
+        equal(meta, ["sign-in-log.json"], "and the page writes nothing else of its own")
         // Reading requests.
         func parsed(_ text: String) -> LinksWeb.Parsed { LinksWeb.parse(Data(text.utf8)) }
         equal(parsed("GET / HTTP/1.1\r\nHost: a\r\n"), .incomplete, "waits for the rest")
@@ -3608,13 +3611,16 @@ final class FakeBlueMap: @unchecked Sendable {
         defer { listener.stop() }
         await checkUntil(5, "listening") { listener.isListening }
         let answer = await rawRequest(port: 25597, "GET / HTTP/1.1\r\nHost: links.example.test\r\n\r\n")
-        check(answer.hasPrefix("HTTP/1.1 200") && answer.contains("Connection: close") && answer.contains("/signin"), "a real request gets a real answer: \(answer.prefix(30))")
+        check(answer.hasPrefix("HTTP/1.1 200") && answer.contains("Connection: close") && answer.contains("/login"), "a real request gets a real answer: \(answer.prefix(30))")
         let headOnly = await rawRequest(port: 25597, "HEAD / HTTP/1.1\r\nHost: links.example.test\r\n\r\n")
         check(headOnly.hasPrefix("HTTP/1.1 200") && !headOnly.contains("<html"), "HEAD has no body")
         let nonsense = await rawRequest(port: 25597, "NONSENSE\r\n\r\n")
         check(nonsense.hasPrefix("HTTP/1.1 400"), "nonsense is refused")
-        let realCheck = await rawRequest(port: 25597, "POST /signin HTTP/1.1\r\nHost: links.example.test\r\nOrigin: https://links.example.test\r\nContent-Length: 49\r\n\r\ntoken=\(issue(allowed))")
-        check(realCheck.hasPrefix("HTTP/1.1 303") && realCheck.contains("Set-Cookie: __Host-gilamonster="), "a sign-in works over the socket: \(realCheck.prefix(30))")
+        let socketSession = plantWelcomeWagonSession(paths, uuid: allowed)
+        let realCheck = await rawRequest(port: 25597, "GET / HTTP/1.1\r\nHost: links.example.test\r\nCookie: \(welcomeWagonCookieHeader(socketSession))\r\n\r\n")
+        check(realCheck.hasPrefix("HTTP/1.1 200") && realCheck.contains("Signed in as MadeUp") && !realCheck.contains("Set-Cookie"), "WelcomeWagon's session works over the socket: \(realCheck.prefix(30))")
+        let oldSignIn = await rawRequest(port: 25597, "POST /signin HTTP/1.1\r\nHost: links.example.test\r\nOrigin: https://links.example.test\r\nContent-Length: 49\r\n\r\ntoken=\(madeUpSessionCookie())")
+        check(oldSignIn.hasPrefix("HTTP/1.1 405") && !oldSignIn.contains("Set-Cookie"), "and the retired sign-in answers no over it, with no cookie: \(oldSignIn.prefix(30))")
         let reachable = localAddresses().filter { $0 != "127.0.0.1" }
         for address in reachable.prefix(3) { check(!canConnect(address, port: 25597), "not reachable from \(address)") }
         print("  checked unreachable from \(reachable.count) other local addresses")
@@ -3645,10 +3651,16 @@ final class FakeBlueMap: @unchecked Sendable {
         saved.port = 25594; saved.showPluginVersions = false
         c.linksPageSettings = saved
         equal(c.linksPageContent.plugins.count, 0, "nothing's shared until ticked")
+        // An old log from the retired sign-in, more than 30 days old: an older GilaMonster would have pruned it. Now
+        // nothing reads or changes it (K62).
+        let controllerLog = c.paths.meta.appendingPathComponent("sign-in-log.json")
+        let controllerLogText = #"[{"date":700000000,"uuid":"\#(allowed)","name":"MadeUp","kind":"expired"}]"#
+        write(controllerLogText, controllerLog)
         try c.startLinksPage()
         await checkUntil(5, "the controller's page is up") { c.linksListener?.isListening == true }
         c.stopLinksPage()
         check(c.linksListener == nil, "and stops")
+        equal(try String(contentsOf: controllerLog, encoding: .utf8), controllerLogText, "starting and stopping the page leaves the old sign-in log alone")
     } catch { failures.append("links page threw: \(error)") }
 }
 
@@ -3865,23 +3877,31 @@ func localAddresses() -> [String] {
             for m in bot.privateMessages.suffix(8) { print("    bot got: \(m.prefix(200))") }
             throw AppError("no link arrived")
         }
-        check(FileOps.children(pending).first?.lastPathComponent == "\(LinksWeb.hash(token)).json", "its hash is what's saved")
+        check(FileOps.children(pending).first?.lastPathComponent == "\(sha256Hex(token)).json", "its hash is what's saved")
         check(!c.console.contains { $0.text.contains(token) }, "the link isn't in the console")
         let logs = (try? String(contentsOf: c.paths.root.appendingPathComponent("logs/latest.log"), encoding: .utf8)) ?? ""
         check(!logs.isEmpty && !logs.contains(token), "or the server's log")
 
+        // GilaMonster no longer takes the link itself (K62): posting it here is refused and leaves it for WelcomeWagon.
         let form = "token=\(token)"
-        let signIn = await rawRequest(port: 25592, "POST /signin HTTP/1.1\r\nHost: links.example.test\r\nOrigin: https://links.example.test\r\nContent-Length: \(form.utf8.count)\r\n\r\n\(form)")
-        check(signIn.hasPrefix("HTTP/1.1 303"), "the real link signs in: \(signIn.prefix(40))")
-        check(FileOps.children(pending).isEmpty, "and is used up")
-        let again = await rawRequest(port: 25592, "POST /signin HTTP/1.1\r\nHost: links.example.test\r\nOrigin: https://links.example.test\r\nContent-Length: \(form.utf8.count)\r\n\r\n\(form)")
-        check(again.hasPrefix("HTTP/1.1 400"), "a second use fails")
-        let cookie = signIn.components(separatedBy: "\r\n").first { $0.hasPrefix("Set-Cookie: ") }?.dropFirst("Set-Cookie: ".count).split(separator: ";").first.map(String.init)
+        let refused = await rawRequest(port: 25592, "POST /signin HTTP/1.1\r\nHost: links.example.test\r\nOrigin: https://links.example.test\r\nContent-Length: \(form.utf8.count)\r\n\r\n\(form)")
+        check(refused.hasPrefix("HTTP/1.1 405") && !refused.contains("Set-Cookie"), "GilaMonster's page doesn't take the link: \(refused.prefix(40))")
+        check(FileOps.children(pending).count == 1, "and leaves it for WelcomeWagon")
+        // Signed in on WelcomeWagon's own page, as the player would, then GilaMonster's page reads its session file.
+        let browser = PageClient(port: 25596)
+        let signIn = try await browser.request("/signin", form: ["csrf": try await browser.csrf("/signin"), "link": "https://links.example.test/signin#\(token)"])
+        print("  sign-in on WelcomeWagon's page: HTTP \(signIn.status)")
+        check(FileOps.children(pending).isEmpty, "WelcomeWagon used the link up")
+        guard let value = browser.cookies[WelcomeWagonSessions.cookie] else { throw AppError("WelcomeWagon set no session cookie") }
+        let cookie: String? = welcomeWagonCookieHeader(value)
+        let second = PageClient(port: 25596)
+        let again = try await second.request("/signin", form: ["csrf": try await second.csrf("/signin"), "link": "https://links.example.test/signin#\(token)"])
+        check(again.status == 400 && second.cookies[WelcomeWagonSessions.cookie] == nil, "a second use signs nobody in (HTTP \(again.status))")
         let inside = await answer(cookie)
-        check(inside.contains("Signed in as MadeUpBot"), "the page knows who it is")
+        check(inside.contains("Signed in as MadeUpBot"), "the page knows who it is, from WelcomeWagon's session file")
         check(inside.contains("WelcomeWagon"), "and lists what's shared")
-        equal(c.linksWeb?.signedIn.first?.name, "MadeUpBot", "the app shows them signed in")
-        equal(c.linksWeb?.signedIn.first?.uuid, (try JSONSerialization.jsonObject(with: Data(contentsOf: c.paths.root.appendingPathComponent("whitelist.json"))) as? [[String: Any]])?.first?["uuid"] as? String, "by the same account the server knows")
+        let fileSession = WelcomeWagonSessions.read(plugins: c.paths.plugins, cookieValue: value)
+        equal(fileSession?.uuid, (try JSONSerialization.jsonObject(with: Data(contentsOf: c.paths.root.appendingPathComponent("whitelist.json"))) as? [[String: Any]])?.first?["uuid"] as? String, "by the same account the server knows")
 
         // /execute as changes who runs a command, never who asked: nobody gets a link made for someone else.
         // On the whitelist first: the whitelist is on, so nobody else can join.
@@ -3909,7 +3929,7 @@ func localAddresses() -> [String] {
         await checkUntil(10, "removed from the allowlist on disk") { ((try? String(contentsOf: c.paths.root.appendingPathComponent("whitelist.json"), encoding: .utf8)) ?? "").contains("MadeUpBot") == false }
         let afterRemoval = await answer(cookie)
         check(!afterRemoval.contains("Signed in as"), "taking them off the allowlist ends it at once")
-        check(c.signInLog.contains { $0.kind == .removed && $0.name == "MadeUpBot" }, "and that's in the log")
+        check(!FileOps.exists(c.paths.meta.appendingPathComponent("sign-in-log.json")), "and GilaMonster keeps no sign-in log of its own")
         bot.leave()
         await c.stop(by: .app("for a check"))
         await checkUntil(60, "real server stopped: \(c.state)") { !c.state.isLive }

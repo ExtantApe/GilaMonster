@@ -6,7 +6,8 @@ A free, native Mac app for running a Minecraft Java server. It's the easy step u
 `java -jar paper.jar`: about 40 MB and no measurable CPU at idle, with no web panel, daemon or container.
 
 > **Status: early.** Works against real APIs and real plugin downloads, but it's young. Keep your own
-> backups of anything you can't replace until it has more miles on it.
+> backups of anything you can't replace until it has more miles on it. The players' page now takes only
+> WelcomeWagon's sign-in (K62); the owner hasn't hand-tested that change yet (T24).
 
 Not affiliated with Mojang or Microsoft.
 
@@ -572,14 +573,18 @@ A link is filled in only when the plugin's source is already known: its jar matc
 
 Off by default. Turn it on and the same list is served as a web page that only people provisioned on your server can read. Each plugin is left off it until you tick it, and server and plugin versions each have a switch, because versions help anyone looking for a server with a known weakness.
 
-**Who gets in:** a player types `/login` in game and clicks the one-time link they're sent, so there's no password. That takes the WelcomeWagon plugin, the `welcomewagon.signin` permission (ops have it by default), a place on the allowlist, and `online-mode=true`. A server behind a proxy has `online-mode` off, so it isn't supported yet.
+**Who gets in:** a player signs in on WelcomeWagon's own page: they type `/login` in game and open the one-time link they're sent, so there's no password. That takes the WelcomeWagon plugin with its page switched on, the `welcomewagon.signin` permission (ops have it by default), a place on the allowlist, and `online-mode=true`. A server behind a proxy has `online-mode` off, so it isn't supported yet.
 
-- GilaMonster also accepts WelcomeWagon's own browser sessions, reading WelcomeWagon's session file on every request, so they last as long as WelcomeWagon says and survive GilaMonster quitting. GilaMonster's older sign-in still works alongside it for now: a session lasts 12 hours and lives in memory, so quitting GilaMonster ends it. Losing the permission takes effect at the next sign-in. Leaving the allowlist or being banned ends access at once.
+- GilaMonster has no sign-in of its own. It reads WelcomeWagon's session file on every request, so a session lasts as long as WelcomeWagon says (1 to 30 days) and survives GilaMonster quitting.
+- No session file, a file that can't be read for certain, an expiry that isn't after the sign-in time, an expiry more than 30 days after it, and a file WelcomeWagon deleted on revoke all mean no entry. Leaving the allowlist or being banned ends access at once.
+- **What ends a session:** a revoke (Sign Out Everywhere, or WelcomeWagon's `session revoke`), taking the player off the allowlist, a ban, and `online-mode` going off. **What doesn't:** taking away the `welcomewagon.signin` permission. WelcomeWagon checks that permission only when it makes a sign-in link, and GilaMonster doesn't check it, so a session already open stays open until it expires, which can be up to 30 days. To shut someone out now, use Sign Out Everywhere on their sheet as well as removing the permission.
+- WelcomeWagon's cookie only reaches pages at its own address, so this page has to be served at that address too. That setup hasn't been tried with a real tunnel yet.
 - Nothing has an age or account type of its own: children's accounts follow the same permission.
-- The app shows who's signed in, and can sign anyone out. It keeps the account, the time and what happened for 30 days, in `.gilamonster/sign-in-log.json`, with no addresses, browsers or pages visited.
+- GilaMonster keeps no list or log of who's signed in. Each player's sheet on the Allowlist page shows how many browsers they're signed in on, with **Sign Out Everywhere**, where WelcomeWagon offers it. Players sign out on WelcomeWagon's page.
+- An older GilaMonster kept a 30-day log in `.gilamonster/sign-in-log.json`. This version leaves that file where it is and never reads or changes it. Delete it yourself if you don't want it.
 - The page only exists while GilaMonster is open.
 
-**Reaching it from outside:** GilaMonster only listens on this Mac, over plain HTTP, and only answers to the address you enter. HTTPS has to end on this Mac too, or whoever carries the traffic could read sign-in links and cookies. The plan is [Caddy](https://caddyserver.com) behind a [playit.gg](https://playit.gg) HTTPS tunnel, which playit says needs Premium and which it doesn't decrypt. Any public certificate puts its hostname in public logs, so pick a name that doesn't say who the server is for.
+**Reaching it from outside:** GilaMonster only listens on this Mac, over plain HTTP, and only answers to the address you enter. HTTPS has to end on this Mac too, or whoever carries the traffic could read session cookies. The plan is [Caddy](https://caddyserver.com) behind a [playit.gg](https://playit.gg) HTTPS tunnel, which playit says needs Premium and which it doesn't decrypt. Any public certificate puts its hostname in public logs, so pick a name that doesn't say who the server is for.
 
 ```
 links.example.com {
@@ -587,7 +592,7 @@ links.example.com {
 }
 ```
 
-**Tested:** a bot used the in-game sign-in command (then `/signin`, now `/login`) on a throwaway Paper 1.21.11 server, and a real browser signed in and out on localhost with made-up data. **Not tested:** a real tunnel, Caddy, a real game client clicking the link, a permission granted through LuckPerms rather than op, and Bedrock players, who may not be able to click a chat link.
+**Tested:** the checks sign made-up players in by made-up WelcomeWagon session files and refuse every bad file listed above. Before K62, a bot signed in through WelcomeWagon's real page on a throwaway Paper 26.3 server and GilaMonster's page read its real session file (`--real-invites`). **Not tested:** the owner's hand test of this change (T24), the `--real-signin` run since it moved to WelcomeWagon's page, a real tunnel, Caddy, a real game client clicking the link, a permission granted through LuckPerms rather than op, and Bedrock players, who may not be able to click a chat link.
 
 **The map:** the same sign-in can also cover BlueMap's web map, at `/map/` on the same address. Off until you tick it. A player sees a world's map only if Multiverse lets them enter that world:
 

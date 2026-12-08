@@ -1,10 +1,10 @@
-import CryptoKit
 import Foundation
 import Network
 
 // The plugin links page for people provisioned on the server. It only listens on this Mac. Whatever carries it
-// to the internet has to end in HTTPS on this Mac too, so sign-in links and cookies can't be read along the way.
-// A player proves who they are in game: the WelcomeWagon plugin gives them a one-time link and leaves its hash in a file.
+// to the internet has to end in HTTPS on this Mac too, so session cookies can't be read along the way.
+// A player signs in on WelcomeWagon's own page (they type /login in game and open the link it sends). This page keeps
+// no sign-in of its own: it reads WelcomeWagon's session file on every request (K62, PLAN 2026-11-09 and 2026-11-10).
 
 public struct LinksPageSettings: Codable, Equatable, Sendable {
     public var on = false
@@ -19,7 +19,7 @@ public struct LinksPageSettings: Codable, Equatable, Sendable {
     public var map: MapGatewaySettings?
     public init() {}
 
-    /// The address only counts if it's plain https, since the sign-in cookie can't travel any other way.
+    /// The address only counts if it's plain https, since the session cookie can't travel any other way.
     public var origin: String? {
         guard let parts = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
               parts.scheme?.lowercased() == "https", let host = parts.host?.lowercased(), !host.isEmpty,
@@ -28,27 +28,6 @@ public struct LinksPageSettings: Codable, Equatable, Sendable {
         return "https://\(host)\(parts.port.map { ":\($0)" } ?? "")"
     }
     public var portIsUsable: Bool { (1024...65535).contains(port) }
-}
-
-public struct SignInEvent: Codable, Equatable, Identifiable, Sendable {
-    public enum Kind: String, Codable, Sendable {
-        case signedIn, signedOut, expired, refused, removed
-
-        public var title: String {
-            switch self {
-            case .signedIn: "Signed in"
-            case .signedOut: "Signed out"
-            case .expired: "Session ended"
-            case .refused: "Refused"
-            case .removed: "Lost access"
-            }
-        }
-    }
-    public var id: String { "\(date.timeIntervalSince1970)-\(uuid)-\(kind.rawValue)" }
-    public var date: Date
-    public var uuid: String
-    public var name: String
-    public var kind: Kind
 }
 
 /// Everything the page says. The controller fills this from what's been ticked.
@@ -65,16 +44,11 @@ public struct LinksPageContent: Equatable, Sendable {
 
 @MainActor
 public final class LinksWeb {
-    public static let sessionLength: TimeInterval = 12 * 60 * 60
-    public static let logDays = 30
-    static let cookie = "__Host-gilamonster"
-    static let maxSessions = 200
-
-    public struct Session: Equatable, Identifiable, Sendable {
-        public var id: String { uuid }
+    /// Who a request is from, read from WelcomeWagon's session file. Nothing here is kept between requests.
+    public struct Session: Equatable, Sendable {
         public let uuid: String
         public let name: String
-        public let started: Date
+        public let since: Date
         public let expires: Date
     }
 
@@ -102,9 +76,6 @@ public final class LinksWeb {
     var requireOnlineMode = true
     /// Only tests set this, to reach the page without HTTPS.
     var testOrigin: String?
-    /// Keyed by a hash of the cookie, so the secret itself isn't kept.
-    private var sessions: [String: Session] = [:]
-    public var signedIn: [Session] { sessions.values.sorted { $0.started > $1.started } }
 
     init(paths: ServerPaths, settings: @escaping () -> LinksPageSettings, content: @escaping () -> LinksPageContent) {
         self.paths = paths
@@ -155,19 +126,13 @@ public final class LinksWeb {
         case ("GET", "/"), ("HEAD", "/"):
             guard let session = session(for: request, now: now) else { return signInHelp() }
             return linksPage(for: session)
+        // An older sign-in link may still point here. It only gets directions: the link's secret stays after the #,
+        // so the browser never sends it, and WelcomeWagon's one-time file is left for WelcomeWagon's page.
         case ("GET", "/signin"), ("HEAD", "/signin"):
-            return confirmPage()
-        case ("GET", "/signin.js"), ("HEAD", "/signin.js"):
-            return Response(status: 200, headers: common(type: "text/javascript; charset=utf-8"), body: Data(Self.script.utf8))
-        case ("POST", "/signin"):
-            guard request.headers["origin"]?.lowercased() == origin else { return page(403, "Not allowed", "<p>That request didn't come from this page.</p>") }
-            return signIn(request, now: now)
-        case ("POST", "/signout"):
-            guard request.headers["origin"]?.lowercased() == origin else { return page(403, "Not allowed", "<p>That request didn't come from this page.</p>") }
-            return signOut(request, now: now)
-        case (_, "/"), (_, "/signin"), (_, "/signin.js"), (_, "/signout"):
+            return signInHelp()
+        case (_, "/"), (_, "/signin"):
             var response = page(405, "Not allowed", "<p>That isn't something this page does.</p>")
-            response.headers["Allow"] = "GET, HEAD, POST"
+            response.headers["Allow"] = "GET, HEAD"
             return response
         default:
             return page(404, "Not found", "<p>There's nothing here. <a href=\"/\">Go to the plugin list</a>.</p>")
@@ -202,88 +167,14 @@ public final class LinksWeb {
         page(200, "No maps", "<p>Signed in as \(Self.escape(session.name)). There are no maps for you yet. You see a world's map once you can enter that world in game.</p><p><a href=\"/\">Go to the plugin list</a></p>")
     }
 
+    /// WelcomeWagon's sign-in, read from its session file on every request, so an extension, a revoke or an expiry
+    /// counts at once. The file is WelcomeWagon's, so nothing is written here. No file, a file that can't be read
+    /// for certain, or someone no longer allowed on the server, all mean nobody.
     private func session(for request: Request, now: Date) -> Session? {
-        if let own = ownSession(for: request, now: now) { return own }
-        // WelcomeWagon's sign-in, read from its session file on every request. The file is WelcomeWagon's, so nothing is written here.
         guard let value = WelcomeWagonSessions.cookieValue(request.headers["cookie"]),
               let found = WelcomeWagonSessions.read(plugins: paths.plugins, cookieValue: value, now: now),
               accessProblem(found.uuid) == nil else { return nil }
-        return Session(uuid: found.uuid, name: found.name, started: found.since, expires: found.expires)
-    }
-
-    private func ownSession(for request: Request, now: Date) -> Session? {
-        guard let secret = Self.cookieValue(request.headers["cookie"]) else { return nil }
-        let key = Self.hash(secret)
-        guard let found = sessions[key] else { return nil }
-        if found.expires <= now {
-            sessions[key] = nil
-            record(.expired, found.uuid, found.name, now)
-            return nil
-        }
-        // Checked on every request, so taking someone off the allowlist ends their access at once.
-        guard accessProblem(found.uuid) == nil else {
-            sessions[key] = nil
-            record(.removed, found.uuid, found.name, now)
-            return nil
-        }
-        return found
-    }
-
-    private func signIn(_ request: Request, now: Date) -> Response {
-        let failed = page(400, "That link didn't work", "<p>It may have been used already, or be more than two minutes old. Type <code>/signin</code> in game for a new one.</p>")
-        guard let token = Self.formValue("token", request.body), token.count == 43,
-              token.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else { return failed }
-        let file = paths.plugins.appendingPathComponent("WelcomeWagon/pending/\(Self.hash(token)).json")
-        guard let data = try? Data(contentsOf: file),
-              // Deleting it is what makes the link single use. If that fails, the link isn't honoured.
-              (try? FileManager.default.removeItem(at: file)) != nil,
-              let saved = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let uuid = (saved["uuid"] as? String)?.lowercased(), let name = saved["name"] as? String,
-              UUID(uuidString: uuid) != nil,
-              let expires = (saved["expires"] as? NSNumber)?.doubleValue else { return failed }
-        guard Date(timeIntervalSince1970: expires) > now else { return failed }
-        if accessProblem(uuid) != nil {
-            record(.refused, uuid, name, now)
-            return page(403, "You don't have access", "<p>This page is for people on the server's allowlist.</p>")
-        }
-        // One session per person, and never an unbounded pile of them.
-        sessions = sessions.filter { $0.value.uuid != uuid }
-        if sessions.count >= Self.maxSessions, let oldest = sessions.min(by: { $0.value.started < $1.value.started }) { sessions[oldest.key] = nil }
-        let secret = Self.randomSecret()
-        sessions[Self.hash(secret)] = Session(uuid: uuid, name: name, started: now, expires: now.addingTimeInterval(Self.sessionLength))
-        record(.signedIn, uuid, name, now)
-        var headers = common(type: "text/plain; charset=utf-8")
-        headers["Location"] = "/"
-        headers["Set-Cookie"] = "\(Self.cookie)=\(secret); Path=/; Max-Age=\(Int(Self.sessionLength)); Secure; HttpOnly; SameSite=Strict"
-        return Response(status: 303, headers: headers)
-    }
-
-    private func signOut(_ request: Request, now: Date) -> Response {
-        if let secret = Self.cookieValue(request.headers["cookie"]), let found = sessions.removeValue(forKey: Self.hash(secret)) {
-            record(.signedOut, found.uuid, found.name, now)
-        }
-        var headers = common(type: "text/plain; charset=utf-8")
-        headers["Location"] = "/"
-        headers["Set-Cookie"] = "\(Self.cookie)=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict"
-        return Response(status: 303, headers: headers)
-    }
-
-    /// Whoever runs the server can end someone's session from the app.
-    public func signOut(uuid: String, now: Date = Date()) {
-        for (key, session) in sessions where session.uuid == uuid {
-            sessions[key] = nil
-            record(.signedOut, session.uuid, session.name, now)
-        }
-    }
-
-    /// Closes what's run out and forgets old log entries, even when nobody's visiting.
-    public func tidy(now: Date = Date()) {
-        for (key, session) in sessions where session.expires <= now {
-            sessions[key] = nil
-            record(.expired, session.uuid, session.name, now)
-        }
-        let kept = Self.pruned(log, now: now)
-        if kept.count != log.count { try? JSONStore.save(kept, to: logFile) }
+        return Session(uuid: found.uuid, name: found.name, since: found.since, expires: found.expires)
     }
 
     /// Nil means they may see the page. Anything unreadable counts as a no.
@@ -307,51 +198,7 @@ public final class LinksWeb {
         return Set(list.compactMap { ($0["uuid"] as? String)?.lowercased() })
     }
 
-    // MARK: The log
-
-    var logFile: URL { paths.meta.appendingPathComponent("sign-in-log.json") }
-
-    /// Account, time and what happened. No addresses, browsers or pages visited.
-    public var log: [SignInEvent] { JSONStore.load(logFile, defaults: []) }
-
-    private func record(_ kind: SignInEvent.Kind, _ uuid: String, _ name: String, _ now: Date) {
-        var events = Self.pruned(log, now: now)
-        events.append(SignInEvent(date: now, uuid: uuid, name: name, kind: kind))
-        try? JSONStore.save(events, to: logFile)
-    }
-
-    private nonisolated static func pruned(_ events: [SignInEvent], now: Date) -> [SignInEvent] {
-        let cutoff = now.addingTimeInterval(-Double(logDays) * 24 * 60 * 60)
-        return events.filter { $0.date >= cutoff }
-    }
-
     // MARK: Small pieces
-
-    nonisolated static func hash(_ text: String) -> String {
-        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
-    }
-
-    nonisolated static func randomSecret() -> String {
-        var bytes = SystemRandomNumberGenerator()
-        let raw = Data((0..<32).map { _ in UInt8.random(in: 0...255, using: &bytes) })
-        return raw.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-    }
-
-    nonisolated static func cookieValue(_ header: String?) -> String? {
-        guard let header else { return nil }
-        for part in header.split(separator: ";") {
-            let pair = part.trimmingCharacters(in: .whitespaces)
-            if pair.hasPrefix("\(cookie)=") { return String(pair.dropFirst(cookie.count + 1)) }
-        }
-        return nil
-    }
-
-    nonisolated static func formValue(_ name: String, _ body: Data) -> String? {
-        for pair in String(decoding: body, as: UTF8.self).split(separator: "&") where pair.hasPrefix("\(name)=") {
-            return String(pair.dropFirst(name.count + 1)).removingPercentEncoding
-        }
-        return nil
-    }
 
     nonisolated static func escape(_ text: String) -> String {
         text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
@@ -362,7 +209,7 @@ public final class LinksWeb {
         [
             "Content-Type": type, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin",
             "X-Robots-Tag": "noindex", "Strict-Transport-Security": "max-age=31536000",
-            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
         ]
     }
 
@@ -374,20 +221,12 @@ public final class LinksWeb {
     }
 
     private func signInHelp() -> Response {
-        page(200, "Sign in", "<p>This page is for people on this Minecraft server. Join the server and type <code>/signin</code>, then click the link it sends you.</p>")
-    }
-
-    private func confirmPage() -> Response {
-        page(200, "Sign in", """
-        <p id="none">This address needs a link from the game. Join the server and type <code>/signin</code>.</p>
-        <form id="form" method="post" action="/signin" hidden><input type="hidden" name="token" id="token"><p>You're about to sign in as the player who asked for this link.</p><button type="submit">Sign in</button></form>
-        <script src="/signin.js"></script>
-        """)
+        page(200, "Sign in", "<p>This page is for people on this Minecraft server. Sign in on the server's welcome page first: join the server, type <code>/login</code>, and open the link it sends you. Then come back here.</p>")
     }
 
     private func linksPage(for session: Session) -> Response {
         let shown = content()
-        var html = "<form class=\"who\" method=\"post\" action=\"/signout\"><span>Signed in as \(Self.escape(session.name))</span><button type=\"submit\">Sign out</button></form>"
+        var html = "<p class=\"who\">Signed in as \(Self.escape(session.name)). To sign out, use the server's welcome page.</p>"
         if let version = shown.serverVersion { html += "<p>This server runs \(Self.escape(version)).</p>" }
         if shown.showMap { html += "<p><a href=\"/map/\">Open the map</a></p>" }
         if shown.plugins.isEmpty {
@@ -402,18 +241,13 @@ public final class LinksWeb {
         return page(200, "Plugins", html)
     }
 
-    private static let script = """
-    var t=location.hash.slice(1);
-    if(t){document.getElementById('token').value=t;document.getElementById('form').hidden=false;document.getElementById('none').hidden=true;history.replaceState(null,'',location.pathname);}
-    """
-
     private static let style = """
     :root{color-scheme:light dark;--ink:#26301f;--bg:#f6f4e8;--card:#fffef6;--line:#dcd9c6;--muted:#66705c;--a:#2e6b1f}
     @media(prefers-color-scheme:dark){:root{--ink:#eceadb;--bg:#1c2018;--card:#262b21;--line:#3b4233;--muted:#a5ad99;--a:#9fd488}}
     body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,system-ui,sans-serif}main{max-width:680px;margin:0 auto;padding:32px 20px}
     h1{font-size:28px;margin:0 0 12px}a{color:var(--a)}code{font:15px ui-monospace,monospace}.muted{color:var(--muted)}
     ul{list-style:none;margin:16px 0;padding:0;background:var(--card);border:1px solid var(--line);border-radius:10px}li{display:flex;gap:8px;align-items:baseline;padding:10px 14px;border-top:1px solid var(--line)}li:first-child{border-top:0}.go{margin-left:auto}
-    button{font:inherit;padding:6px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}.who{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;color:var(--muted)}
+    .who{margin-bottom:12px;color:var(--muted)}
     """
 }
 
@@ -600,14 +434,6 @@ extension ServerController {
         return nil
     }
 
-    /// Readable whether or not the page is being served.
-    public var signInLog: [SignInEvent] { JSONStore.load(paths.meta.appendingPathComponent("sign-in-log.json"), defaults: []) }
-
-    /// Holds the log to its 30 days even on a server whose page stays off.
-    public func tidySignInLog() {
-        (linksWeb ?? LinksWeb(paths: paths, settings: { LinksPageSettings() }, content: { LinksPageContent() })).tidy()
-    }
-
     public var hasWelcomeWagon: Bool { plugins.contains { $0.enabled && $0.key == "welcomewagon" } }
 
     public var onlineModeIsOn: Bool {
@@ -621,7 +447,6 @@ extension ServerController {
         guard Modules.shared.isOn(.links) else { throw AppError("Plugin links is switched off in Settings.") }
         if let problem = linksPageProblem { throw AppError(problem) }
         let web = linksWeb ?? LinksWeb(paths: paths, settings: { [weak self] in self?.linksPageSettings ?? LinksPageSettings() }, content: { [weak self] in self?.linksPageContent ?? LinksPageContent() })
-        web.tidy()
         let listener = LinksListener(web: web, allowed: { Modules.shared.isOn(.links) })
         listener.map = MapHooks(
             on: { [weak self] in self?.linksPageSettings.map?.on == true },
@@ -636,20 +461,11 @@ extension ServerController {
         linksWeb = web
         linksListener = listener
         linksPageError = nil
-        linksTidying = Task { [weak web] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3600))
-                web?.tidy()
-            }
-        }
     }
 
-    /// Sessions stay until they expire or the app quits, so turning it off and on doesn't sign anyone out.
-    /// The page can't be reached while it's off.
+    /// The page can't be reached while it's off. Sessions are WelcomeWagon's, so turning it off signs nobody out.
     public func stopLinksPage() {
         linksListener?.stop()
         linksListener = nil
-        linksTidying?.cancel()
-        linksTidying = nil
     }
 }

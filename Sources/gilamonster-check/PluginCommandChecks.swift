@@ -848,15 +848,15 @@ extension Result {
     let root = folder("welcomewagon-sessions")
     let paths = ServerPaths(root: root)
     let sessions = paths.plugins.appendingPathComponent("WelcomeWagon/sessions", isDirectory: true)
-    try? FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
-    chmod(sessions.path, 0o700)
+    do { try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true) } catch { fatalError("couldn't make the sessions folder: \(error)") }
+    precondition(chmod(sessions.path, 0o700) == 0, "couldn't set the sessions folder to 0700")
     let uuid = "00000000-0000-4000-8000-0000000000aa"
     let now = Date()
-    func sha(_ s: String) -> String { LinksWeb.hash(s) }
+    func sha(_ s: String) -> String { sha256Hex(s) }
     @discardableResult func plant(_ cookie: String, _ json: String, mode: mode_t = 0o600) -> URL {
         let url = sessions.appendingPathComponent("\(sha(cookie)).json")
-        try? Data(json.utf8).write(to: url)
-        chmod(url.path, mode)
+        do { try Data(json.utf8).write(to: url) } catch { fatalError("couldn't plant a made-up session file: \(error)") }
+        precondition(chmod(url.path, mode) == 0, "couldn't set a made-up session file's mode")
         return url
     }
     func body(uuid u: String = uuid, name: String = "MadeUp", expires: Date = now.addingTimeInterval(3600), since: Date? = now.addingTimeInterval(-60)) -> String {
@@ -866,36 +866,75 @@ extension Result {
     }
     func read(_ cookie: String) -> WelcomeWagonSessions.Session? { WelcomeWagonSessions.read(plugins: paths.plugins, cookieValue: cookie, now: now) }
 
-    let good = LinksWeb.randomSecret()
+    let good = madeUpSessionCookie()
     plant(good, body())
     check(read(good).map { $0.uuid == uuid && $0.name == "MadeUp" } ?? false, "a session file is read by the hash of the cookie as sent, with unknown keys ignored")
     let cases: [(String, String, mode_t)] = [
         ("no since", body(since: nil), 0o600),
         ("expiry before sign-in", body(expires: now.addingTimeInterval(60), since: now.addingTimeInterval(120)), 0o600),
         ("more than 30 days from sign-in", body(expires: now.addingTimeInterval(3600), since: now.addingTimeInterval(-31 * 86400)), 0o600),
+        // Both still in the future and within a minute of now, so only the expiry rule can refuse it.
+        ("expiry the same second as sign-in", body(expires: now.addingTimeInterval(30), since: now.addingTimeInterval(30)), 0o600),
+        ("one second past 30 days from sign-in", body(expires: now.addingTimeInterval(-86400 + 30 * 86400 + 1), since: now.addingTimeInterval(-86400)), 0o600),
         ("run out", body(expires: now.addingTimeInterval(-1)), 0o600),
         ("signed in in the future", body(expires: now.addingTimeInterval(7200), since: now.addingTimeInterval(3600)), 0o600),
         ("a uuid in capitals", body(uuid: uuid.uppercased()), 0o600),
         ("a bad name", body(name: "Not A Name"), 0o600),
         ("not JSON", "nope", 0o600),
         ("readable by others", body(), 0o644),
+        // Valid JSON padded past WelcomeWagon's 4096-byte limit, so only the size can refuse it.
+        ("a file over 4096 bytes", body().replacingOccurrences(of: "{", with: "{" + String(repeating: " ", count: 4200)), 0o600),
     ]
+    let thirty = madeUpSessionCookie()
+    plant(thirty, body(expires: now.addingTimeInterval(-86400 + 30 * 86400), since: now.addingTimeInterval(-86400)))
+    check(read(thirty) != nil, "a session of exactly 30 days from sign-in is still read")
     for (label, json, mode) in cases {
-        let cookie = LinksWeb.randomSecret()
-        plant(cookie, json, mode: mode)
+        let cookie = madeUpSessionCookie()
+        let url = plant(cookie, json, mode: mode)
+        check(existsAsItself(url), "the file for \(label) is there before the refusal is checked")
         check(read(cookie) == nil, "no session: \(label)")
     }
+    // A second name for a good file: WelcomeWagon writes each session once, so a hard link isn't one of its files.
+    let original = madeUpSessionCookie(), hardLinked = madeUpSessionCookie()
+    let originalFile = plant(original, body())
+    check(read(original) != nil, "a good file is read before it gets a second name")
+    let hardLinkFile = sessions.appendingPathComponent("\(sha(hardLinked)).json")
+    do { try FileManager.default.linkItem(at: originalFile, to: hardLinkFile) } catch { fatalError("couldn't make a hard link: \(error)") }
+    check(existsAsItself(hardLinkFile), "the hard link is there before the refusal is checked")
+    check(read(hardLinked) == nil && read(original) == nil, "no session: a hard-linked file, by either name")
     let linkTarget = folder("welcomewagon-elsewhere").appendingPathComponent("s.json")
     write(body(), linkTarget); chmod(linkTarget.path, 0o600)
-    let linked = LinksWeb.randomSecret()
-    try? FileManager.default.createSymbolicLink(at: sessions.appendingPathComponent("\(sha(linked)).json"), withDestinationURL: linkTarget)
+    let linked = madeUpSessionCookie()
+    let linkFile = sessions.appendingPathComponent("\(sha(linked)).json")
+    do { try FileManager.default.createSymbolicLink(at: linkFile, withDestinationURL: linkTarget) } catch { fatalError("couldn't make a symlink: \(error)") }
+    check(existsAsItself(linkFile), "the symlink is there before the refusal is checked")
     check(read(linked) == nil, "no session: a link to a file elsewhere")
-    check(read(LinksWeb.randomSecret()) == nil, "no session: no file")
-    chmod(sessions.path, 0o755)
+    // The whole sessions folder as a link to a real 0700 folder holding a good file.
+    let linkedRoot = ServerPaths(root: folder("welcomewagon-linked-folder"))
+    let realSessions = folder("welcomewagon-linked-folder-target")
+    precondition(chmod(realSessions.path, 0o700) == 0, "couldn't set the target folder to 0700")
+    let viaLink = madeUpSessionCookie()
+    let targetFile = realSessions.appendingPathComponent("\(sha(viaLink)).json")
+    do { try Data(body().utf8).write(to: targetFile) } catch { fatalError("couldn't write the target file: \(error)") }
+    precondition(chmod(targetFile.path, 0o600) == 0, "couldn't set the target file to 0600")
+    let linkedFolder = linkedRoot.plugins.appendingPathComponent("WelcomeWagon/sessions")
+    do {
+        try FileManager.default.createDirectory(at: linkedFolder.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: linkedFolder, withDestinationURL: realSessions)
+    } catch { fatalError("couldn't link the sessions folder: \(error)") }
+    check(existsAsItself(linkedFolder) && FileManager.default.fileExists(atPath: linkedFolder.appendingPathComponent("\(sha(viaLink)).json").path), "the linked folder and its file are there before the refusal is checked")
+    check(WelcomeWagonSessions.read(plugins: linkedRoot.plugins, cookieValue: viaLink, now: now) == nil, "no session: a sessions folder that is a link")
+    check(read(madeUpSessionCookie()) == nil, "no session: no file")
+    precondition(chmod(sessions.path, 0o755) == 0, "couldn't open the sessions folder to others")
+    check(existsAsItself(sessions.appendingPathComponent("\(sha(good)).json")), "the good file is there before the open-folder refusal is checked")
     check(read(good) == nil, "no session: a folder others can look in")
-    chmod(sessions.path, 0o700)
+    precondition(chmod(sessions.path, 0o700) == 0, "couldn't close the sessions folder again")
     check(WelcomeWagonSessions.cookieValue("a=b; welcomewagon_session=\(good); c=d") == good, "the cookie is found among others")
-    check(WelcomeWagonSessions.cookieValue("welcomewagon_session=../../x") == nil && WelcomeWagonSessions.cookieValue("welcomewagon_session=short") == nil, "an odd cookie isn't used")
+    check(WelcomeWagonSessions.cookieValue("welcomewagon_session=../../x") == nil && WelcomeWagonSessions.cookieValue("welcomewagon_session=short") == nil, "a cookie under 16 characters isn't used")
+    // A long climbing cookie is a valid shape, but only its hash names a file, so it can't reach a path of its own.
+    let climbing = "../../../../../../whitelist.json"
+    check(WelcomeWagonSessions.cookieValue("welcomewagon_session=\(climbing)") == climbing, "a 16-character-plus cookie of dots and slashes passes the shape check")
+    check(read(climbing) == nil, "and is refused, because no file matches its hash")
 
     // The links page signs someone in by WelcomeWagon's cookie, checking the allowlist and bans itself.
     write("online-mode=true\n", paths.properties)
@@ -919,7 +958,7 @@ extension Result {
 }
 
 /// A tiny browser for WelcomeWagon's page, using curl, keeping cookies itself (they're Secure, and this is plain HTTP on 127.0.0.1).
-private final class PageClient {
+final class PageClient {
     let port: Int
     var cookies: [String: String] = [:]
     init(port: Int) { self.port = port }

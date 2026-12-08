@@ -48,7 +48,6 @@ import Foundation
     equal(Overflow.Limit.warnings, 3, "warnings show 3")
     equal(Overflow.Limit.profiles, 6, "profiles show 6")
     equal(Overflow.Limit.changesPerGroup, 8, "changes show 8 per group")
-    equal(Overflow.Limit.recentSignIns, 10, "recent sign-ins show 10")
     equal(Overflow.Limit.worldsFilterFrom, 10, "worlds get a filter from 10")
 
     section("Overflow: matching")
