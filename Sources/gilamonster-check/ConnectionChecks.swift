@@ -379,6 +379,9 @@ final class StandInServer: @unchecked Sendable {
     let port: Int
     private let fd: Int32
     private var fillers: [Int32] = []
+    /// True when a new connection really does hang. On macOS 27 a loopback listener takes every connection into
+    /// its queue, however many (K1163), so this stand-in can't make one hang there and says so.
+    private(set) var stalls = false
     private let lock = NSLock()
     private var closed = false
 
@@ -400,16 +403,21 @@ final class StandInServer: @unchecked Sendable {
         self.port = port
         switch manner {
         case .neverAccepts:
-            // Nothing is ever accepted, so a few connections fill the queue and the next one hangs.
-            for _ in 0..<12 {
+            // Nothing is ever accepted, so connections pile up in the queue. How many fit depends on the macOS
+            // version (K1163), so keep adding them until a new one stays pending: that is the state the check needs.
+            func pending(_ c: Int32) -> Bool {
+                var p = pollfd(fd: c, events: Int16(POLLOUT), revents: 0)
+                return poll(&p, 1, 150) == 0
+            }
+            for _ in 0..<200 {
                 let c = socket(AF_INET, SOCK_STREAM, 0)
-                guard c >= 0 else { continue }
+                guard c >= 0 else { break }
                 _ = fcntl(c, F_SETFL, fcntl(c, F_GETFL) | O_NONBLOCK)
                 var to = StandInServer.loopback(port: port)
                 _ = withUnsafePointer(to: &to) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(c, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
                 fillers.append(c)
+                if pending(c) { stalls = true; break }
             }
-            usleep(200_000)
         case .answers, .dropsWithoutAnswer:
             let listening = fd
             Thread.detachNewThread {
@@ -544,6 +552,12 @@ final class StandInServer: @unchecked Sendable {
 
     // A timeout: the queue is full and nothing is accepted, so a new connection gets no answer either way.
     if let stuck = StandInServer(.neverAccepts) {
+        if !stuck.stalls {
+            // The status each answer leads to is checked without sockets in connectionDecisionChecks; only the real
+            // timeout on a real socket can't be made here, and that stays untested on this macOS.
+            print("  skipped: this Mac's loopback never stalls a connection, so the real-socket timeout isn't tried (K1163)")
+            stuck.stop()
+        } else {
         let started = Date()
         let answer = await real.connect(host: "127.0.0.1", port: stuck.port, timeout: 1)
         equal(answer, .undecided("no answer within 1 second"), "a connection that gets no answer in time is undecided")
@@ -555,6 +569,7 @@ final class StandInServer: @unchecked Sendable {
         status = await ConnectionCheck.run(web, context: context(25565), probe: real)
         equal(status.health, .unknown, "the same for a web service")
         stuck.stop()
+        }
     } else {
         check(false, "couldn't open the stand-in that never accepts")
     }

@@ -3452,7 +3452,10 @@ final class FakeBlueMap: @unchecked Sendable {
 
         // BlueMap down.
         fake.listener.cancel()
-        try? await Task.sleep(for: .milliseconds(200))
+        // K1163: cancelling a listener frees its port a moment later, and later on newer macOS than a fixed 200 ms,
+        // so wait until the port really refuses before asking for the map.
+        let refused = await until(10) { portRefuses(mapPort) }
+        check(refused, "BlueMap's port stops answering once its stand-in is cancelled")
         let viewerAgain = { write(#"[{"uuid":"\#(viewer)","name":"MadeUpViewer"}]"#, root.appendingPathComponent("whitelist.json")) }
         viewerAgain()
         let down = await get("/map/", cookie: signIn(viewer))
@@ -6581,6 +6584,16 @@ func residentBytes() -> UInt64 {
     check(list26b != nil && list26b?.contains("UNLOADED") == false, "IN GAME on 26.3: renamed world loaded: \(list26b ?? "-"); \(c.console.suffix(8).map(\.text))")
     await leave(last, c)
     await shutOK(c)
+}
+
+/// True when nothing accepts a connection on 127.0.0.1 at that port.
+func portRefuses(_ port: Int) -> Bool {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    var address = StandInServer.loopback(port: port)
+    let result = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+    return result != 0 && errno == ECONNREFUSED
 }
 
 @MainActor func until(_ seconds: Int, _ condition: () -> Bool) async -> Bool {
