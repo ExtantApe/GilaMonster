@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A test copy of the app can have its own bundle id (K1161).** `scripts/build-app.sh --bundle-id com.example.gilamonster-test` builds the app under that id instead of `com.extantape.gilamonster`, so a test copy can run next to the real one and be addressed as its own app. Only letters, digits, dots and hyphens are taken. Without the option nothing changes. Tested: the build guard script covers good and bad ids, and a real build showed the id in `Info.plist` and the signature. Not tested: driving the copy's window from a session.
+
 ## 0.8.0 (2026-12-08)
 
 This collects everything on main since 0.7.0. Automated checks pass (7979). The owner hasn't tried this release by hand: the new sign-in page, the console tiers and sealed settings, the pack gate and the console paste sheet have been exercised only by the self-test, bots and stand-in servers. Install notes: see the README.
