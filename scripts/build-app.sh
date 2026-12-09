@@ -4,24 +4,31 @@
 #   scripts/build-app.sh --universal  Apple silicon and Intel
 #   scripts/build-app.sh --dmg        also makes a .zip and .dmg for a GitHub release
 #   scripts/build-app.sh --out DIR    builds DIR/GilaMonster.app instead (default: dist)
+#   scripts/build-app.sh --bundle-id ID  gives the app that bundle id instead of com.extantape.gilamonster, so a
+#                                     test copy runs and is addressed as its own app next to the real one
 #   scripts/build-app.sh --guard-only runs the safety check below and stops
 # Refuses to start while anything runs from the target bundle: the build deletes it first, and on 2026-11-17
 # that pulled the bundle out from under the owner's running GilaMonster. Build into another folder with --out.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-universal=false; dmg=false; out="dist"; guard_only=false
+universal=false; dmg=false; out="dist"; guard_only=false; bundle_id="com.extantape.gilamonster"
 while [ $# -gt 0 ]; do
     case "$1" in
         --universal) universal=true ;;
         --dmg) dmg=true; universal=true ;;
         --out) [ $# -ge 2 ] || { echo "--out needs a folder" >&2; exit 2; }; out="$2"; shift ;;
+        --bundle-id) [ $# -ge 2 ] || { echo "--bundle-id needs an id" >&2; exit 2; }; bundle_id="$2"; shift ;;
         --guard-only) guard_only=true ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
     shift
 done
 out="${out%/}"
+# Letters, digits, dots and hyphens only, so nothing odd can land in the Info.plist below.
+case "$bundle_id" in
+    *[!A-Za-z0-9.-]*|""|.*|*.) echo "Not a bundle id: $bundle_id (use letters, digits, dots and hyphens, like com.example.gilamonster-test)" >&2; exit 2 ;;
+esac
 
 version=$(sed -n 's/.*static let version = "\(.*\)"/\1/p' Sources/GilaMonsterCore/Support.swift)
 app="$out/GilaMonster.app"
@@ -96,7 +103,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <dict>
     <key>CFBundleName</key><string>GilaMonster</string>
     <key>CFBundleDisplayName</key><string>GilaMonster</string>
-    <key>CFBundleIdentifier</key><string>com.extantape.gilamonster</string>
+    <key>CFBundleIdentifier</key><string>$bundle_id</string>
     <key>CFBundleExecutable</key><string>GilaMonster</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
