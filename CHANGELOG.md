@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The map says so when BlueMap isn't running, and the `--with-ports` run passes again (K1163).** When BlueMap was down, a failed send to it could finish before the connection's failure was reported, and the signed-in person got an empty reply instead of "The map isn't running right now." (502). The proxy now answers that way from either place. In the self-test, the never-accepting stand-in can't hold a connection open on macOS 27 (loopback takes any number of waiting connections), so the real-socket timeout check is skipped there and says so; the statuses it leads to are still checked without sockets. The map check also waits until BlueMap's port really refuses. Not tested: the real-socket timeout on this macOS.
+
 ## 0.8.0 (2026-12-08)
 
 This collects everything on main since 0.7.0. Automated checks pass (7979). The owner hasn't tried this release by hand: the new sign-in page, the console tiers and sealed settings, the pack gate and the console paste sheet have been exercised only by the self-test, bots and stand-in servers. Install notes: see the README.

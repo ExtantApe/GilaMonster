@@ -249,7 +249,12 @@ final class MapPipe: @unchecked Sendable {
         }
         upstream.start(queue: queue)
         upstream.send(content: request, completion: .contentProcessed { error in
-            guard error == nil else { self.end(); return }
+            guard error == nil else {
+                // K1163: when BlueMap isn't running the send can fail before the connection's own failed state
+                // arrives, and then nobody told the person anything. Before any answer has started, say so.
+                if !self.headDone { self.headDone = true; onFailure() } else { self.end() }
+                return
+            }
             self.pull()
         })
         watch()
