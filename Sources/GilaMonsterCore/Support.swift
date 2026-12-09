@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 public enum GilaMonster {
-    public static let version = "0.7.0"
+    public static let version = "0.8.0"
     public static let repository = "ExtantApe/GilaMonster"
     public static let userAgent = "GilaMonster/\(version) (https://github.com/\(repository))"
 }
