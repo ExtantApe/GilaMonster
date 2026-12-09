@@ -35,4 +35,11 @@ scripts/build-app.sh --out "$root/new/folder" --guard-only >/dev/null 2>&1 && ok
 
 kill "$pid"; wait "$pid" 2>/dev/null; pid=""
 scripts/build-app.sh --out "$root/out" --guard-only >/dev/null 2>&1 && ok "after quitting: allowed again" || bad "still refused after quitting"
+
+scripts/build-app.sh --out "$root/out" --bundle-id com.extantape.gilamonster-test --guard-only >/dev/null 2>&1 && ok "a test bundle id is taken" || bad "a good bundle id was refused"
+for badid in "" "com.example/x" "com.example x" "a<b" ".leading" "trailing."; do
+    scripts/build-app.sh --out "$root/out" --bundle-id "$badid" --guard-only >/dev/null 2>&1; code=$?
+    [ "$code" = 2 ] && ok "bundle id '$badid' refused (exit 2)" || bad "bundle id '$badid' gave exit $code"
+done
+scripts/build-app.sh --out "$root/out" --bundle-id >/dev/null 2>&1; [ "$?" = 2 ] && ok "--bundle-id with no value refused" || bad "--bundle-id with no value wasn't refused"
 exit $fail
