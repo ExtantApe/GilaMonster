@@ -242,11 +242,12 @@ import Foundation
     }
 
     if let (c, echo) = running("busy") {
-        ServerController.consoleBlockGap = .milliseconds(300)
+        // K1167: the gap only has to outlast the two checks right after the send; the waits below follow the echo, not the clock.
+        ServerController.consoleBlockGap = .milliseconds(1500)
         check(sendYes(c, "say a\nsay b\nsay c"), "a block is taken")
         check(!sendYes(c, "say d"), "a command typed while a block is still going isn't taken, so the order stays strict")
         check(warned(c).last?.contains("still being sent, with 2 lines to go") == true, "and the console says so: \(warned(c).last ?? "nothing")")
-        await checkUntil(5, "the first block finishes") { c.consoleBlockLeft.isEmpty }
+        await checkUntil(15, "the first block finishes and every line is echoed back") { c.consoleBlockLeft.isEmpty && echo.received.count >= 3 }
         equal(echo.received, ["say a", "say b", "say c"], "the block arrives whole and the late command never went")
         ServerController.consoleBlockGap = .milliseconds(20)
     }
@@ -326,11 +327,13 @@ import Foundation
 
     section("Owner's console: the rest is held back when the server goes (K1132)")
     if let (c, echo) = running("gone") {
-        ServerController.consoleBlockGap = .milliseconds(400)
+        // K1167: the gap is long enough that the process is gone before the second line is due, even on a slow runner.
+        ServerController.consoleBlockGap = .milliseconds(3000)
         check(sendYes(c, "say a\nsay b\nsay c"), "a block is taken")
         await checkUntil(5, "the first line arrives") { echo.received.count >= 1 }
+        check(c.consoleBlockLeft.count == 2, "two lines are still waiting when the process ends")
         await echo.end()
-        await checkUntil(5, "the block gives up") { c.consoleBlockLeft.isEmpty }
+        await checkUntil(15, "the block gives up") { c.consoleBlockLeft.isEmpty }
         equal(echo.received, ["say a"], "only the line sent before the process went arrived")
         check(warned(c).contains { $0.contains("the server's process ended") && $0.contains("2 lines weren't sent") }, "the console says the process went: \(warned(c).suffix(3))")
         check(warned(c).contains("[GilaMonster] Not sent: say b") && warned(c).contains("[GilaMonster] Not sent: say c"), "and names each line that wasn't sent")
