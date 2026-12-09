@@ -7,7 +7,8 @@ A free, native Mac app for running a Minecraft Java server. It's the easy step u
 
 > **Status: early.** Works against real APIs and real plugin downloads, but it's young. Keep your own
 > backups of anything you can't replace until it has more miles on it. The players' page now takes only
-> WelcomeWagon's sign-in (K62); the owner hasn't hand-tested that change yet (T24).
+> WelcomeWagon's sign-in (K62). The owner hasn't hand-tested 0.8.0 yet: that change (T24), the pack gate, the
+> console tiers and the console paste sheet were checked only by the self-test and stand-in servers.
 
 Not affiliated with Mojang or Microsoft.
 
