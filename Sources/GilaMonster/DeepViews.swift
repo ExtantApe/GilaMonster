@@ -221,89 +221,62 @@ struct PlayersPage: View {
     @FocusState private var rosterFocused: Bool
 
     var body: some View {
-        HStack(spacing: 0) {
-            if !server.knownPlayers.isEmpty {
-                roster.frame(width: 280)
-                Rectangle().fill(Theme.border).frame(width: 1).accessibilityHidden(true)
+        ZStack {
+            AllowlistPage(server: server, openPlayer: openPlayer) {
+                roster
+                overview
             }
-            Group {
-                if let selected {
-                    PlayerDetail(server: server, player: selected, online: server.players.contains(selected.title), back: { self.selected = nil }).id(selected.id)
-                } else {
-                    overview
-                }
+            .opacity(selected == nil ? 1 : 0)
+            .disabled(selected != nil)
+            .accessibilityHidden(selected != nil)
+
+            if let selected {
+                PlayerDetail(server: server, player: selected,
+                             online: server.state == .running && server.players.contains(selected.title),
+                             back: { self.selected = nil }, move: move).id(selected.id)
+                    .onExitCommand { self.selected = nil }
             }
-            .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
         }
-        .task {
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: server.players) {
             await server.refreshPlayers()
             #if DEBUG
-            if let pick = Self.snapshotPick { selected = server.knownPlayers.first { $0.title == pick } }
+            if let pick = Self.snapshotPick {
+                selected = server.knownPlayers.first { $0.title == pick }
+                Self.snapshotPick = nil
+            }
             #endif
         }
         .sheet(item: $merging) { MergeSheet(server: server, suggestion: $0) }
     }
 
-    /// The roster: On now, then Seen before, each row with a made-up face, the name, and the state as its shape and word.
-    /// The selected row gets an edge marker as well as its tint. ↑↓ move the selection when the roster has focus.
-    private var roster: some View {
-        let split = PlayerRoster.split(server.knownPlayers, online: server.players)
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 4) {
-                rosterHeading("On now (\(split.onNow.count))")
-                if split.onNow.isEmpty { Text("Nobody is on right now.").foregroundStyle(Theme.muted).padding(.horizontal, 8) }
-                ForEach(split.onNow) { row($0, online: true) }
-                Rectangle().fill(Theme.border).frame(height: 1).padding(.vertical, 6).accessibilityHidden(true)
-                rosterHeading("Seen before (\(split.seenBefore.count))")
-                ForEach(split.seenBefore) { row($0, online: false) }
-                Text("Filled circle: on now. Square: offline.").foregroundStyle(Theme.muted).padding(.horizontal, 8).padding(.top, 8)
+    private func openPlayer(_ name: String) -> (() -> Void)? {
+        guard let player = server.knownPlayers.first(where: { $0.title == name }) else { return nil }
+        return { selected = player }
+    }
+
+    @ViewBuilder private var roster: some View {
+        let live = server.state == .running ? server.players : []
+        let earlier = PlayerRoster.split(server.knownPlayers, online: live).seenBefore
+        if !earlier.isEmpty {
+            TileSurface(hue: .neutral, icon: "clock", title: "Earlier") {
+                ForEach(earlier) { player in
+                    PlayerTileButton(label: "\(player.title), offline", navigates: true, action: { selected = player }) {
+                        FaceView(name: player.title, size: 28).accessibilityHidden(true)
+                        Text(player.title).type(.body).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
-            .padding(12)
+            .focusable()
+            .focused($rosterFocused)
+            .onKeyPress(.upArrow) { move(-1); return .handled }
+            .onKeyPress(.downArrow) { move(1); return .handled }
         }
-        .background(Theme.background)
-        .overlay {
-            if rosterFocused { RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.accent, lineWidth: 2).padding(3).accessibilityHidden(true) }
-        }
-        .focusable()
-        .focusEffectDisabled()
-        .focused($rosterFocused)
-        .onKeyPress(.upArrow) { move(-1); return .handled }
-        .onKeyPress(.downArrow) { move(1); return .handled }
-        .onKeyPress(.escape) { selected = nil; return .handled }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Players")
-    }
-
-    private func rosterHeading(_ text: String) -> some View {
-        Text(text).type(.label(.semibold)).foregroundStyle(Theme.ink).padding(.horizontal, 8).padding(.top, 2)
-            .accessibilityAddTraits(.isHeader)
-    }
-
-    private func row(_ player: PlayerInfo, online: Bool) -> some View {
-        let on = selected?.id == player.id
-        let glyph: PixelGlyph = online ? .up : .stopped
-        return HStack(spacing: 8) {
-            FaceView(name: player.title, size: 28)
-            Text(player.title).foregroundStyle(Theme.ink).rowName(player.title)
-            Spacer(minLength: 4)
-            GlyphView(glyph: glyph, size: 12)
-            Text(online ? "On now" : "Offline").foregroundStyle(Theme.muted).fixedSize()
-        }
-        .padding(.vertical, 4).padding(.leading, 10).padding(.trailing, 8)
-        .background(on ? Theme.raised : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(alignment: .leading) {
-            if on { UnevenRoundedRectangle(topLeadingRadius: 8, bottomLeadingRadius: 8).fill(Theme.popText).frame(width: 4).accessibilityHidden(true) }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture { selected = player; rosterFocused = true }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(player.title), \(online ? "on now" : "offline")")
-        .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
-        .accessibilityAction { selected = player }
     }
 
     private func move(_ offset: Int) {
-        let order = PlayerRoster.order(server.knownPlayers, online: server.players)
+        let live = server.state == .running ? server.players : []
+        let order = PlayerRoster.order(server.knownPlayers, online: live)
         guard !order.isEmpty else { return }
         guard let current = selected, let at = order.firstIndex(where: { $0.id == current.id }) else {
             selected = offset > 0 ? order.first : order.last
@@ -313,7 +286,7 @@ struct PlayersPage: View {
     }
 
     private var overview: some View {
-        Page(title: "Players", subtitle: "Who has played here, their snapshots, and who is on right now.") {
+        Group {
             if server.knownPlayers.isEmpty {
                 EmptyMessage(icon: "person.2", title: "No players yet", detail: "Players show up here after their first visit.")
             }
@@ -385,6 +358,8 @@ struct PlayerDetail: View {
     let player: PlayerInfo
     var online = false
     var back: (() -> Void)?
+    var move: ((Int) -> Void)?
+    @FocusState private var backFocused: Bool
     @State private var snapshots: [PlayerSnapshot] = []
     @State private var restoring: PlayerSnapshot?
     @State private var viewing: PlayerSnapshot?
@@ -405,7 +380,15 @@ struct PlayerDetail: View {
                     Text(subtitle).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.middle).help(subtitle).textSelection(.enabled)
                 }
                 Spacer(minLength: 8)
-                if let back { Button("All Players") { back() }.buttonStyle(.themed).helped("Back to the overview of every player (Escape in the list)") }
+                if let back {
+                    Button("All Players", action: back)
+                        .buttonStyle(.themed)
+                        .helped("Back to all players. Use the arrow keys here to move between players.")
+                        .focused($backFocused)
+                        .onAppear { backFocused = true }
+                        .onKeyPress(.upArrow) { move?(-1); return .handled }
+                        .onKeyPress(.downArrow) { move?(1); return .handled }
+                }
             }
             HStack {
                 Button("Take Snapshot Now") {

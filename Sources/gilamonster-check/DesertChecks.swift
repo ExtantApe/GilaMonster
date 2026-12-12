@@ -128,9 +128,7 @@ import GilaMonsterCore
     equal(roster.onNow.map(\.title), ["MadeUpKid", "PixelPal"], "On now comes first, by name")
     equal(roster.seenBefore.map(\.title), ["LizardLou", "SandyB", "CactusJo"], "Seen before is most recent first, never-seen last")
     let players = source("DeepViews.swift")
-    check(players.contains("Theme.popText).frame(width: 4)") && players.contains("on ? Theme.raised : Color.clear"), "the selected row has an edge marker as well as its tint")
     check(players.contains("Text(\"× \\(item.count)\")"), "inventory slots show their count in text")
-    check(players.contains("Filled circle: on now. Square: offline."), "the key says what each shape means")
 
     section("Allow prompt: restyled only, behavior byte for byte")
     let prompts = source("SessionPrompts.swift")

@@ -121,6 +121,11 @@ public struct AllowlistEntry: Equatable, Identifiable, Sendable {
     public var id: String { uuid }
     public let uuid: String
     public let name: String
+
+    package init(uuid: String, name: String) {
+        self.uuid = uuid
+        self.name = name
+    }
 }
 
 public enum SignInAccess: Equatable, Sendable {

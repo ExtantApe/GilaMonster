@@ -81,24 +81,9 @@ package struct TileView<Display: TileDisplay>: View {
     }
 
     package var body: some View {
-        let colors = Palette.tile(hue)
+        let colors = Palette.tile(hue, increased: contrast == .increased)
         let scale = Theme.textFactor
-        let shape = RoundedRectangle(cornerRadius: 22 * scale)
-        VStack(alignment: .leading, spacing: 14 * scale) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 14 * scale) {
-                    iconChip(colors, scale: scale)
-                    heading
-                }
-                .fixedSize(horizontal: true, vertical: true)
-
-                VStack(alignment: .leading, spacing: 14 * scale) {
-                    iconChip(colors, scale: scale)
-                    heading
-                }
-            }
-            .accessibilitySortPriority(accessibilityPriority(.title))
-
+        TileSurface(hue: hue, icon: icon, title: title, headingTrait: headingTrait) {
             if value != nil || display != nil {
                 VStack(alignment: .leading, spacing: 12 * scale) {
                     if let value, let spokenValue {
@@ -143,23 +128,10 @@ package struct TileView<Display: TileDisplay>: View {
                     .accessibilitySortPriority(accessibilityPriority(.button))
             }
         }
-        .foregroundStyle(color(colors.text))
-        .padding(22 * scale)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(color(colors.fill), in: shape)
-        .overlay { shape.strokeBorder(color(colors.edge), lineWidth: 1).allowsHitTesting(false) }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(accessibilityGroupLabel)
     }
 
     private func color(_ swatch: Palette.Swatch) -> Color {
         Theme.tileColor(swatch, scheme: scheme, contrast: contrast)
-    }
-
-    private var heading: some View {
-        Text(title).type(.tileHeading())
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityAddTraits(headingTrait ? .isHeader : [])
     }
 
     private func tileButton(_ item: Action, colors: Palette.TileColors, showsCaret: Bool = false) -> some View {
@@ -180,6 +152,69 @@ package struct TileView<Display: TileDisplay>: View {
         .accessibilityLabel(item.label)
     }
 
+    private func number(_ value: String) -> some View {
+        Text(value).type(.tileNumber(60)).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func unitLabel(_ unit: String) -> some View {
+        Text(unit).type(.tileLabel(19)).foregroundStyle(color(Palette.tile(hue, increased: contrast == .increased).muted))
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func buttonSymbol(_ symbol: String) -> some View {
+        Image(systemName: symbol).font(Theme.tileSymbol(20)).accessibilityHidden(true)
+    }
+}
+
+struct TileSurface<Content: View>: View {
+    let hue: Palette.TileHue
+    let icon, title: String
+    var headingTrait = true
+    @ViewBuilder var content: Content
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let colors = Palette.tile(hue, increased: contrast == .increased)
+        let scale = Theme.textFactor
+        let shape = RoundedRectangle(cornerRadius: 22 * scale)
+        VStack(alignment: .leading, spacing: 14 * scale) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 14 * scale) {
+                    iconChip(colors, scale: scale)
+                    heading
+                }
+                .fixedSize(horizontal: true, vertical: true)
+
+                VStack(alignment: .leading, spacing: 14 * scale) {
+                    iconChip(colors, scale: scale)
+                    heading
+                }
+            }
+            .accessibilitySortPriority(4)
+
+            content
+        }
+        .environment(\.tileDisplayColors, colors)
+        .foregroundStyle(color(colors.text))
+        .padding(22 * scale)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(color(colors.fill), in: shape)
+        .overlay { shape.strokeBorder(color(colors.edge), lineWidth: Palette.tileEdgeWidth(increased: contrast == .increased)).allowsHitTesting(false) }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
+    }
+
+    private func color(_ swatch: Palette.Swatch) -> Color {
+        Theme.tileColor(swatch, scheme: scheme, contrast: contrast)
+    }
+
+    private var heading: some View {
+        Text(title).type(.tileHeading())
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(headingTrait ? .isHeader : [])
+    }
+
     private func iconChip(_ colors: Palette.TileColors, scale: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: 14 * scale)
         return Image(systemName: icon)
@@ -191,18 +226,6 @@ package struct TileView<Display: TileDisplay>: View {
             .accessibilityHidden(true)
     }
 
-    private func number(_ value: String) -> some View {
-        Text(value).type(.tileNumber(60)).fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func unitLabel(_ unit: String) -> some View {
-        Text(unit).type(.tileLabel(19)).foregroundStyle(color(Palette.tile(hue).muted))
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func buttonSymbol(_ symbol: String) -> some View {
-        Image(systemName: symbol).font(Theme.tileSymbol(20)).accessibilityHidden(true)
-    }
 }
 
 package struct NoTileDisplay: TileDisplay {
@@ -237,6 +260,7 @@ package struct TileButtonStyle: ButtonStyle {
         let style: TileButtonStyle
         @Environment(\.isFocused) private var focused
         @Environment(\.isEnabled) private var enabled
+        @Environment(\.colorSchemeContrast) private var contrast
 
         var body: some View {
             let scale = Theme.textFactor
@@ -249,7 +273,8 @@ package struct TileButtonStyle: ButtonStyle {
                 .frame(minHeight: TileButtonStyle.minimumHeight(textScale: scale))
                 .background(style.fill, in: shape)
                 .overlay {
-                    shape.strokeBorder(style.edge, style: StrokeStyle(lineWidth: 2, dash: enabled ? [] : [4, 3]))
+                    shape.strokeBorder(style.edge, style: StrokeStyle(lineWidth: Palette.tileButtonEdgeWidth(increased: contrast == .increased),
+                                                                          dash: enabled ? [] : [4, 3]))
                 }
                 .overlay {
                     if focused {
@@ -273,29 +298,34 @@ package struct TileGridColumns {
 
     fileprivate static func minimumWidth(textScale: CGFloat) -> CGFloat { 280 * textScale }
 
-    package init(width: CGFloat, textScale: CGFloat) {
+    package init(width: CGFloat, textScale: CGFloat, maximum: Int = 3) {
         minimum = Self.minimumWidth(textScale: textScale)
         let gap = Self.gap
-        count = max(1, min(3, Int((width + gap) / (minimum + gap))))
+        count = max(1, min(maximum, Int((width + gap) / (minimum + gap))))
         self.width = max(0, (width - gap * CGFloat(count - 1)) / CGFloat(count))
     }
 }
 
 package struct TileGrid<Content: View>: View {
     let content: Content
+    let maximum: Int
 
-    package init(@ViewBuilder content: () -> Content) { self.content = content() }
+    package init(maximum: Int = 3, @ViewBuilder content: () -> Content) {
+        self.maximum = maximum
+        self.content = content()
+    }
 
     package var body: some View {
-        Columns(textScale: Theme.textFactor) { content }
+        Columns(textScale: Theme.textFactor, maximum: maximum) { content }
     }
 
     private struct Columns: Layout {
         let textScale: CGFloat
+        let maximum: Int
         let gap = TileGridColumns.gap
 
         func rows(_ subviews: Subviews, width: CGFloat) -> (column: CGFloat, rows: [[Int]], heights: [CGFloat]) {
-            let column = TileGridColumns(width: width, textScale: textScale).width
+            let column = TileGridColumns(width: width, textScale: textScale, maximum: maximum).width
             let rows = Overflow.flowRows(Array(repeating: Double(column), count: subviews.count),
                                          spacing: Double(gap), available: Double(width) + 0.001)
             let heights = rows.map { row in
@@ -305,7 +335,7 @@ package struct TileGrid<Content: View>: View {
         }
 
         func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-            let idealWidth = 3 * TileGridColumns.minimumWidth(textScale: textScale) + 2 * gap
+            let idealWidth = CGFloat(maximum) * TileGridColumns.minimumWidth(textScale: textScale) + CGFloat(maximum - 1) * gap
             let requested = proposal.width ?? idealWidth
             let width = requested.isFinite ? requested : idealWidth
             let layout = rows(subviews, width: width)

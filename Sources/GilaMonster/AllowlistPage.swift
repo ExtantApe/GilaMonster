@@ -2,8 +2,10 @@ import GilaMonsterCore
 import SwiftUI
 
 /// Add someone before they've joined, with their groups. Each server is its own list.
-struct AllowlistPage: View {
+struct AllowlistPage<Players: View>: View {
     @Bindable var server: ServerController
+    let openPlayer: (String) -> (() -> Void)?
+    @ViewBuilder var players: Players
     @State private var typed = ""
     @State private var looking = false
     @State private var outcome: AccountLookup.Outcome?
@@ -27,18 +29,36 @@ struct AllowlistPage: View {
     @State private var modules = Modules.shared
 
     private var running: Bool { server.state == .running }
+    private var accountFound: Bool {
+        if case .found = outcome { return true }
+        return false
+    }
+
+    private func tiles(at date: Date = .now) -> PlayersTiles {
+        playersTiles(.init(running: running, online: server.players, secondsOnline: server.playerSecondsOnline(at: date),
+                           allowed: entries, typed: typed))
+    }
 
     var body: some View {
-        Page(title: "Allowlist", subtitle: "Who can join \(server.displayName). This only changes this server.") {
+        let contents = tiles()
+        Page(title: "Players") {
+            PlayersTileLayout {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    PlayerOnlineTile(rows: tiles(at: context.date).online, select: openPlayer)
+                }
+                listTile(entries: contents.allowed)
+            } add: {
+                addTile(contents)
+            }
+
             if let blocked = server.playerAccessBlocked { Callout(tone: .warning, title: "Adding players is off here", detail: blocked) }
             if let message { Callout(tone: .danger, title: message) }
             if server.hasSheriff { sheriffNote }
-            addCard
             if server.hasWelcomeWagon { InvitesCard(server: server, profiles: server.hasSheriff ? sheriffProfiles : nil) }
             if !waiting.isEmpty { waitingCard }
             if sheriffProfiles != nil, !attempts.isEmpty { attemptsCard }
-            listCard
             if server.hasLuckPerms, !server.hasSheriff { groupsCard }
+            players
         }
         .task(id: "\(server.state)-\(modules.isOn(.pluginCommands))") { await readSheriff() }
         .task {
@@ -47,7 +67,7 @@ struct AllowlistPage: View {
             await server.refreshGroups()
             reload()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
+                do { try await Task.sleep(for: .seconds(5)) } catch { break }
                 entries = server.allowlist
                 waiting = server.waitingAccess
             }
@@ -58,23 +78,25 @@ struct AllowlistPage: View {
         .sheet(item: $editing) { entry in
             GroupEditor(server: server, entry: entry, settings: settings) { reload() }
         }
-        .confirmationDialog("Take \(removing?.name ?? "") off the allowlist?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-            Button("Remove", role: .destructive) { remove() }
-        } message: {
+        .confirmationDialog("Take \(removing?.name ?? "") off the allowlist?",
+                            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+                            presenting: removing) { entry in
+            Button("Remove player", role: .destructive) { remove(entry) }
+                .accessibilityLabel("Remove player \(entry.name)")
+        } message: { _ in
             Text("They can't join after this, and any page sign-in ends. Their groups stay, so adding them back restores what they had.")
         }
     }
 
-    private var addCard: some View {
-        Card(title: "Add a player", systemImage: "person.badge.plus") {
-            Hint("Java accounts only. Capitals don't matter, but the name has to belong to a real account. Looking it up sends the name to Mojang.")
-            HStack {
-                Text("Username").foregroundStyle(Theme.ink).accessibilityHidden(true)
-                TextField("Minecraft username", text: $typed, prompt: ThemedPrompt("Minecraft username")).labelsHidden().textFieldStyle(.themed).frame(maxWidth: 260)
-                    .onChange(of: typed) { outcome = nil; pendingWarnings = [] }
-                    .onSubmit(lookUp)
-                Button(looking ? "Looking…" : "Look Up", action: lookUp).buttonStyle(.themed)
-                    .disabled(looking || !AccountLookup.isValidName(typed.trimmingCharacters(in: .whitespaces)) || server.playerAccessBlocked != nil)
+    private func addTile(_ contents: PlayersTiles) -> some View {
+        PlayerAddTile(typed: $typed, looking: looking,
+                      canAdd: !looking && !working && !accountFound && contents.nameToAdd != nil && server.playerAccessBlocked == nil,
+                      showLookup: !accountFound,
+                      add: lookUp) {
+            if contents.alreadyAllowed {
+                Text("This player is already allowed.").fixedSize(horizontal: false, vertical: true)
+            } else if contents.invalidName {
+                Text("Names are 1 to 16 letters, numbers or underscores.").fixedSize(horizontal: false, vertical: true)
             }
             switch outcome {
             case let .found(account): found(account)
@@ -84,11 +106,11 @@ struct AllowlistPage: View {
             case nil: EmptyView()
             }
         }
+        .onChange(of: typed) { outcome = nil; pendingWarnings = [] }
     }
 
     @ViewBuilder private func found(_ account: MojangAccount) -> some View {
-        Fact(label: "Account", value: account.name)
-        Fact(label: "ID", value: account.uuid)
+        Text("Account: \(account.name)").fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
         if server.hasSheriff {
             if let profiles = sheriffProfiles {
                 SheriffApproval(server: server, uuid: account.uuid, name: account.name, profiles: profiles) { _ in
@@ -109,7 +131,7 @@ struct AllowlistPage: View {
             if offered.isEmpty {
                 Hint("No groups can be chosen yet. Mark some below. Without one they get what the default group gives.")
             } else {
-                Text("Groups").type(.label(.semibold)).foregroundStyle(Theme.ink)
+                Text("Groups").type(.label(.semibold))
                 ForEach(offered, id: \.self) { group in
                     Toggle(group, isOn: Binding(get: { chosen.contains(group) }, set: { on in
                         if on { chosen.insert(group) } else { chosen.remove(group) }
@@ -120,11 +142,11 @@ struct AllowlistPage: View {
             }
         }
         ForEach(pendingWarnings, id: \.self) { Callout(tone: .warning, title: $0) }
-        HStack {
-            Button(working ? "Working…" : pendingWarnings.isEmpty ? "Add \(account.name)" : "Add Anyway") { add(account) }
-                .buttonStyle(.themedPrimary).disabled(working)
-            Hint(running ? "Happens now, with the groups first." : "The server isn't running, so this waits until it is. They can't join until then.")
-        }
+        PlayerTileButton(working ? "Adding player…" : pendingWarnings.isEmpty ? "Add player" : "Add player anyway",
+                         icon: "person.badge.plus", accessibilityLabel: "Add player \(account.name)") { add(account) }
+            .disabled(working || looking || server.playerAccessBlocked != nil)
+        Text(running ? "Happens now, with the groups first." : "The server isn't running, so this waits until it is. They can't join until then.")
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var waitingCard: some View {
@@ -151,39 +173,39 @@ struct AllowlistPage: View {
         }
     }
 
-    private var listCard: some View {
+    private func listTile(entries: [AllowlistEntry]) -> some View {
         let searching = Overflow.showsAllowlistSearch(entries: entries.count)
         let matches = searching ? Overflow.matching(entries, search) { $0.name } : entries
         let cut = Overflow.slice(matches, limit: Overflow.Limit.allowlistShown, expanded: showAllEntries)
-        return Card(title: "On the allowlist (\(entries.count))", systemImage: "list.bullet") {
-            if entries.isEmpty { Hint("Nobody yet.") }
+        return PlayerAllowedTile {
+            if entries.isEmpty { Text("Nobody is allowed yet.") }
             if searching {
-                TextField("Search names", text: $search, prompt: ThemedPrompt("Search names")).textFieldStyle(.themed).frame(maxWidth: 260)
-                    .accessibilityLabel("Search names on the allowlist")
-                if matches.isEmpty { Hint("No name matches \u{201C}\(search)\u{201D}.") }
-                else if !search.isEmpty { Hint("\(matches.count) of \(entries.count) match.") }
+                PlayerTileField("Search names on the allowlist", text: $search)
+                if matches.isEmpty { Text("No name matches “\(search)”.").fixedSize(horizontal: false, vertical: true) }
+                else if !search.isEmpty { Text("\(matches.count) of \(entries.count) match.") }
             }
             ForEach(cut.shown) { entry in
-                HStack {
-                    Text(entry.name).foregroundStyle(Theme.ink).textSelection(.enabled).rowName(entry.name)
-                    Spacer()
+                PlayerAllowedRow(name: entry.name, canRemove: !server.state.isLive || running,
+                                 remove: { removing = entry }) {
                     if server.hasSheriff {
-                        Button("Profiles…") { sheriffEditing = entry }.buttonStyle(.themed).disabled(sheriffProfiles == nil)
-                            .accessibilityLabel("Profiles for \(entry.name)")
+                        PlayerTileButton("Edit profiles", icon: "person.crop.circle", accessibilityLabel: "Edit profiles for \(entry.name)") {
+                            sheriffEditing = entry
+                        }
+                        .disabled(sheriffProfiles == nil)
                     } else if server.hasLuckPerms {
-                        Button("Groups…") { editing = entry }.buttonStyle(.themed).disabled(!running || server.playerAccessBlocked != nil)
-                            .accessibilityLabel("Groups for \(entry.name)")
+                        PlayerTileButton("Edit groups", icon: "person.3", accessibilityLabel: "Edit groups for \(entry.name)") {
+                            editing = entry
+                        }
+                        .disabled(!running || server.playerAccessBlocked != nil)
                     }
-                    Button("Remove…") { removing = entry }.buttonStyle(.themed).disabled(server.state.isLive && !running)
-                        .accessibilityLabel("Remove \(entry.name)")
                 }
             }
             if cut.hidden > 0 || showAllEntries {
-                Button(showAllEntries ? "Show Fewer" : "Show All (\(matches.count))") { showAllEntries.toggle() }
-                    .buttonStyle(.disclosureLink(showAllEntries ? "chevron.up" : "chevron.down")).type(.body)
+                PlayerTileButton(showAllEntries ? "Show fewer players" : "Show all players (\(matches.count))",
+                                 icon: showAllEntries ? "chevron.up" : "chevron.down") { showAllEntries.toggle() }
             }
-            if server.hasSheriff, sheriffProfiles == nil { Hint("Profiles can be changed once GilaMonster can reach Sheriff.") }
-            else if server.hasLuckPerms, !server.hasSheriff, !running { Hint("Groups can only be changed while the server runs.") }
+            if server.hasSheriff, sheriffProfiles == nil { Text("Profiles can be changed once GilaMonster can reach Sheriff.") }
+            else if server.hasLuckPerms, !server.hasSheriff, !running { Text("Groups can only be changed while the server runs.") }
         }
     }
 
@@ -269,7 +291,7 @@ struct AllowlistPage: View {
                     Text(attempt.name).foregroundStyle(Theme.ink).textSelection(.enabled).lineLimit(1).truncationMode(.middle).help(attempt.name)
                     Hint(attempt.count == 1 ? "once" : "\(attempt.count) times")
                     Spacer()
-                    Button("Approve…") { typed = attempt.name; lookUp() }.buttonStyle(.themed)
+                    Button("Approve…") { lookUpAttempt(attempt.name) }.buttonStyle(.themed)
                         .accessibilityLabel("Approve \(attempt.name)")
                 }
             }
@@ -299,13 +321,27 @@ struct AllowlistPage: View {
     private func save() { server.playerAccessSettings = settings }
 
     private func lookUp() {
-        guard server.playerAccessBlocked == nil, !looking else { return }
+        if case .found = outcome { return }
+        guard let name = tiles().nameToAdd else { return }
+        lookUp(name)
+    }
+
+    private func lookUpAttempt(_ name: String) {
+        guard !looking, !working, server.playerAccessBlocked == nil else { return }
+        typed = name
+        lookUp(name)
+    }
+
+    private func lookUp(_ name: String) {
+        guard server.playerAccessBlocked == nil, !looking, !working else { return }
         looking = true
+        outcome = nil
         message = nil
         chosen = []
         Task {
-            outcome = await AccountLookup.lookUp(typed)
+            let result = await AccountLookup.lookUp(name)
             looking = false
+            if typed.trimmingCharacters(in: .whitespaces) == name { outcome = result }
         }
     }
 
@@ -334,8 +370,7 @@ struct AllowlistPage: View {
         }
     }
 
-    private func remove() {
-        guard let entry = removing else { return }
+    private func remove(_ entry: AllowlistEntry) {
         removing = nil
         Task {
             message = await server.removeFromAllowlist(entry)
