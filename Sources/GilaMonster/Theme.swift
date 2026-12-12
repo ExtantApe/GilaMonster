@@ -83,6 +83,16 @@ enum Theme {
     /// A palette color by the name ControlLook gives it, so the checks and the app agree on which color a part uses.
     static func named(_ name: String) -> Color { dynamic(Palette.named[name] ?? Palette.ink) }
 
+    static func tileColor(_ swatch: Palette.Swatch, scheme: ColorScheme, contrast: ColorSchemeContrast) -> Color {
+        let mode: Palette.Mode = switch (scheme, contrast) {
+        case (.dark, .increased): .contrastDark
+        case (.dark, _): .dark
+        case (_, .increased): .contrastLight
+        default: .light
+        }
+        return Color(nsColor: nsColor(swatch.hex(mode, flavor)))
+    }
+
     /// A fixed art color (the pixel lizard, the bead band, made-up faces). Decoration only, never text, and the same in
     /// every appearance, as the icon is.
     static func art(_ hex: UInt32) -> Color { Color(nsColor: nsColor(hex)) }

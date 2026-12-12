@@ -118,6 +118,10 @@ extension Theme {
     /// The system's text size over its default, for things sized by wrapping text.
     static var textFactor: CGFloat { CGFloat(max(1, TypeState.shared.conditions.factor)) }
 
+    static func tileSymbol(_ points: CGFloat, weight: Font.Weight = .regular) -> Font {
+        .system(size: points * textFactor, weight: weight)
+    }
+
     /// The font for an SF Symbol beside a label, so status symbols and chevrons grow with the labels.
     static func symbol(_ style: Font.TextStyle = .body, weight: Font.Weight = .regular) -> Font {
         let grow = Theme.grow
@@ -168,6 +172,17 @@ struct TypeToken {
     static var brandButton: TypeToken { brandLabel(.semibold) }
     static var brandNumber: TypeToken { brand(.number, .body) }
 
+    static func tileHeading(_ points: CGFloat = 28) -> TypeToken { tile(.heading, points, .bold) }
+    static func tileNumber(_ points: CGFloat) -> TypeToken { tile(.number, points, .semibold) }
+    static func tileLabel(_ points: CGFloat) -> TypeToken { tile(.label(.semibold), points, .semibold) }
+
+    private static func tile(_ role: PixelType.Role, _ points: CGFloat, _ weight: PixelType.Weight) -> TypeToken {
+        var resolved = brand(role, .body, forceBrand: true).resolved
+        resolved.size = Double(points * Theme.textFactor)
+        resolved.weight = weight
+        return TypeToken(resolved: resolved, font: font(resolved, style: nil, atDefault: false, brand: true))
+    }
+
     /// The wordmark's text artwork uses Lilita One even when Pixel font is on.
     static var wordmarkTitle: TypeToken { brand(.screenTitle(26), .largeTitle, wordmark: true) }
 
@@ -210,9 +225,10 @@ struct TypeToken {
         return TypeToken(resolved: resolved, font: font(resolved, style: style, atDefault: abs(conditions.factor - 1) < 0.0001))
     }
 
-    private static func brand(_ role: PixelType.Role, _ style: Font.TextStyle, wordmark: Bool = false) -> TypeToken {
+    private static func brand(_ role: PixelType.Role, _ style: Font.TextStyle, wordmark: Bool = false,
+                              forceBrand: Bool = false) -> TypeToken {
         var conditions = TypeState.shared.conditions
-        if wordmark { conditions.on = false }
+        if wordmark || forceBrand { conditions.on = false }
         let loaded = switch role.brandFace {
         case .lilita: BrandFonts.lilitaLoaded
         case .lexend: BrandFonts.lexendLoaded

@@ -8,10 +8,11 @@ let package = Package(
     targets: [
         // Everything testable: no SwiftUI, no AppKit.
         .target(name: "GilaMonsterCore"),
-        // The Mac app.
-        .executableTarget(name: "GilaMonster", dependencies: ["GilaMonsterCore", "GilaMonsterAdvisor"]),
+        // The launcher and look checks share the Mac views.
+        .target(name: "GilaMonsterUI", dependencies: ["GilaMonsterCore", "GilaMonsterAdvisor"], path: "Sources/GilaMonster"),
+        .executableTarget(name: "GilaMonster", dependencies: ["GilaMonsterUI"], path: "Sources/GilaMonsterLauncher"),
         // Self-tests as a plain executable, so they run without Xcode (XCTest needs it).
-        .executableTarget(name: "gilamonster-check", dependencies: ["GilaMonsterCore", "GilaMonsterAdvisor", "gilamonster-mcp"]),
+        .executableTarget(name: "gilamonster-check", dependencies: ["GilaMonsterCore", "GilaMonsterAdvisor", "gilamonster-mcp", "GilaMonsterUI"]),
         // Privacy layer for the optional advisor. It must never depend on GilaMonsterCore: see docs/ADVISOR-SECURITY.md.
         .target(name: "GilaMonsterAdvisor"),
         .executableTarget(name: "gilamonster-mcp", dependencies: ["GilaMonsterAdvisor"]),

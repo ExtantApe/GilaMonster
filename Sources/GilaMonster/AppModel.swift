@@ -954,7 +954,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-@main
+@MainActor package func runGilaMonsterApp() {
+    GilaMonsterApp.main()
+}
+
 struct GilaMonsterApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model: AppModel
