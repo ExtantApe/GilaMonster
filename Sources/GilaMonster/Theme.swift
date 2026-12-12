@@ -329,6 +329,16 @@ extension View {
     }
 }
 
+package enum TileViewContentColors {
+    package static let hint: TileContentRole = .muted
+    package static let factLabel: TileContentRole = .muted
+    package static let factValue: TileContentRole = .text
+    package static let control: TileContentRole = .control
+
+    package static func calloutText(_ tone: Tone) -> TileContentRole { .text }
+    package static func calloutBorder(_ tone: Tone) -> TileContentRole { .text }
+}
+
 /// A full-width message with an optional action.
 struct Callout<Actions: View>: View {
     let tone: Tone
@@ -338,6 +348,7 @@ struct Callout<Actions: View>: View {
     var announces = true
     /// Read by VoiceOver as one element, title then detail, when there's nothing inside to press.
     var spokenAsOne = false
+    var disclosureContext: String?
     @ViewBuilder var actions: Actions
     @Environment(\.tileContentColors) private var tile
     @State private var expanded = false
@@ -348,18 +359,19 @@ struct Callout<Actions: View>: View {
         let text = Overflow.callout(title: title, detail: detail)
         let long = Overflow.isLong(text.detail)
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: tone.icon).foregroundStyle(tile?.text(.text) ?? tone.color).font(Theme.symbol(.title3)).accessibilityHidden(true)
+            Image(systemName: tone.icon).foregroundStyle(tile?.text(TileViewContentColors.calloutText(tone)) ?? tone.color).font(Theme.symbol(.title3)).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(text.title).type(.label(.semibold)).foregroundStyle(tile?.text(.text) ?? Theme.ink)
+                Text(text.title).type(.label(.semibold)).foregroundStyle(tile?.text(TileViewContentColors.calloutText(tone)) ?? Theme.ink)
                     .fixedSize(horizontal: false, vertical: true)
                 if let detail = text.detail {
-                    Text(detail).foregroundStyle(tile?.text(.text) ?? Theme.ink)
+                    detailText(detail).foregroundStyle(tile?.text(TileViewContentColors.calloutText(tone)) ?? Theme.ink)
                         .lineLimit(long && !expanded ? Overflow.detailLines : nil)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                     if long {
                         TileAwareDisclosure(title: expanded ? "Hide Details" : "Show Details",
                                             icon: expanded ? "chevron.up" : "chevron.down") { expanded.toggle() }
+                            .accessibilityLabel(disclosureContext.map { expanded ? "Hide details for \($0)" : "Show details for \($0)" } ?? (expanded ? "Hide Details" : "Show Details"))
                             .accessibilityHint(expanded ? "Shows only the first lines" : "Shows the whole message")
                     }
                 }
@@ -369,24 +381,37 @@ struct Callout<Actions: View>: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(tile?.fill(.text) ?? tone.wash, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
-        .overlay { RoundedRectangle(cornerRadius: Theme.cardRadius).strokeBorder(tile?.text(.text) ?? tone.color, lineWidth: 1) }
+        .background(tile?.fill(TileViewContentColors.calloutText(tone)) ?? tone.wash, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
+        .overlay { RoundedRectangle(cornerRadius: Theme.cardRadius).strokeBorder(tile?.text(TileViewContentColors.calloutBorder(tone)) ?? tone.color, lineWidth: 1) }
         .accessibilityElement(children: spokenAsOne && !long ? .ignore : .contain)
         .accessibilityLabel(spokenAsOne && !long ? "\(tone.announcement.prefix): \(text.title). \(text.detail ?? "")" : "\(tone.announcement.prefix): \(text.title)")
-        .onAppear { announce(text.title) }
-        .onChange(of: title) { announce(Overflow.callout(title: title, detail: detail).title) }
+        .onAppear { announce(text.title, detail: text.detail) }
+        .onChange(of: title) { announce(text.title, detail: text.detail) }
+        .onChange(of: text.detail) {
+            if disclosureContext != nil { announce(text.title, detail: text.detail) }
+        }
     }
 
-    private func announce(_ title: String) {
+    @ViewBuilder private func detailText(_ detail: String) -> some View {
+        if disclosureContext != nil {
+            Text(detail).type(.body)
+        } else {
+            Text(detail)
+        }
+    }
+
+    private func announce(_ title: String, detail: String?) {
         guard announces else { return }
         let word = tone.announcement
-        Announcer.say("\(word.prefix): \(title)", urgent: word.urgent)
+        let errorDetail = word.urgent && disclosureContext != nil ? detail : nil
+        let announcement = ["\(word.prefix): \(title)", errorDetail].compactMap { $0 }.joined(separator: ". ")
+        Announcer.say(announcement, urgent: word.urgent, force: word.urgent && disclosureContext != nil)
     }
 }
 
 extension Callout where Actions == EmptyView {
-    init(tone: Tone, title: String, detail: String? = nil, announces: Bool = true, spokenAsOne: Bool = false) {
-        self.init(tone: tone, title: title, detail: detail, announces: announces, spokenAsOne: spokenAsOne) { EmptyView() }
+    init(tone: Tone, title: String, detail: String? = nil, announces: Bool = true, spokenAsOne: Bool = false, disclosureContext: String? = nil) {
+        self.init(tone: tone, title: title, detail: detail, announces: announces, spokenAsOne: spokenAsOne, disclosureContext: disclosureContext) { EmptyView() }
     }
 }
 
@@ -409,19 +434,20 @@ struct EmptyMessage: View {
 struct Fact: View {
     let label: String
     let value: String
+    var wraps = false
     @Environment(\.tileContentColors) private var tile
     var body: some View {
         // Side by side when it fits (about 280 pt and up), stacked below that so a long value gets a whole line.
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .firstTextBaseline) {
-                Text(label).type(.label()).foregroundStyle(tile?.text(.muted) ?? Theme.muted).lineLimit(1)
+                Text(label).type(.label()).foregroundStyle(tile?.text(TileViewContentColors.factLabel) ?? Theme.muted).lineLimit(1).fixedSize(horizontal: wraps, vertical: false)
                 Spacer(minLength: 8)
-                Text(value).type(.value(value)).foregroundStyle(tile?.text(.text) ?? Theme.ink).lineLimit(1).textSelection(.enabled)
+                Text(value).type(.value(value)).foregroundStyle(tile?.text(TileViewContentColors.factValue) ?? Theme.ink).lineLimit(1).fixedSize(horizontal: wraps, vertical: false).textSelection(.enabled)
             }
             .frame(minWidth: 280 * Theme.grow)
             VStack(alignment: .leading, spacing: 1) {
-                Text(label).type(.label()).foregroundStyle(tile?.text(.muted) ?? Theme.muted)
-                Text(value).type(.value(value)).foregroundStyle(tile?.text(.text) ?? Theme.ink).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                Text(label).type(.label()).foregroundStyle(tile?.text(TileViewContentColors.factLabel) ?? Theme.muted)
+                Text(value).type(.value(value)).foregroundStyle(tile?.text(TileViewContentColors.factValue) ?? Theme.ink).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -434,7 +460,7 @@ struct Hint: View {
     init(_ text: String) { self.text = text }
     @Environment(\.tileContentColors) private var tile
     var body: some View {
-        Text(text).type(.body).foregroundStyle(tile?.text(.muted) ?? Theme.muted).fixedSize(horizontal: false, vertical: true)
+        Text(text).type(.body).foregroundStyle(tile?.text(TileViewContentColors.hint) ?? Theme.muted).fixedSize(horizontal: false, vertical: true)
     }
 }
 

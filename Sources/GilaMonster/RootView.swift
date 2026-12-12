@@ -284,8 +284,8 @@ struct ServerWindow: View {
         VStack(spacing: 8) {
             KeychainBanner()
             if let warning = server.diskWarning { Callout(tone: .warning, title: warning) }
-            TrialBanner(server: server)
-            if let notice = server.notice {
+            if model.visiblePage != .plugins { TrialBanner(server: server) }
+            if model.visiblePage != .plugins, let notice = server.notice {
                 Callout(tone: .info, title: notice) {
                     Button("Dismiss") { server.notice = nil }.buttonStyle(.themed)
                 }
@@ -340,7 +340,7 @@ struct ServerWindow: View {
             }
         }
         .padding(.horizontal, inBackups ? 0 : 20)
-        .padding(.top, inBackups || (server.notice == nil && model.appUpdate == nil && !isExternal && server.diskWarning == nil && server.trialPhase == nil && server.stopWait == nil && server.copyWait == nil && !KeychainBanner.isShown) ? 0 : 12)
+        .padding(.top, inBackups || ((model.visiblePage == .plugins || server.notice == nil) && model.appUpdate == nil && !isExternal && server.diskWarning == nil && (model.visiblePage == .plugins || server.trialPhase == nil) && server.stopWait == nil && server.copyWait == nil && !KeychainBanner.isShown) ? 0 : 12)
     }
 
     private var stopOutsideShown: Binding<Bool> {

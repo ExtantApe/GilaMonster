@@ -153,45 +153,110 @@ struct ServerRenameSheet: View {
 
 struct TrialBanner: View {
     let server: ServerController
+    var onPluginsPage = false
+    var onProceed: (() -> Void)?
 
     var body: some View {
         if let phase = server.trialPhase, let change = server.trialChange {
-            switch phase {
-            case .finished:
-                finished(change)
-            case .open:
-                Callout(tone: .info, title: "The test copy is running", detail: "Connect at localhost:\(server.trialController?.serverPort ?? 0) to try \(change.title). It's a copy: nothing here reaches the real server.") {
-                    Button("Finish Testing") { Task { await server.finishOpenTrial() } }.buttonStyle(.themed)
-                }
-            default:
-                HStack(spacing: 10) {
-                    ProgressView().controlSize(.small).accessibilityHidden(true)
-                    Text("\(phase.title) \(change.title)").foregroundStyle(Theme.ink)
-                    Spacer()
-                    Button("Cancel") { Task { await server.collapseTrial() } }.buttonStyle(.themed)
-                }
-                .padding(12)
-                .background(Theme.infoWash, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
+            if onPluginsPage {
+                pluginsBanner(phase, change)
+            } else {
+                windowBanner(phase, change)
             }
+        }
+    }
+
+    @ViewBuilder private func windowBanner(_ phase: TrialPhase, _ change: TrialChange) -> some View {
+        switch phase {
+        case .finished:
+            finished(change)
+        case .open:
+            Callout(tone: .info, title: "The test copy is running", detail: "Connect at localhost:\(server.trialController?.serverPort ?? 0) to try \(change.title). It's a copy: nothing here reaches the real server.") {
+                Button("Finish Testing") { Task { await server.finishOpenTrial() } }.buttonStyle(.themed)
+            }
+        default:
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small).accessibilityHidden(true)
+                Text("\(phase.title) \(change.title)").foregroundStyle(Theme.ink)
+                Spacer()
+                Button("Cancel") { Task { await server.collapseTrial() } }.buttonStyle(.themed)
+            }
+            .padding(12)
+            .background(Theme.infoWash, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
         }
     }
 
     @ViewBuilder private func finished(_ change: TrialChange) -> some View {
         let report = server.trialReport ?? TrialReport()
         Callout(tone: report.passed ? .good : .danger, title: report.passed ? "\(change.title) worked on the test copy" : "\(change.title) had problems on the test copy", detail: detail(report)) {
-            VStack(alignment: .trailing, spacing: 6) {
-                if report.passed {
-                    Button("Back Up and Proceed") { server.attempt { try await server.proceedAfterTrial() } }.buttonStyle(.themedPrimary)
-                }
-                Button(report.passed ? "Not Now" : "Discard the Copy") { Task { await server.collapseTrial() } }.buttonStyle(.themed)
-                if !report.passed, report.culprit == nil, report.booted || report.failure != nil {
-                    Button("Find Which Plugin") { Task { await server.findTrialCulprit() } }.buttonStyle(.themed)
-                }
-                if !report.passed {
-                    Button("Proceed Anyway") { server.attempt { try await server.proceedAfterTrial() } }.buttonStyle(.themedDanger)
+            VStack(alignment: .trailing, spacing: 6) { finishedButtons(report) }
+        }
+    }
+
+    @ViewBuilder private func pluginsBanner(_ phase: TrialPhase, _ change: TrialChange) -> some View {
+        switch phase {
+        case .finished:
+            let report = server.trialReport ?? TrialReport()
+            let title = report.passed ? "\(change.title) worked on the test copy" : "\(change.title) had problems on the test copy"
+            Callout(tone: report.passed ? .good : .danger, title: title,
+                    detail: pluginTileMessage(detail(report)), spokenAsOne: true, disclosureContext: "test copy result")
+            VStack(alignment: .leading, spacing: 6) { finishedButtons(report) }
+        case .open:
+            Callout(tone: .info, title: "The test copy is running",
+                    detail: "Join the copy to try \(change.title). Changes are saved to the copy.")
+            if let port = server.trialController?.serverPort {
+                PluginTileButton("Copy test server address", icon: "doc.on.doc") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString("localhost:\(port)", forType: .string)
                 }
             }
+            PluginTileButton("Finish testing on the copy", icon: "checkmark") {
+                Task { await server.finishOpenTrial() }
+            }
+        default:
+            Callout(tone: .info, title: "\(phase.title) \(change.title)")
+            PluginTileProgress(title: "Testing on the copy")
+            PluginTileButton("Cancel the test copy", icon: "xmark") {
+                Task { await server.collapseTrial() }
+            }
         }
+    }
+
+    @ViewBuilder private func finishedButtons(_ report: TrialReport) -> some View {
+        if report.passed {
+            trialButton("Back Up and Proceed", icon: "arrow.right.circle", style: .themedPrimary, action: proceed)
+        }
+        trialButton(report.passed ? "Not Now" : "Discard the Copy", icon: "xmark") {
+            Task { await server.collapseTrial() }
+        }
+        if !report.passed, report.culprit == nil, report.booted || report.failure != nil {
+            trialButton("Find Which Plugin", icon: "magnifyingglass") { Task { await server.findTrialCulprit() } }
+        }
+        if !report.passed {
+            trialButton("Proceed Anyway", icon: "exclamationmark.triangle", style: .themedDanger, action: proceed)
+        }
+    }
+
+    private func proceed() {
+        if let onProceed {
+            onProceed()
+        } else {
+            server.attempt { try await server.proceedAfterTrial() }
+        }
+    }
+
+    private func trialButton(_ title: String, icon: String, style: ThemeButtonStyle = .themed, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            if onPluginsPage {
+                HStack(spacing: 8) {
+                    Image(systemName: icon).accessibilityHidden(true)
+                    Text(title).fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text(title)
+            }
+        }
+        .buttonStyle(style)
     }
 
     private func detail(_ report: TrialReport) -> String {
@@ -201,7 +266,7 @@ struct TrialBanner: View {
         if !report.blockers.isEmpty { lines.append("It couldn't start: " + report.blockers.joined(separator: ", ") + ".") }
         if !report.failedPlugins.isEmpty { lines.append("Plugins with problems: " + report.failedPlugins.joined(separator: ", ") + ".") }
         if let culprit = report.culprit { lines.append(culprit) }
-        lines += report.problems.prefix(5)
+        if !onPluginsPage || report.booted { lines += report.problems.prefix(5) }
         lines += report.notes
         if report.passed { lines.append("It doesn't prove every feature works, but it loaded cleanly. Proceeding removes the copy, makes a restore point and makes the change for real.") }
         return lines.joined(separator: "\n")

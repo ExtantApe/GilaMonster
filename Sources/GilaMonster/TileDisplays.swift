@@ -198,12 +198,14 @@ package struct SubTile: TileDisplay {
     let label: String
     let value: String?
     package let style: Style
+    let stateLabel: String?
     private var ink = TileDisplayInk()
 
-    package init(label: String, value: String? = nil, style: Style = .normal) {
+    package init(label: String, value: String? = nil, style: Style = .normal, stateLabel: String? = nil) {
         self.label = label
         self.value = value
         self.style = style
+        self.stateLabel = stateLabel
     }
 
     package var summary: String {
@@ -229,7 +231,7 @@ package struct SubTile: TileDisplay {
             if parts.count == 2 { spoken += " " + parts[1] }
             return spoken
         }
-        return [label, spokenValue, style.state].compactMap { $0 }.joined(separator: ", ")
+        return [label, spokenValue, stateLabel ?? style.state].compactMap { $0 }.joined(separator: ", ")
     }
 
     package var body: some View {
@@ -240,7 +242,7 @@ package struct SubTile: TileDisplay {
         VStack(alignment: .leading, spacing: 2 * scale) {
             Text(label).type(.tileLabel(15))
             if let value { Text(value).type(.tileNumber(24)) }
-            if let state = style.state { Text(state).type(.tileLabel(15)) }
+            if let state = stateLabel ?? style.state { Text(state).type(.tileLabel(15)) }
         }
         .fixedSize(horizontal: false, vertical: true)
         .foregroundStyle(ink(colors.text))

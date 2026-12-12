@@ -37,7 +37,6 @@ import Foundation
     check(row.contains("TrialBanner(server: server)"), "and the test copy's banner")
     func uses(_ call: String) -> Int { sources.values.reduce(0) { $0 + $1.components(separatedBy: call).count - 1 } }
     equal(uses("KeychainBanner()"), 2, "the Keychain banner is shown in two places: that row and the welcome screen, which has no inspector")
-    equal(uses("TrialBanner("), 1, "the test copy's banner is shown only in that row")
 
     section("Banner row: the made-up banners the snapshot can draw")
     let script = (try? String(contentsOf: app.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("scripts/snapshot-fixtures.sh"), encoding: .utf8)) ?? ""
