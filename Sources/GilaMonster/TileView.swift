@@ -191,8 +191,9 @@ struct TileContentColors {
     func fill(_ role: TileContentRole) -> Color { color(role.pair(in: tokens).fill) }
 
     var buttonStyle: TileButtonStyle {
-        TileButtonStyle(fill: fill(.control), text: text(.control),
-                        edge: color(tokens.control), focus: color(tokens.focusRing))
+        let role = TileViewContentColors.control
+        return TileButtonStyle(fill: fill(role), text: text(role),
+                               edge: color(tokens.control), focus: color(tokens.focusRing))
     }
 }
 

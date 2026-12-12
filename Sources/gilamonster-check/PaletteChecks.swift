@@ -7,11 +7,13 @@ import GilaMonsterCore
     homeTileChecks()
     playersTileChecks()
     backupsTileChecks()
+    pluginsTileChecks()
     increasedTileContrastChecks()
     if CommandLine.arguments.contains("--look") {
         tileChecks()
         playersTileReflowChecks()
         backupsTileReflowChecks()
+        pluginsTileReflowChecks()
     }
     section("Colors: WCAG contrast, every pair, every appearance, every color vision")
     // The formula itself, against WCAG's own fixed points.

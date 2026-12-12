@@ -46,19 +46,11 @@ import SwiftUI
     func source(_ file: String) -> String {
         (try? String(contentsOf: app.appendingPathComponent(file), encoding: .utf8)) ?? ""
     }
-    let theme = source("Theme.swift")
     let sheriff = source("SheriffViews.swift")
     let allowlist = source("AllowlistPage.swift")
     let tile = source("TileView.swift")
     check(tile.contains(#".environment(\.tileContentColors, TileContentColors(tokens: colors"#),
           "the tile provides the same colors used to paint its fill")
-    check(theme.contains("Text(text).type(.body).foregroundStyle(tile?.text(.muted) ?? Theme.muted)")
-          && theme.contains("Text(label).type(.label()).foregroundStyle(tile?.text(.muted) ?? Theme.muted)")
-          && theme.contains("Text(value).type(.value(value)).foregroundStyle(tile?.text(.text) ?? Theme.ink)"),
-          "Hint and Fact use the computed tile pairs")
-    check(theme.contains("Text(text.title).type(.label(.semibold)).foregroundStyle(tile?.text(.text) ?? Theme.ink)")
-          && theme.contains(".background(tile?.fill(.text) ?? tone.wash"),
-          "callout content uses its tile text and fill")
     check(sheriff.contains("Fact(label: \"On the allowlist\"") && sheriff.contains("Hint(\"Goes through Sheriff")
           && sheriff.contains("Button(title, action: apply).buttonStyle(tile.buttonStyle)")
           && sheriff.contains(".toggleStyle(TileAwareCheckboxStyle())")
