@@ -222,6 +222,7 @@ struct TileSurface<Content: View>: View {
     let hue: Palette.TileHue
     let icon, title: String
     var headingTrait = true
+    var fillsHeight = false
     @ViewBuilder var content: Content
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -251,7 +252,7 @@ struct TileSurface<Content: View>: View {
         .environment(\.tileContentColors, TileContentColors(tokens: colors, scheme: scheme, contrast: contrast))
         .foregroundStyle(color(colors.text))
         .padding(22 * scale)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: fillsHeight ? .infinity : nil, alignment: .topLeading)
         .background(color(colors.fill), in: shape)
         .overlay { shape.strokeBorder(color(colors.edge), lineWidth: Palette.tileEdgeWidth(increased: contrast == .increased)).allowsHitTesting(false) }
         .accessibilityElement(children: .contain)

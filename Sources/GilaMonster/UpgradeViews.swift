@@ -4,20 +4,44 @@ import SwiftUI
 /// Shown until you decide what to do about a version change.
 struct UpgradeBanner: View {
     let server: ServerController
+    var onBackups = false
     @State private var confirmRollBack = false
     @State private var confirmKeep = false
 
+    static func title(_ upgrade: UpgradeRecord) -> String {
+        upgrade.isRename ? "\(upgrade.toLabel): done. Happy with it?" : "Upgraded to \(upgrade.toLabel). Happy with it?"
+    }
+
+    static func detail(_ upgrade: UpgradeRecord) -> String {
+        "A verified restore point from just before is saved (\(Format.bytes(upgrade.size))). Try the server, then keep this or undo it."
+    }
+
+    static let rollbackBlocked = "Wait for the current operation to finish before rolling back."
+
     var body: some View {
         if let upgrade = server.activeUpgrade {
-            Callout(
-                tone: .warning,
-                title: upgrade.isRename ? "\(upgrade.toLabel): done. Happy with it?" : "Upgraded to \(upgrade.toLabel). Happy with it?",
-                detail: "A verified restore point from just before is saved (\(Format.bytes(upgrade.size))). Try the server, then keep this or undo it."
-            ) {
-                HStack {
-                    Button("Roll Back…") { confirmRollBack = true }
-                        .buttonStyle(.themed).disabled(server.activity != nil || server.isBackingUp)
-                    Button(upgrade.isRename ? "Keep It…" : "Keep This Upgrade…") { confirmKeep = true }.buttonStyle(.themed)
+            Group {
+                if onBackups {
+                    TileSurface(hue: .amber, icon: "arrow.uturn.backward", title: "Upgrade", headingTrait: false) {
+                        Fact(label: "Saved restore point", value: Format.bytes(upgrade.size))
+                        BackupActions {
+                            BackupTileButton("Roll back upgrade", icon: "arrow.uturn.backward",
+                                             blocked: server.activity != nil || server.isBackingUp ? Self.rollbackBlocked : nil) {
+                                confirmRollBack = true
+                            }
+                            BackupTileButton(upgrade.isRename ? "Keep server change" : "Keep upgrade", icon: "checkmark") {
+                                confirmKeep = true
+                            }
+                        }
+                    }
+                } else {
+                    Callout(tone: .warning, title: Self.title(upgrade), detail: Self.detail(upgrade)) {
+                        HStack {
+                            Button("Roll Back…") { confirmRollBack = true }
+                                .buttonStyle(.themed).disabled(server.activity != nil || server.isBackingUp)
+                            Button(upgrade.isRename ? "Keep It…" : "Keep This Upgrade…") { confirmKeep = true }.buttonStyle(.themed)
+                        }
+                    }
                 }
             }
             .confirmationDialog("Undo: go back to how it was before?", isPresented: $confirmRollBack) {
@@ -42,19 +66,20 @@ struct ShelfCard: View {
 
     var body: some View {
         if !server.shelved.isEmpty {
-            Card(title: "Shelf", systemImage: "tray.2") {
+            TileSurface(hue: .neutral, icon: "tray.2", title: "Shelf", headingTrait: false) {
                 Hint("Upgrades you rolled back, kept exactly as they were. These aren't backups: retention leaves them alone and they stay until you resume or delete them.")
                 ForEach(server.shelved) { entry in
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(entry.label).foregroundStyle(Theme.ink)
-                            Hint("Rolled back \(entry.date.formatted(date: .abbreviated, time: .shortened)) to \(entry.fromLabel) · \(Format.bytes(entry.size))")
-                        }
-                        Spacer()
-                        Button("Resume…") { resuming = entry }.buttonStyle(.themed).disabled(server.activity != nil)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Fact(label: entry.label, value: "Rolled back \(entry.date.formatted(date: .abbreviated, time: .shortened)) to \(entry.fromLabel) · \(Format.bytes(entry.size))")
+                        BackupActions {
+                            BackupTileButton("Resume upgrade", icon: "play",
+                                             blocked: server.activity == nil ? nil : "Wait for the current operation to finish.") {
+                                resuming = entry
+                            }
                             .accessibilityLabel("Resume \(entry.label)")
-                        Button("Delete…") { deleting = entry }.buttonStyle(.themedDanger)
-                            .accessibilityLabel("Delete \(entry.label) from the Shelf")
+                            BackupTileButton("Delete shelved upgrade", icon: "trash") { deleting = entry }
+                                .accessibilityLabel("Delete \(entry.label) from the Shelf")
+                        }
                     }
                 }
             }

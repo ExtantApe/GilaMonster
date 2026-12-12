@@ -119,8 +119,9 @@ import GilaMonsterCore
     check(overview.contains("ConnectCheckRow(server: server)") && overview.contains("Copy Network Address")
           && overview.contains("ConnectionsCard") && overview.contains("Button(\"Open Software\")"),
           "Home keeps the connection and software actions")
-    check(overview.contains("case .backups: model.page = .backups") && source("BackupsPage.swift").contains("Button(\"Back Up Now\")"),
-          "Home's Backups tile leads to Back Up Now")
+    check(overview.contains("case .backups: model.page = .backups") && source("BackupsPage.swift").contains("try await server.backupNow()")
+          && source("BackupsTileViews.swift").contains("BackupTileButton(\"Back up now\""),
+          "Home's Backups tile leads to Back up now")
 
     section("Players: the roster")
     func p(_ name: String, _ seen: TimeInterval?) -> PlayerInfo { PlayerInfo(uuid: UUID().uuidString, name: name, lastSeen: seen.map { now.addingTimeInterval($0) }, playTicks: nil) }

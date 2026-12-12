@@ -15,8 +15,9 @@ import Foundation
 
     // The column beside the spine never asks for more height than it's given, whatever is in it.
     let column = rootView.components(separatedBy: "struct ServerWindow: View").dropFirst().first?.components(separatedBy: ".navigationTitle(server.profile.name)").first ?? ""
-    check(column.contains("                Trail(model: model, server: server)\n                banners.snapshotProbe { SnapshotProbe.banners = $0 }\n                pageView\n"),
-          "the server window puts only the banners between the trail and the page")
+    check(column.contains("if model.visiblePage != .backups {\n                    banners.snapshotProbe { SnapshotProbe.banners = $0 }\n                }\n                pageView")
+          && column.contains("BackupsPage(server: server) {\n                windowBanners(inBackups: true)"),
+          "the server window puts the banners in the Backups page or between the trail and the other pages")
     let held = column.range(of: ".frame(minHeight: Self.columnMinHeight, maxHeight: .infinity)"), inspector = column.range(of: ".inspector(isPresented:")
     check(held != nil && inspector != nil && held!.lowerBound < inspector!.lowerBound, "the column holding them takes the height it's given, set before the inspector measures it")
     check(column.components(separatedBy: ".inspector(").count == 2, "and there is one inspector, around that column")
@@ -30,7 +31,7 @@ import Foundation
     equal(theme.components(separatedBy: ".fixedSize(horizontal: false, vertical: true)").count - 1 >= 2, true, "a callout keeps its title and second line at full height everywhere, so neither is cut short")
 
     // Every banner the server window shows is in that one row.
-    let row = rootView.components(separatedBy: "@ViewBuilder private var banners: some View {\n").dropFirst().first?.components(separatedBy: "\n    private var isExternal").first ?? ""
+    let row = rootView.components(separatedBy: "@ViewBuilder private func windowBanners(inBackups: Bool) -> some View {\n").dropFirst().first?.components(separatedBy: "\n    private var isExternal").first ?? ""
     check(row.hasPrefix("        VStack(spacing: 8) {\n            KeychainBanner()\n"), "the row starts with the Keychain banner")
     equal(row.components(separatedBy: "Callout(").count - 1, 6, "then its six callouts: disk space, a notice, a stop waiting for another backup tool, a copy waiting its turn, a server running outside GilaMonster and an app update")
     check(row.contains("TrialBanner(server: server)"), "and the test copy's banner")
