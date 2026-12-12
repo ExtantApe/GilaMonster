@@ -13,10 +13,9 @@ struct OverviewPage: View {
     /// The status glyph pulses once when the state changes, and not at all with Reduce Motion.
     @State private var pulse = false
 
-    private let columns = [GridItem(.adaptive(minimum: 250), spacing: 14, alignment: .top)]
-    private var factColumns: [GridItem] { [GridItem(.adaptive(minimum: 220 * Theme.grow), spacing: 12, alignment: .top)] }
-
     var body: some View {
+        let host = server.isLab ? nil : SystemInfo.lanAddress()
+        let port = server.serverPort
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 header
@@ -36,23 +35,22 @@ struct OverviewPage: View {
                     }
                 }
 
-                // Needs you and Players online side by side, stacked when the window is narrow.
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: 12) {
-                        needsYou.frame(minWidth: 300 * Theme.grow)
-                        playersOnline.frame(minWidth: 260 * Theme.grow)
+                needsYou
+                homeGrid(host: host)
+                VStack(alignment: .leading, spacing: 8) {
+                    if !server.isLab {
+                        ConnectCheckRow(server: server)
                     }
-                    VStack(alignment: .leading, spacing: 12) {
-                        needsYou
-                        playersOnline
+                    WrapRow {
+                        if let host {
+                            Button("Copy Network Address") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(port == 25565 ? host : "\(host):\(port)", forType: .string)
+                            }
+                            .buttonStyle(.themed)
+                        }
+                        Button("Open Software") { model.page = .software }.buttonStyle(.themed)
                     }
-                }
-
-                LazyVGrid(columns: factColumns, alignment: .leading, spacing: 12) {
-                    connectCard
-                    healthCard
-                    backupsCard
-                    softwareCard
                 }
                 if !server.isLab { ConnectionsCard(server: server) }
             }
@@ -87,6 +85,7 @@ struct OverviewPage: View {
                     .type(.display(28)).foregroundStyle(Theme.ink)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
+                    .accessibilityHeading(.h1)
                     .accessibilityLabel(server.headlineSpoken)
                 Spacer(minLength: 12)
                 actions
@@ -191,39 +190,6 @@ struct OverviewPage: View {
         }
     }
 
-    /// Who's on now, with their made-up faces and how long they've been on when the log says.
-    private var playersOnline: some View {
-        FactCard(title: server.state == .running ? "Players online (\(server.players.count))" : "Players online") {
-            if server.state != .running {
-                Text("The server isn't running.").foregroundStyle(Theme.muted)
-            } else if server.players.isEmpty {
-                Text("Nobody is on right now.").foregroundStyle(Theme.muted)
-            }
-            ForEach(server.state == .running ? server.players.sorted().prefix(8).map { $0 } : [], id: \.self) { name in
-                HStack(spacing: 8) {
-                    FaceView(name: name, size: 24)
-                    Text(name).foregroundStyle(Theme.ink).rowName(name)
-                    Spacer(minLength: 8)
-                    if let minutes = onFor(name) { Text(minutes).monospacedDigit().foregroundStyle(Theme.muted) }
-                }
-                .accessibilityElement(children: .combine)
-            }
-            if server.state == .running, server.players.count > 8 {
-                Text("and \(server.players.count - 8) more").foregroundStyle(Theme.muted)
-            }
-            if !server.knownPlayers.isEmpty || !server.players.isEmpty {
-                Button("Open Players") { model.page = .players }.buttonStyle(.themed).padding(.top, 2)
-            }
-        }
-    }
-
-    /// "41 min" from the open session in the server's log, if there is one.
-    private func onFor(_ name: String) -> String? {
-        guard let start = server.playerHistory.first(where: { $0.name == name && $0.end == nil })?.start else { return nil }
-        let minutes = max(1, Int(Date().timeIntervalSince(start) / 60))
-        return minutes < 60 ? "\(minutes) min" : "\(minutes / 60) h \(minutes % 60) m"
-    }
-
     private func perform(_ action: NeedsYouItem.Action) {
         switch action {
         case .backUpNow: server.attempt { try await server.backupNow() }
@@ -248,97 +214,61 @@ struct OverviewPage: View {
         return "Restart planned"
     }
 
-    private var connectCard: some View {
-        FactCard(title: "Connect") {
-            let port = server.serverPort
-            // The Lab only listens on this Mac, so a network address would just fail.
-            let local = server.isLab ? nil : SystemInfo.lanAddress().map { port == 25565 ? $0 : "\($0):\(port)" }
-            Fact(label: "On this Mac", value: port == 25565 ? "localhost" : "localhost:\(port)")
-            if let local { Fact(label: "On your network", value: local) }
-            Fact(label: "Server message", value: server.serverMessage ?? "Not set")
-            Fact(label: "Players online", value: server.state == .running ? "\(server.players.count)" : "None")
-            if !server.players.isEmpty {
-                Text(server.players.sorted().joined(separator: ", ")).type(.body).foregroundStyle(Theme.ink)
+    private func homeGrid(host: String?) -> some View {
+        let now = Date()
+        return HomeTileGrid(contents: homeTiles(homeSnapshot(host: host), now: now), navigate: { destination in
+            switch destination {
+            case .players: model.page = .players
+            case .backups: model.page = .backups
+            case .plugins: model.page = .plugins
+            case .worlds: model.page = .worlds
+            case .configs: model.page = .configs
+            case .console: model.page = .console
             }
-            if !server.isLab { ConnectCheckRow(server: server) }
-            if let local {
-                Button("Copy Network Address") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(local, forType: .string)
-                }
-                .buttonStyle(.themed)
-            }
-        }
+        }, stop: { server.stop(by: .button("Overview")) }, restart: { server.restart(by: .button("Overview")) })
     }
 
-    private var healthCard: some View {
-        FactCard(title: "Health") {
-            if let tps = server.tps, server.state == .running {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Ticks per second").foregroundStyle(Theme.muted)
-                    Spacer()
-                    Badge(text: String(format: "%.1f", tps.oneMinute), tone: tps.isHealthy ? .good : .warning)
-                }
-                .accessibilityElement(children: .combine)
-                .helped("20 is perfect. Below about 18, players start to notice lag. Last 5 and 15 minutes: \(String(format: "%.1f", tps.fiveMinutes)), \(String(format: "%.1f", tps.fifteenMinutes)).")
-            }
-            if let mspt = server.mspt, server.state == .running {
-                Fact(label: "Time per tick", value: String(format: "%.1f ms of 50", mspt))
-            }
-            if let m = server.metrics {
-                Fact(label: "Memory in use", value: Format.bytes(m.memoryBytes))
-                ProgressView(value: min(1, Double(m.memoryBytes) / Double(server.profile.launch.maxMemoryMB * 1_048_576)))
-                    .accessibilityLabel("Memory used, out of the \(Format.memory(mb: server.profile.launch.maxMemoryMB)) maximum")
-                Fact(label: "CPU", value: "\(Int(m.cpuPercent))%")
-                Fact(label: "Heap limit", value: Format.memory(mb: server.profile.launch.maxMemoryMB))
-                Hint("100% is one CPU core. Memory includes Java's own overhead, so it can exceed the heap limit.")
-            } else {
-                Fact(label: "Heap limit", value: Format.memory(mb: server.profile.launch.maxMemoryMB))
-                Fact(label: "This Mac", value: Format.memory(mb: SystemInfo.memoryMB))
-                Hint("Live figures appear while the server runs.")
-            }
+    private func homeSnapshot(host: String?) -> HomeTileSnapshot {
+        var snapshot = HomeTileSnapshot(state: server.state, heapMB: server.profile.launch.maxMemoryMB,
+                                        macMemoryMB: SystemInfo.memoryMB, port: server.serverPort,
+                                        software: server.profile.software.label)
+        snapshot.isLab = server.isLab
+        snapshot.networkHost = host
+        snapshot.serverMessage = server.serverMessage
+        if let java = server.resolvedJava() { snapshot.java = java.major > 0 ? String(java.major) : "Custom" }
+        if let update = server.softwareUpdate {
+            snapshot.softwareStatus = update.build.map { "Build \($0) available" } ?? "Software update available"
+        } else if server.profile.software.supportStatus == "UNSUPPORTED" {
+            snapshot.softwareStatus = "This version no longer gets updates"
         }
+
+        snapshot.startedAt = server.startedAt
+        snapshot.players = Array(server.players)
+        for session in server.playerHistory where session.end == nil && server.players.contains(session.name) {
+            snapshot.playerStarts[session.name] = max(snapshot.playerStarts[session.name] ?? .distantPast, session.start)
+        }
+        snapshot.tps = server.tps.map { ($0.oneMinute, $0.fiveMinutes, $0.fifteenMinutes) }
+        snapshot.mspt = server.mspt
+        snapshot.memoryBytes = server.metrics?.memoryBytes
+        snapshot.cpuPercent = server.metrics?.cpuPercent
+        snapshot.backups = server.backups.map { ($0.date, $0.size) }
+        if server.profile.backup.enabled {
+            snapshot.backupSchedule = server.profile.backup.smart.timing == .interval
+                ? "Every \(server.profile.backup.intervalHours) h" : "After play"
+        }
+        if let drill = server.profile.lastDrill {
+            snapshot.backupDrill = drill.passed ? "Last proven \(drill.date.formatted(.relative(presentation: .named)))" : "Last drill failed"
+        }
+        snapshot.pluginCount = server.plugins.count
+        snapshot.enabledPluginCount = server.plugins.filter(\.enabled).count
+        snapshot.pluginsWithoutSource = server.plugins.filter { !server.record(for: $0).source.isSet }.count
+        snapshot.pluginUpdates = server.plugins.filter { server.updateOffer(for: $0) != nil }.map(\.name)
+        snapshot.worlds = server.worlds.filter(Overflow.loadsAtStartup).map(\.title)
+        snapshot.consoleLine = server.console.last?.text
+        snapshot.consoleCount = server.console.count
+        return snapshot
     }
 
-    /// The server software and its plugins in one card, since plugin updates also show under Needs you.
-    private var softwareCard: some View {
-        FactCard(title: "Software") {
-            Fact(label: "Running", value: server.profile.software.label)
-            if let java = server.resolvedJava() { Fact(label: "Java", value: java.major > 0 ? String(java.major) : "Custom") }
-            if let update = server.softwareUpdate {
-                Badge(text: "Build \(update.build.map(String.init) ?? "") available", tone: .info, icon: "arrow.down.circle.fill")
-            } else if server.profile.software.supportStatus == "UNSUPPORTED" {
-                Badge(text: "This version no longer gets updates", tone: .warning)
-            }
-            let updates = server.plugins.filter { server.updateOffer(for: $0) != nil }.count
-            Fact(label: "Plugins installed", value: "\(server.plugins.filter(\.enabled).count)")
-            Fact(label: "Plugin updates", value: "\(updates)")
-            Fact(label: "Plugins without a source", value: "\(server.plugins.filter { !server.record(for: $0).source.isSet }.count)")
-            WrapRow {
-                Button("Open Software") { model.page = .software }.buttonStyle(.themed)
-                Button("Open Plugins") { model.page = .plugins }.buttonStyle(.themed)
-            }
-        }
-    }
-
-    private var backupsCard: some View {
-        FactCard(title: "Backups") {
-            if let latest = server.backups.first {
-                Fact(label: BackupSeen.latestLabel, value: latest.date.formatted(.relative(presentation: .named)))
-                Fact(label: "Size", value: Format.bytes(latest.size))
-            } else {
-                Fact(label: BackupSeen.latestLabel, value: "None yet")
-            }
-            Fact(label: "Automatic", value: server.profile.backup.enabled ? "Every \(server.profile.backup.intervalHours) h" : "Off")
-            if let drill = server.profile.lastDrill {
-                Fact(label: drill.passed ? "Last proven" : "Last drill", value: drill.passed ? drill.date.formatted(.relative(presentation: .named)) : "Failed")
-            }
-            Button("Back Up Now") { server.attempt { try await server.backupNow() } }
-                .buttonStyle(.themed).disabled(server.isBackingUp)
-            // The ages above are GilaMonster's own backups only (K823).
-            Hint(BackupSeen.cardNote)
-        }
-    }
 }
 
 /// Only runs when pressed, because it sends this Mac's public address to outside services.

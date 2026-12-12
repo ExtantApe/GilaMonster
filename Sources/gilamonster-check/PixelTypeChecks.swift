@@ -460,8 +460,9 @@ import Foundation
     check(type.contains(".disclosureGroupStyle(ThemedDisclosureStyle())") && theme.contains("Image(systemName: \"chevron.right\").font(Theme.symbol(weight: .semibold)).imageScale(.small)") && theme.contains(".accessibilityValue(configuration.isExpanded ? \"Expanded\" : \"Collapsed\")") && theme.contains(".rotationEffect(.degrees(open ? 90 : 0))"), "disclosure arrows, in every window, and VoiceOver hears expanded or collapsed")
     check(lab.contains("Image(systemName: icon).font(Theme.symbol())") && lab.contains("Image(systemName: \"chevron.right\").font(Theme.symbol())") && theme.contains("Image(systemName: symbol).font(Theme.symbol(weight: .semibold))"), "status symbols and chevrons")
     check(desert.contains(".frame(width: size * Theme.grow, height: size * Theme.grow)") && desert.contains(".frame(width: 76 * Theme.grow)"), "status glyphs and the sidebar")
-    check(overview.contains("WrapRow {\n                Button(\"Open Software\")") && type.contains("Overflow.flowRows(") && type.contains("struct WrapRow: Layout"),
-          "Open Software and Open Plugins sit side by side when they fit and stack only when they don't")
+    check(overview.contains("WrapRow {") && overview.contains("Button(\"Open Software\")")
+          && type.contains("Overflow.flowRows(") && type.contains("struct WrapRow: Layout"),
+          "Home's secondary buttons wrap when they run out of room")
     check(settings.contains("!overflowing.contains(where: { $0.hasPrefix(\"OVERFLOW \\(page.rawValue):\") })"), "the overflow report names a page once, though Players is drawn twice")
     var raw: [String] = []
     for name in (try? FileManager.default.contentsOfDirectory(atPath: app.path)) ?? [] where name.hasSuffix(".swift") && name != "InviteTicketView.swift" && name != "Type.swift" {

@@ -14,15 +14,29 @@ package struct TileView<Display: TileDisplay>: View {
     let navigates: Bool
     let display: Display?
     let action: () -> Void
+    private var headingTrait = true
+    private var buttonEnabled = true
+    private var secondaryAction: Action?
+
+    package struct Action {
+        let label: String
+        let icon: String
+        let enabled: Bool
+        let perform: () -> Void
+    }
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
 
     package init(hue: Palette.TileHue, icon: String, title: String, value: String? = nil, unit: String? = nil,
                  button: String, buttonIcon: String? = nil, navigates: Bool = true,
-                 display: Display, action: @escaping () -> Void) {
+                 display: Display, headingTrait: Bool = true, buttonEnabled: Bool = true,
+                 secondaryAction: Action? = nil, action: @escaping () -> Void) {
         self.init(hue: hue, icon: icon, title: title, value: value, unit: unit, button: button,
                   buttonIcon: buttonIcon, navigates: navigates, content: display, action: action)
+        self.headingTrait = headingTrait
+        self.buttonEnabled = buttonEnabled
+        self.secondaryAction = secondaryAction
     }
 
     fileprivate init(hue: Palette.TileHue, icon: String, title: String, value: String?, unit: String?,
@@ -55,7 +69,7 @@ package struct TileView<Display: TileDisplay>: View {
     }
 
     package var accessibilityReadingOrder: [String] {
-        Part.allCases.sorted { accessibilityPriority($0) > accessibilityPriority($1) }.compactMap { part in
+        let primary: [String] = Part.allCases.sorted { accessibilityPriority($0) > accessibilityPriority($1) }.compactMap { part in
             switch part {
             case .title: title
             case .value: spokenValue
@@ -63,6 +77,7 @@ package struct TileView<Display: TileDisplay>: View {
             case .button: button
             }
         }
+        return primary + (secondaryAction.map { [$0.label] } ?? [])
     }
 
     package var body: some View {
@@ -116,21 +131,17 @@ package struct TileView<Display: TileDisplay>: View {
                 .frame(maxHeight: .infinity, alignment: .topLeading)
             }
 
-            Button(action: action) {
-                HStack(spacing: 8 * scale) {
-                    if let buttonIcon { buttonSymbol(buttonIcon) }
-                    Text(button).fixedSize(horizontal: false, vertical: true)
-                    if navigates {
-                        Spacer(minLength: 0)
-                        buttonSymbol("chevron.right")
-                    }
+            let primary = Action(label: button, icon: buttonIcon ?? "", enabled: buttonEnabled, perform: action)
+            if let secondaryAction {
+                WrapRow(spacing: 8 * scale) {
+                    tileButton(primary, colors: colors)
+                    tileButton(secondaryAction, colors: colors)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilitySortPriority(accessibilityPriority(.button))
+            } else {
+                tileButton(primary, colors: colors)
+                    .accessibilitySortPriority(accessibilityPriority(.button))
             }
-            .buttonStyle(TileButtonStyle(fill: color(colors.buttonFill), text: color(colors.buttonText),
-                                         edge: color(colors.control), focus: color(colors.focusRing)))
-            .accessibilityLabel(button)
-            .accessibilitySortPriority(accessibilityPriority(.button))
         }
         .foregroundStyle(color(colors.text))
         .padding(22 * scale)
@@ -148,7 +159,25 @@ package struct TileView<Display: TileDisplay>: View {
     private var heading: some View {
         Text(title).type(.tileHeading())
             .fixedSize(horizontal: false, vertical: true)
-            .accessibilityAddTraits(.isHeader)
+            .accessibilityAddTraits(headingTrait ? .isHeader : [])
+    }
+
+    private func tileButton(_ item: Action, colors: Palette.TileColors) -> some View {
+        Button(action: item.perform) {
+            HStack(spacing: 8 * Theme.textFactor) {
+                if !item.icon.isEmpty { buttonSymbol(item.icon) }
+                Text(item.label).fixedSize(horizontal: false, vertical: true)
+                if navigates {
+                    Spacer(minLength: 0)
+                    buttonSymbol("chevron.right")
+                }
+            }
+            .frame(maxWidth: secondaryAction == nil ? .infinity : nil, alignment: .leading)
+        }
+        .buttonStyle(TileButtonStyle(fill: color(colors.buttonFill), text: color(colors.buttonText),
+                                     edge: color(colors.control), focus: color(colors.focusRing)))
+        .disabled(!item.enabled)
+        .accessibilityLabel(item.label)
     }
 
     private func iconChip(_ colors: Palette.TileColors, scale: CGFloat) -> some View {
