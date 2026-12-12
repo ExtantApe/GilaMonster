@@ -20,13 +20,14 @@ package struct HomeTileSnapshot {
     package var cpuPercent: Double?
     package var backups: [(date: Date, size: Int64)] = []
     package var backupSchedule = "Off"
-    package var backupDrill: String?
+    package var backupDrill: (date: Date, passed: Bool)?
+    package var isBackingUp = false
     package var pluginCount = 0
     package var enabledPluginCount = 0
     package var pluginUpdates: [String] = []
     package var pluginsWithoutSource = 0
     package var worlds: [String] = []
-    package var consoleLine: String?
+    package var worldCount = 0
     package var consoleCount = 0
 
     package init(state: ServerState, heapMB: Int, macMemoryMB: Int, port: Int, software: String) {
@@ -46,25 +47,37 @@ package struct HomeTileContent {
         package let label: String
         package let value: String?
         package let style: Style
+        let spokenValue: String?
 
-        init(_ label: String, _ value: String? = nil, style: Style = .normal) {
+        init(_ label: String, _ value: String? = nil, style: Style = .normal, spokenValue: String? = nil) {
             self.label = label
             self.value = value
             self.style = style
+            self.spokenValue = spokenValue ?? value
         }
     }
 
     package struct Meter {
+        package enum Status { case good, slow }
+
         package let label: String
         package let value: String
         package let filled: Int
         package let total = 10
+        package let status: Status?
 
-        init(_ label: String, _ value: String, fraction: Double) {
+        init(_ label: String, _ value: String, fraction: Double, status: Status? = nil) {
             self.label = label
             self.value = value
+            self.status = status
             filled = fraction.isFinite ? Int((min(1, max(0, fraction)) * 10).rounded(.toNearestOrAwayFromZero)) : 0
         }
+    }
+
+    package struct Action {
+        package let label: String
+        package let icon: String
+        package let enabled: Bool
     }
 
     package let title: String
@@ -78,14 +91,16 @@ package struct HomeTileContent {
     package var days: [Int] = []
     package var canStop = false
     package var canRestart = false
+    package var backUpNow: Action?
 
     package var summary: String {
-        let facts = rows.map { [$0.label, $0.value, $0.style == .update ? "Update ready" : nil].compactMap { $0 }.joined(separator: ", ") }
+        let facts = rows.map { [$0.label, $0.spokenValue, $0.style == .update ? "Update ready" : nil].compactMap { $0 }.joined(separator: ", ") }
         return (meters.map { "\($0.label), \($0.value)" } + facts).joined(separator: ". ")
     }
 }
 
-package func homeTiles(_ s: HomeTileSnapshot, now: Date, calendar: Calendar = .current) -> [HomeTileContent] {
+package func homeTiles(_ s: HomeTileSnapshot, now: Date, calendar: Calendar = .current,
+                       locale: Locale = .current) -> [HomeTileContent] {
     typealias Row = HomeTileContent.Row
     let running = s.state == .running
     let players = running ? s.players.sorted() : []
@@ -93,18 +108,22 @@ package func homeTiles(_ s: HomeTileSnapshot, now: Date, calendar: Calendar = .c
     let heap = Format.memory(mb: s.heapMB)
     var server = HomeTileContent(title: "Server", value: s.state.title, buttonLabel: "Stop",
                                  canStop: running || s.state == .starting, canRestart: running)
-    server.rows = [Row("Players online", String(players.count)), Row("Heap limit", heap),
-                   Row("This Mac", Format.memory(mb: s.macMemoryMB))]
+    server.rows = [Row("Players online", String(players.count)), Row("Heap limit", heap)]
+    if s.macMemoryMB > 0 { server.rows.append(Row("This Mac", Format.memory(mb: s.macMemoryMB))) }
     if s.state.isLive, let start = s.startedAt, start <= now {
         server.rows.insert(Row("Uptime", Duration.seconds(now.timeIntervalSince(start)).formatted(.units(allowed: [.days, .hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))), at: 0)
     }
     if running, let tps = s.tps {
-        server.meters.append(.init("Ticks per second", decimal(tps.one), fraction: tps.one / 20))
-        server.rows.append(Row("5 minutes", "\(decimal(tps.five)) TPS"))
-        server.rows.append(Row("15 minutes", "\(decimal(tps.fifteen)) TPS"))
-        server.rows.append(Row("20 TPS is ideal. Below about 18, players can notice lag."))
+        let healthy = tps.one >= 18
+        let five = decimal(tps.five, locale: locale)
+        let fifteen = decimal(tps.fifteen, locale: locale)
+        server.meters.append(.init("Ticks per second", "\(healthy ? "Good" : "Slow") · \(decimal(tps.one, locale: locale))",
+                                   fraction: tps.one / 20, status: healthy ? .good : .slow))
+        server.rows.append(Row("5 minutes", "\(five) TPS"))
+        server.rows.append(Row("15 minutes", "\(fifteen) TPS"))
+        server.rows.append(Row("20 is perfect. Below about 18, players start to notice lag. Last 5 and 15 minutes: \(five), \(fifteen)."))
     }
-    if running, let mspt = s.mspt { server.rows.append(Row("Time per tick", "\(decimal(mspt)) ms of 50")) }
+    if running, let mspt = s.mspt { server.rows.append(Row("Time per tick", "\(decimal(mspt, locale: locale)) ms of 50")) }
     if running, let bytes = s.memoryBytes {
         let used = Format.bytes(bytes)
         if s.heapMB > 0 {
@@ -119,12 +138,20 @@ package func homeTiles(_ s: HomeTileSnapshot, now: Date, calendar: Calendar = .c
     }
 
     var playerRows = shownPlayers.map { name in
-        let minutes = s.playerStarts[name].flatMap { start in
-            start <= now ? "\(Int(now.timeIntervalSince(start) / 60)) min" : nil
+        guard let start = s.playerStarts[name], start <= now else { return Row(name) }
+        let minutes = max(1, Int(now.timeIntervalSince(start) / 60))
+        let hours = minutes / 60
+        let remainder = minutes % 60
+        if hours == 0 {
+            return Row(name, "\(minutes) min", spokenValue: "on for \(minutes) \(minutes == 1 ? "minute" : "minutes")")
         }
-        return Row(name, minutes)
+        let spokenHours = "\(hours) \(hours == 1 ? "hour" : "hours")"
+        let spokenMinutes = remainder == 0 ? "" : " \(remainder) \(remainder == 1 ? "minute" : "minutes")"
+        return Row(name, "\(hours) h \(remainder) m", spokenValue: "on for \(spokenHours)\(spokenMinutes)")
     }
-    if players.isEmpty { playerRows = [Row("Nobody yet", style: .empty)] }
+    if players.isEmpty {
+        playerRows = [Row(running ? "Nobody yet" : "The server isn't running.", style: .empty)]
+    }
     if players.count > shownPlayers.count { playerRows.append(Row("And \(players.count - shownPlayers.count) more")) }
     let playerTile = HomeTileContent(title: "Players", value: String(players.count), unit: "online",
                                      buttonLabel: "See players", destination: .players, rows: playerRows, avatars: shownPlayers)
@@ -139,22 +166,28 @@ package func homeTiles(_ s: HomeTileSnapshot, now: Date, calendar: Calendar = .c
                                    Row(BackupSeen.latestLabel, $0.date.formatted(date: .abbreviated, time: .shortened))] }
         ?? [Row("No backups yet", style: .empty)]
     backupRows += [Row("Kept", String(s.backups.count)), Row("Automatic", s.backupSchedule)]
-    if let drill = s.backupDrill { backupRows.append(Row(drill)) }
+    if let drill = s.backupDrill {
+        backupRows.append(drill.passed ? Row("Last proven", backupAge(drill.date, now: now, calendar: calendar, locale: locale))
+                                       : Row("Last drill", "Failed"))
+    }
     backupRows.append(Row(BackupSeen.cardNote))
-    let backupTile = HomeTileContent(title: "Backups", value: latest?.date.formatted(date: .omitted, time: .shortened) ?? "None yet",
-                                    unit: latest == nil ? nil : "last backup", buttonLabel: "See backups",
-                                    destination: .backups, rows: backupRows, days: days)
+    let backupValue = latest.map { backupAge($0.date, now: now, calendar: calendar, locale: locale) } ?? "None yet"
+    let backupTile = HomeTileContent(title: "Backups", value: backupValue, buttonLabel: "See backups",
+                                    destination: .backups, rows: backupRows, days: days,
+                                    backUpNow: .init(label: "Back Up Now", icon: "plus", enabled: !s.isBackingUp))
 
     var pluginRows = s.pluginUpdates.prefix(4).map { Row($0, style: .update) }
     if s.pluginCount == 0 { pluginRows.append(Row("No plugins yet", style: .empty)) }
-    pluginRows += [Row("Plugins installed", "\(s.enabledPluginCount) enabled"), Row("Plugin updates", String(s.pluginUpdates.count)),
+    pluginRows += [Row("Enabled", String(s.enabledPluginCount)), Row("Plugin updates", String(s.pluginUpdates.count)),
                    Row("Plugins without a source", String(s.pluginsWithoutSource))]
     let pluginTile = HomeTileContent(title: "Plugins", value: String(s.pluginCount), unit: "installed",
                                     buttonLabel: "See plugins", destination: .plugins, rows: pluginRows)
     var worldRows = s.worlds.prefix(6).map { Row($0) }
-    if s.worlds.isEmpty { worldRows.append(Row("No worlds yet", style: .empty)) }
+    if s.worlds.isEmpty {
+        worldRows.append(Row(s.worldCount == 0 ? "No worlds yet" : "None load at startup", style: .empty))
+    }
     if s.worlds.count > 6 { worldRows.append(Row("And \(s.worlds.count - 6) more")) }
-    let worldTile = HomeTileContent(title: "Worlds", value: String(s.worlds.count), unit: "loaded at startup",
+    let worldTile = HomeTileContent(title: "Worlds", value: String(s.worlds.count), unit: "load at startup",
                                    buttonLabel: "See worlds", destination: .worlds, rows: worldRows)
 
     func address(_ host: String) -> String { s.port == 25565 ? host : "\(host):\(s.port)" }
@@ -172,10 +205,19 @@ package func homeTiles(_ s: HomeTileSnapshot, now: Date, calendar: Calendar = .c
     let console = HomeTileContent(title: "Console", value: String(s.consoleCount),
                                   unit: s.consoleCount == 1 ? "line in buffer" : "lines in buffer",
                                   buttonLabel: "Open console", destination: .console,
-                                  rows: [s.consoleLine.map { Row("Last line", $0) } ?? Row("No console output yet", style: .empty)])
+                                  rows: [s.consoleCount == 0 ? Row("Empty", style: .empty) : Row("Buffered")])
     return [server, playerTile, backupTile, pluginTile, worldTile, settings, console]
 }
 
-private func decimal(_ value: Double) -> String {
-    value.formatted(.number.precision(.fractionLength(1)))
+private func backupAge(_ date: Date, now: Date, calendar: Calendar, locale: Locale) -> String {
+    let formatter = RelativeDateTimeFormatter()
+    formatter.locale = locale
+    formatter.calendar = calendar
+    formatter.dateTimeStyle = .named
+    formatter.formattingContext = .beginningOfSentence
+    return formatter.localizedString(for: date, relativeTo: now)
+}
+
+private func decimal(_ value: Double, locale: Locale) -> String {
+    value.formatted(.number.precision(.fractionLength(1)).locale(locale))
 }

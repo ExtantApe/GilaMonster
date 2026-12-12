@@ -6,35 +6,42 @@ package struct HomeTileGrid: View {
     private let navigate: (HomeTileContent.Destination) -> Void
     private let stop: () -> Void
     private let restart: () -> Void
+    private let backUpNow: () -> Void
 
     package init(contents: [HomeTileContent], navigate: @escaping (HomeTileContent.Destination) -> Void,
-                 stop: @escaping () -> Void, restart: @escaping () -> Void) {
+                 stop: @escaping () -> Void, restart: @escaping () -> Void, backUpNow: @escaping () -> Void) {
         self.contents = contents
         self.navigate = navigate
         self.stop = stop
         self.restart = restart
+        self.backUpNow = backUpNow
     }
 
     package var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            if let server = contents.first {
-                TileView(hue: .neutral, icon: "server.rack", title: server.title, value: server.value,
-                         unit: server.unit, button: server.buttonLabel, buttonIcon: "stop.fill", navigates: false,
-                         display: HomeTileDetails(content: server), headingTrait: false, buttonEnabled: server.canStop,
-                         secondaryAction: .init(label: "Restart", icon: "arrow.clockwise", enabled: server.canRestart,
-                                                perform: restart), action: stop)
-            }
+            if let server = contents.first { tileView(server) }
             TileGrid {
                 ForEach(contents.dropFirst(), id: \.destination) { tile in
-                    if let destination = tile.destination {
-                        let (hue, icon) = appearance(destination)
-                        TileView(hue: hue, icon: icon, title: tile.title, value: tile.value, unit: tile.unit,
-                                 button: tile.buttonLabel, display: HomeTileDetails(content: tile),
-                                 headingTrait: false) { navigate(destination) }
-                    }
+                    tileView(tile)
                 }
             }
         }
+    }
+
+    package func tileView(_ tile: HomeTileContent) -> TileView<HomeTileDetails> {
+        if let destination = tile.destination {
+            let (hue, icon) = appearance(destination)
+            return TileView(hue: hue, icon: icon, title: tile.title, value: tile.value, unit: tile.unit,
+                            button: tile.buttonLabel, display: HomeTileDetails(content: tile), headingTrait: false,
+                            secondaryAction: tile.backUpNow.map {
+                                .init(label: $0.label, icon: $0.icon, enabled: $0.enabled, perform: backUpNow)
+                            }) { navigate(destination) }
+        }
+        return TileView(hue: .neutral, icon: "server.rack", title: tile.title, value: tile.value,
+                        unit: tile.unit, button: tile.buttonLabel, buttonIcon: "stop.fill", navigates: false,
+                        display: HomeTileDetails(content: tile), headingTrait: false, buttonEnabled: tile.canStop,
+                        secondaryAction: .init(label: "Restart", icon: "arrow.clockwise", enabled: tile.canRestart,
+                                               perform: restart), action: stop)
     }
 
     private func appearance(_ destination: HomeTileContent.Destination) -> (Palette.TileHue, String) {
@@ -49,16 +56,15 @@ package struct HomeTileGrid: View {
     }
 }
 
-private struct HomeTileDetails: TileDisplay {
+package struct HomeTileDetails: TileDisplay {
     let content: HomeTileContent
 
-    var summary: String {
-        let days = content.days.isEmpty ? nil : DayBars(values: content.days).summary
-        let avatars = content.avatars.isEmpty ? nil : "Shown players: " + content.avatars.joined(separator: ", ")
-        return [days, avatars, content.summary].compactMap { $0 }.joined(separator: ". ")
+    package var summary: String {
+        guard !content.days.isEmpty else { return content.summary }
+        return DayBars(values: content.days).summary + ". " + content.summary
     }
 
-    var body: some View {
+    package var body: some View {
         VStack(alignment: .leading, spacing: 8 * Theme.textFactor) {
             if !content.days.isEmpty { DayBars(values: content.days) }
             if !content.avatars.isEmpty { AvatarRow(names: content.avatars, slots: content.avatars.count) }
@@ -66,7 +72,14 @@ private struct HomeTileDetails: TileDisplay {
                 TileGrid {
                     ForEach(content.meters, id: \.label) { meter in
                         VStack(alignment: .leading, spacing: 6 * Theme.textFactor) {
-                            SubTile(label: meter.label, value: meter.value)
+                            if let status = meter.status {
+                                WrapRow(spacing: 8 * Theme.textFactor) {
+                                    Text(meter.label).type(.tileLabel(15))
+                                    Badge(text: meter.value, tone: status == .good ? .good : .warning)
+                                }
+                            } else {
+                                SubTile(label: meter.label, value: meter.value)
+                            }
                             SegmentBar(filled: meter.filled, total: meter.total)
                         }
                     }

@@ -225,7 +225,8 @@ struct OverviewPage: View {
             case .configs: model.page = .configs
             case .console: model.page = .console
             }
-        }, stop: { server.stop(by: .button("Overview")) }, restart: { server.restart(by: .button("Overview")) })
+        }, stop: { server.stop(by: .button("Overview")) }, restart: { server.restart(by: .button("Overview")) },
+           backUpNow: { server.attempt { try await server.backupNow() } })
     }
 
     private func homeSnapshot(host: String?) -> HomeTileSnapshot {
@@ -252,19 +253,20 @@ struct OverviewPage: View {
         snapshot.memoryBytes = server.metrics?.memoryBytes
         snapshot.cpuPercent = server.metrics?.cpuPercent
         snapshot.backups = server.backups.map { ($0.date, $0.size) }
+        snapshot.isBackingUp = server.isBackingUp
         if server.profile.backup.enabled {
             snapshot.backupSchedule = server.profile.backup.smart.timing == .interval
                 ? "Every \(server.profile.backup.intervalHours) h" : "After play"
         }
         if let drill = server.profile.lastDrill {
-            snapshot.backupDrill = drill.passed ? "Last proven \(drill.date.formatted(.relative(presentation: .named)))" : "Last drill failed"
+            snapshot.backupDrill = (drill.date, drill.passed)
         }
         snapshot.pluginCount = server.plugins.count
         snapshot.enabledPluginCount = server.plugins.filter(\.enabled).count
         snapshot.pluginsWithoutSource = server.plugins.filter { !server.record(for: $0).source.isSet }.count
         snapshot.pluginUpdates = server.plugins.filter { server.updateOffer(for: $0) != nil }.map(\.name)
         snapshot.worlds = server.worlds.filter(Overflow.loadsAtStartup).map(\.title)
-        snapshot.consoleLine = server.console.last?.text
+        snapshot.worldCount = server.worlds.count
         snapshot.consoleCount = server.console.count
         return snapshot
     }

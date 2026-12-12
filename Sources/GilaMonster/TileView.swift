@@ -134,12 +134,12 @@ package struct TileView<Display: TileDisplay>: View {
             let primary = Action(label: button, icon: buttonIcon ?? "", enabled: buttonEnabled, perform: action)
             if let secondaryAction {
                 WrapRow(spacing: 8 * scale) {
-                    tileButton(primary, colors: colors)
+                    tileButton(primary, colors: colors, showsCaret: navigates)
                     tileButton(secondaryAction, colors: colors)
                 }
                 .accessibilitySortPriority(accessibilityPriority(.button))
             } else {
-                tileButton(primary, colors: colors)
+                tileButton(primary, colors: colors, showsCaret: navigates)
                     .accessibilitySortPriority(accessibilityPriority(.button))
             }
         }
@@ -162,12 +162,12 @@ package struct TileView<Display: TileDisplay>: View {
             .accessibilityAddTraits(headingTrait ? .isHeader : [])
     }
 
-    private func tileButton(_ item: Action, colors: Palette.TileColors) -> some View {
+    private func tileButton(_ item: Action, colors: Palette.TileColors, showsCaret: Bool = false) -> some View {
         Button(action: item.perform) {
             HStack(spacing: 8 * Theme.textFactor) {
                 if !item.icon.isEmpty { buttonSymbol(item.icon) }
                 Text(item.label).fixedSize(horizontal: false, vertical: true)
-                if navigates {
+                if showsCaret {
                     Spacer(minLength: 0)
                     buttonSymbol("chevron.right")
                 }
