@@ -147,23 +147,31 @@ struct BackupsMessage: View {
     }
 }
 
-struct BackupTileDivider: View {
+package struct BackupTileDivider: View {
+    package static let lineRole: TileContentRole = .muted
     @Environment(\.tileContentColors) private var tile
 
-    var body: some View {
+    package var body: some View {
         Rectangle()
-            .fill(tile?.text(.muted) ?? Theme.muted)
+            .fill(tile?.text(Self.lineRole) ?? Theme.muted)
             .frame(height: 1)
             .accessibilityHidden(true)
     }
 }
 
-struct BackupDrillProgress: View {
+package struct BackupsTileProgress: ViewModifier {
+    package static let tintRole: TileContentRole = .text
     @Environment(\.tileContentColors) private var tile
 
+    package func body(content: Content) -> some View {
+        content.tint(tile?.text(Self.tintRole) ?? Theme.accent)
+    }
+}
+
+struct BackupDrillProgress: View {
     var body: some View {
         ProgressView().controlSize(.small)
-            .tint(tile?.text(.text) ?? Theme.accent)
+            .modifier(BackupsTileProgress())
             .accessibilityLabel("Testing the backup")
     }
 }
@@ -224,19 +232,20 @@ struct BackupActions<Content: View>: View {
     }
 }
 
-struct BackupFact: View {
+package struct BackupFact: View {
+    package static let borderRole: TileContentRole = .muted
     let label: String
     let value: String
     @Environment(\.tileContentColors) private var tile
 
-    var body: some View {
+    package var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label).type(.label()).foregroundStyle(tile?.text(.muted) ?? Theme.muted)
             Text(value).type(.value(value)).fixedSize(horizontal: false, vertical: true)
         }
         .padding(8 * Theme.textFactor)
         .overlay {
-            RoundedRectangle(cornerRadius: 8).strokeBorder(tile?.text(.muted) ?? Theme.muted)
+            RoundedRectangle(cornerRadius: 8).strokeBorder(tile?.text(Self.borderRole) ?? Theme.muted)
                 .allowsHitTesting(false)
         }
         .accessibilityElement(children: .combine)
@@ -252,27 +261,51 @@ struct LatestBackupTile<Actions: View>: View {
         TileSurface(hue: .teal, icon: "archivebox", title: "Latest", headingTrait: false, fillsHeight: true) {
             if let latest = tiles.latest {
                 VStack(alignment: .leading, spacing: 10) {
-                    BackupRowTime(row: latest, prominent: true)
-                    BackupActions {
-                        BackupFact(label: "Size", value: latest.size)
-                            .accessibilityHidden(true)
-                        BackupFact(label: "Kept", value: String(tiles.kept))
+                    TimelineView(.everyMinute) { context in
+                        BackupRowTime(row: latest, prominent: true,
+                                      relativeTime: backupRelativeTime(latest.record.date, now: context.date))
                     }
-                }
-                .accessibilityElement(children: .contain)
-            } else {
-                Text("No backups yet").type(.tileHeading())
-                BackupFact(label: "Kept", value: String(tiles.kept))
-            }
-            BackupTileButton("Back up now", icon: "plus", blocked: tiles.backupBlocked, action: backup)
-            if let latest = tiles.latest {
-                BackupTileDivider()
-                VStack(alignment: .leading, spacing: 8) {
+                    BackupFact(label: "Size", value: latest.size)
+                        .accessibilityHidden(true)
                     BackupRecordDetails(row: latest)
                     actions(latest)
                 }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(latest.accessibilityLabel)
+            } else {
+                Text(tiles.kept == 0 ? "No backups yet" : "No routine backups yet").type(.tileHeading())
+            }
+            BackupFact(label: "Kept (including restore points)", value: String(tiles.kept))
+            BackupTileButton("Back up now", icon: "plus", blocked: tiles.backupBlocked, action: backup)
+            if let point = tiles.restorePoint {
+                BackupRestorePoint(row: point) { actions(point) }
             }
         }
+    }
+}
+
+private struct BackupRestorePoint<Actions: View>: View {
+    let row: BackupsTiles.Row
+    @ViewBuilder var actions: Actions
+    @Environment(\.tileContentColors) private var tile
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Restore point").type(.tileHeading())
+                .accessibilityHidden(true)
+            BackupRowTime(row: row)
+            BackupRecordDetails(row: row)
+            actions
+        }
+        .padding(12 * Theme.textFactor)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(tile?.text(BackupFact.borderRole) ?? Theme.muted)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Restore point, \(row.accessibilityLabel)")
     }
 }
 
@@ -308,6 +341,7 @@ struct EarlierBackupsTile<Actions: View>: View {
                     }
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityElement(children: .contain)
+                    .accessibilityLabel(row.accessibilityLabel)
                     if row.id != rows.last?.id { BackupTileDivider() }
                 }
             }
@@ -319,18 +353,19 @@ struct EarlierBackupsTile<Actions: View>: View {
 private struct BackupRowTime: View {
     let row: BackupsTiles.Row
     var prominent = false
+    var relativeTime: String?
 
     var body: some View {
         BackupActions {
             VStack(alignment: .leading, spacing: 4) {
-                Text(row.relativeTime).type(prominent ? .tileNumber(46) : .tileHeading(19))
+                Text(relativeTime ?? row.relativeTime).type(prominent ? .tileNumber(46) : .tileHeading(19))
                 Hint(row.exactTime)
             }
             if !prominent { Text(row.size).type(.value(row.size)) }
         }
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(row.relativeTime), \(row.exactTime), \(row.size)")
+        .accessibilityLabel(relativeTime ?? row.relativeTime)
     }
 }
 
@@ -373,19 +408,25 @@ private struct BackupRecordDetails: View {
 struct BackupRecordActions: View {
     let row: BackupsTiles.Row
     let blocked: String?
-    let restore: () -> Void
-    let compare: () -> Void
-    let pin: () -> Void
-    let delete: () -> Void
+    let perform: (BackupRowAction) -> Void
 
     var body: some View {
         BackupActions {
-            BackupTileButton("Restore backup", icon: "arrow.uturn.backward", blocked: blocked,
-                             spokenTitle: "Restore backup from \(row.exactTime)", action: restore)
-            BackupTileButton("Compare backup", icon: "arrow.left.arrow.right", action: compare)
-            BackupTileButton(row.record.pinned ? "Unpin backup" : "Pin backup",
-                             icon: row.record.pinned ? "pin.slash" : "pin", action: pin)
-            BackupTileButton("Delete backup", icon: "trash", action: delete)
+            ForEach(BackupRowAction.allCases, id: \.self) { action in
+                BackupTileButton(action.title(for: row), icon: icon(for: action),
+                                 blocked: action == .restore ? blocked : nil, spokenTitle: action.spokenTitle(for: row)) {
+                    perform(action)
+                }
+            }
+        }
+    }
+
+    private func icon(for action: BackupRowAction) -> String {
+        switch action {
+        case .restore: "arrow.uturn.backward"
+        case .compare: "arrow.left.arrow.right"
+        case .pin: row.record.pinned ? "pin.slash" : "pin"
+        case .delete: "trash"
         }
     }
 }
@@ -405,7 +446,9 @@ package struct BackupsTilePreview: View {
             }
             EarlierBackupsTile(rows: tiles.earlier, actions: rowActions)
             TileSurface(hue: .neutral, icon: "externaldrive", title: "Storage", headingTrait: false) {
-                Callout(tone: .info, title: "One backup is only at your second location.")
+                ForEach(Tone.allCases, id: \.self) { tone in
+                    Callout(tone: tone, title: "Backup storage status", announces: false)
+                }
                 Fact(label: "Saved to", value: "/Volumes/Backup Drive/GilaMonster/Backups")
                 Toggle("Back up only to Backup Drive", isOn: .constant(true)).toggleStyle(TileAwareCheckboxStyle())
             }
@@ -413,6 +456,6 @@ package struct BackupsTilePreview: View {
     }
 
     private func rowActions(_ row: BackupsTiles.Row) -> some View {
-        BackupRecordActions(row: row, blocked: tiles.restoreBlocked, restore: {}, compare: {}, pin: {}, delete: {})
+        BackupRecordActions(row: row, blocked: tiles.restoreBlocked) { _ in }
     }
 }

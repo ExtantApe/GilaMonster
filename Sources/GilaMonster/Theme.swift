@@ -256,7 +256,7 @@ struct PageHeading: View {
     }
 }
 
-enum Tone {
+package enum Tone: CaseIterable {
     case good, warning, danger, info, neutral
     var color: Color {
         switch self {

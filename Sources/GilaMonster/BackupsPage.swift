@@ -8,10 +8,8 @@ struct BackupsPage<Banners: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AccessibilityFocusState private var timingFocused: Bool
     @FocusState private var timingKeyboardFocused: Bool
-    @State private var driveCapProblem: String?
     @State private var driveCapVersion = 0
-    @State private var restoring: BackupRecord?
-    @State private var deleting: BackupRecord?
+    @State private var confirmation: BackupRowAction.Confirmation?
     @State private var comparing: BackupRecord?
 
     var body: some View {
@@ -27,7 +25,6 @@ struct BackupsPage<Banners: View>: View {
             Page(title: "Backups") {
                 banners
                 ForEach(tiles.driveWarnings, id: \.self) { BackupsMessage(text: $0) }
-                if let driveCapProblem { BackupsMessage(text: driveCapProblem) }
                 if let drill = server.profile.lastDrill, !drill.passed, Modules.shared.isOn(.backupDrill) {
                     Callout(tone: .danger, title: "The last drill failed", detail: drillDetail(drill))
                 }
@@ -35,17 +32,20 @@ struct BackupsPage<Banners: View>: View {
                     Callout(tone: .warning, title: UpgradeBanner.title(upgrade), detail: UpgradeBanner.detail(upgrade))
                     if server.activity != nil || server.isBackingUp { Hint(UpgradeBanner.rollbackBlocked) }
                 }
-                if let reason = tiles.backupBlocked, reason != tiles.progress { Hint(reason) }
+                if let reason = tiles.backupBlocked, reason != tiles.progress, !tiles.driveWarnings.contains(reason) { Hint(reason) }
                 if tiles.kept > 0, let reason = tiles.restoreBlocked, reason != tiles.backupBlocked { Hint(reason) }
                 if Modules.shared.isOn(.backupDrill), let drillBlocked { Hint(drillBlocked) }
-                if server.profile.backup.enabled, server.profile.backup.smart.timing == .afterPlay { Hint(intervalBlocked) }
                 if !server.shelved.isEmpty, server.activity != nil { Hint("Wait for the current operation to finish before resuming an upgrade.") }
-                if let progress = tiles.progress, server.copyWait?.what != "a backup" {
-                    HStack(alignment: .top) {
-                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                if let progress = tiles.progress {
+                    if server.copyWait?.what == "a backup" {
                         Hint(progress)
+                    } else {
+                        HStack(alignment: .top) {
+                            ProgressView().controlSize(.small).accessibilityHidden(true)
+                            Hint(progress)
+                        }
+                        .accessibilityElement(children: .combine)
                     }
-                    .accessibilityElement(children: .combine)
                 }
                 BackupsTilePair {
                     LatestBackupTile(tiles: tiles, backup: { server.attempt { try await server.backupNow() } }) {
@@ -74,15 +74,16 @@ struct BackupsPage<Banners: View>: View {
         .task(id: server.backups.first?.date) { await server.refreshDriveWarning() }
         .onChange(of: driveCapVersion) { Task { await server.refreshDriveWarning() } }
         .sheet(item: $comparing) { BackupDiffSheet(server: server, record: $0) }
-        .confirmationDialog("Restore this backup?", isPresented: restoreShown, presenting: restoring) { record in
-            Button("Restore") { server.attempt { try await server.restoreBackup(record) } }
-        } message: { record in
-            Text("\(record.scope == .everything ? "The whole server returns to this state, and anything added since is removed." : "The items in this backup replace the current ones.") A safety copy of the current state is saved and pinned first.\(record.mapTilesLeftOut == nil ? "" : " This backup left out BlueMap's drawn maps, so the maps on the server now are kept, and BlueMap has to draw the map again.")\n\nMade \(record.date.formatted()) on \(record.software).")
-        }
-        .confirmationDialog("Delete this backup?", isPresented: deleteShown, presenting: deleting) { record in
-            Button("Delete", role: .destructive) { server.attempt { try server.deleteBackup(record) } }
-        } message: { record in
-            Text("\(record.fileName) will be permanently deleted. This can't be undone.")
+        .confirmationDialog(confirmation?.title ?? "", isPresented: confirmationShown, presenting: confirmation) { request in
+            Button(request.button, role: request.action == .delete ? .destructive : nil) {
+                switch request.action {
+                case .restore: server.attempt { try await server.restoreBackup(request.record) }
+                case .delete: server.attempt { try server.deleteBackup(request.record) }
+                case .compare, .pin: break
+                }
+            }
+        } message: { request in
+            Text(request.message)
         }
     }
 
@@ -106,7 +107,9 @@ struct BackupsPage<Banners: View>: View {
         if missing {
             let drive = DriveCheck.name(destination)
             let since = server.profile.backup.driveMissingSince.map { " since \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""
-            warnings.append("\(drive) is missing\(since). Backups to this drive are skipped while it is missing.")
+            let reason = "\(drive) is missing\(since). Backups to this drive are skipped while it is missing."
+            snapshot.driveMissing = reason
+            warnings.append(reason)
         }
         for target in targets where !target.usable {
             warnings.append("\((target.path as NSString).abbreviatingWithTildeInPath): \(target.reason)")
@@ -123,14 +126,14 @@ struct BackupsPage<Banners: View>: View {
     private let intervalBlocked = "Choose a fixed schedule to set an interval."
 
     private func backupActions(_ row: BackupsTiles.Row, blocked: String?) -> some View {
-        BackupRecordActions(row: row, blocked: blocked) {
-            restoring = row.record
-        } compare: {
-            comparing = row.record
-        } pin: {
-            server.setPinned(row.record, pinned: !row.record.pinned)
-        } delete: {
-            deleting = row.record
+        BackupRecordActions(row: row, blocked: blocked) { action in
+            if let request = action.confirmation(for: row.record) {
+                confirmation = request
+            } else if action == .compare {
+                comparing = row.record
+            } else if action == .pin {
+                server.setPinned(row.record, pinned: !row.record.pinned)
+            }
         }
     }
 
@@ -141,11 +144,8 @@ struct BackupsPage<Banners: View>: View {
         return found ? base : base + " This server has no BlueMap maps there now, so it makes no difference yet."
     }
 
-    private var restoreShown: Binding<Bool> {
-        Binding(get: { restoring != nil }, set: { if !$0 { restoring = nil } })
-    }
-    private var deleteShown: Binding<Bool> {
-        Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })
+    private var confirmationShown: Binding<Bool> {
+        Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } })
     }
 
     private var drillBlocked: String? {
@@ -236,7 +236,7 @@ struct BackupsPage<Banners: View>: View {
         TileSurface(hue: .neutral, icon: "externaldrive", title: "Storage", headingTrait: false) {
             targetsSection(folders: folders, checked: targets)
             BackupTileDivider()
-            DriveCapsSection(drives: drives, problem: $driveCapProblem) { driveCapVersion += 1 }
+            DriveCapsSection(drives: drives) { driveCapVersion += 1 }
             BackupTileDivider()
             mirrorSection
             Fact(label: "Saved to", value: destination.path)
@@ -387,10 +387,9 @@ struct BackupsPage<Banners: View>: View {
 /// A cap per drive on what GilaMonster's backups may take there (D213), for drives shared with other things.
 struct DriveCapsSection: View {
     let drives: [ServerController.DriveUse]
-    @Binding var problem: String?
     let changed: () -> Void
-    @Environment(\.tileContentColors) private var tile
     @State private var drafts: [String: String] = [:]
+    @State private var problems: [String: String] = [:]
 
     var body: some View {
         Text("Space on each drive").type(.label(.semibold))
@@ -399,6 +398,11 @@ struct DriveCapsSection: View {
             PlayerTileField("Cap (GB)", text: binding(drive))
                 .accessibilityLabel("Backup cap for \(drive.name), in gigabytes")
                 .onSubmit { save(drive) }
+            if let problem = problems[drive.id] {
+                Hint(problem)
+                    .id(problem)
+                    .onAppear { Announcer.say(problem, force: true) }
+            }
             BackupActions {
                 BackupTileButton("Set backup cap", icon: "checkmark") { save(drive) }
                     .accessibilityLabel("Set the backup cap for \(drive.name)")
@@ -409,7 +413,7 @@ struct DriveCapsSection: View {
             }
             if let cap = drive.cap {
                 ProgressView(value: Double(min(drive.used, cap)), total: Double(cap))
-                    .tint(tile?.text(.text) ?? Theme.accent)
+                    .modifier(BackupsTileProgress())
                     .accessibilityLabel("\(drive.name) backups")
                     .accessibilityValue(usage(drive))
             }
@@ -428,16 +432,19 @@ struct DriveCapsSection: View {
     private func save(_ d: ServerController.DriveUse) {
         let text = (drafts[d.id] ?? "").trimmingCharacters(in: .whitespaces)
         if text.isEmpty { apply(nil, d); return }
-        guard let gb = Int64(text), gb > 0, gb <= 1_000_000 else { problem = "Type the cap as a whole number of gigabytes, such as 150."; return }
+        guard let gb = Int64(text), gb > 0, gb <= 1_000_000 else {
+            problems[d.id] = "Type the cap as a whole number of gigabytes, such as 150."
+            return
+        }
         apply(gb * 1_000_000_000, d)
     }
 
     private func apply(_ bytes: Int64?, _ d: ServerController.DriveUse) {
         do {
             try BackupCaps.set(bytes, for: d.folder)
-            problem = nil
+            problems[d.id] = nil
             drafts[d.id] = nil
             changed()
-        } catch { problem = error.localizedDescription }
+        } catch { problems[d.id] = error.localizedDescription }
     }
 }
