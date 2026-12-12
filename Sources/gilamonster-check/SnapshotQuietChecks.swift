@@ -248,7 +248,7 @@ func isJavaRun(_ command: String) -> Bool {
     return ["sh", "bash", "zsh"].contains((program as NSString).lastPathComponent) && words.count > 1 && words[1].hasSuffix("/standin/java")
 }
 
-private func shell(_ tool: String, _ arguments: [String]) -> String {
+func shell(_ tool: String, _ arguments: [String]) -> String {
     let run = Process(), pipe = Pipe()
     run.executableURL = URL(fileURLWithPath: tool)
     run.arguments = arguments

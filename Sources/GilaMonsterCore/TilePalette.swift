@@ -8,6 +8,7 @@ extension Palette {
         public let chipFill, chipGlyph, display, displayText: Swatch
         public let statusFill, statusUpdateFill, statusBorder: Swatch
         public let buttonFill, buttonText: Swatch
+        public var focusRing: Swatch { text }
     }
 
     private static let tilePage = Swatch(0xF6EFE4, 0x131115)
@@ -113,7 +114,7 @@ extension Palette {
         return [
             pair("Title", t.text, t.fill), pair("Value", t.text, t.fill),
             pair("Muted text", t.muted, t.fill), pair("Button label", t.buttonText, t.buttonFill),
-            pair("Button outline", t.control, t.fill, .ui), pair("Focus ring", t.text, t.fill, .ui),
+            pair("Button outline", t.control, t.fill, .ui), pair("Focus ring", t.focusRing, t.fill, .ui),
             pair("Icon", t.chipGlyph, t.chipFill, .ui), pair("Display marks", t.display, t.fill, .ui),
             pair("Display lettering", t.displayText, t.display), pair("Status text", t.text, t.statusFill),
             pair("Update text", t.text, t.statusUpdateFill), pair("Empty outline", t.text, t.fill, .ui),

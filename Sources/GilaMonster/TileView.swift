@@ -46,11 +46,16 @@ package struct TileView<Display: TileDisplay>: View {
 
     private enum Part: Int, CaseIterable {
         case title, value, display, button
-        var priority: Double { Double(Self.allCases.count - rawValue) }
+    }
+
+    package var accessibilityGroupLabel: String { title }
+
+    private func accessibilityPriority(_ part: Part) -> Double {
+        Double(Part.allCases.count - part.rawValue)
     }
 
     package var accessibilityReadingOrder: [String] {
-        Part.allCases.compactMap { part in
+        Part.allCases.sorted { accessibilityPriority($0) > accessibilityPriority($1) }.compactMap { part in
             switch part {
             case .title: title
             case .value: spokenValue
@@ -77,7 +82,7 @@ package struct TileView<Display: TileDisplay>: View {
                     heading
                 }
             }
-            .accessibilitySortPriority(Part.title.priority)
+            .accessibilitySortPriority(accessibilityPriority(.title))
 
             if value != nil || display != nil {
                 VStack(alignment: .leading, spacing: 12 * scale) {
@@ -96,7 +101,7 @@ package struct TileView<Display: TileDisplay>: View {
                         }
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel(spokenValue)
-                        .accessibilitySortPriority(Part.value.priority)
+                        .accessibilitySortPriority(accessibilityPriority(.value))
                     }
 
                     if let display {
@@ -105,7 +110,7 @@ package struct TileView<Display: TileDisplay>: View {
                         }
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel(display.summary)
-                        .accessibilitySortPriority(Part.display.priority)
+                        .accessibilitySortPriority(accessibilityPriority(.display))
                     }
                 }
                 .frame(maxHeight: .infinity, alignment: .topLeading)
@@ -123,9 +128,9 @@ package struct TileView<Display: TileDisplay>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(TileButtonStyle(fill: color(colors.buttonFill), text: color(colors.buttonText),
-                                         edge: color(colors.control), focus: color(colors.text)))
+                                         edge: color(colors.control), focus: color(colors.focusRing)))
             .accessibilityLabel(button)
-            .accessibilitySortPriority(Part.button.priority)
+            .accessibilitySortPriority(accessibilityPriority(.button))
         }
         .foregroundStyle(color(colors.text))
         .padding(22 * scale)
@@ -133,6 +138,7 @@ package struct TileView<Display: TileDisplay>: View {
         .background(color(colors.fill), in: shape)
         .overlay { shape.strokeBorder(color(colors.edge), lineWidth: 1).allowsHitTesting(false) }
         .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityGroupLabel)
     }
 
     private func color(_ swatch: Palette.Swatch) -> Color {
@@ -186,7 +192,12 @@ extension TileView where Display == NoTileDisplay {
 package struct TileButtonStyle: ButtonStyle {
     let fill, text, edge, focus: Color
 
-    package static func focusStroke(focused: Bool) -> CGFloat { focused ? 2 : 0 }
+    package static let minimumHeight: CGFloat = 44
+    package static let focusRingWidth: CGFloat = 2
+
+    package static func minimumHeight(textScale: CGFloat) -> CGFloat {
+        minimumHeight * textScale
+    }
 
     package func makeBody(configuration: Configuration) -> some View {
         StyledButton(configuration: configuration, style: self)
@@ -206,16 +217,15 @@ package struct TileButtonStyle: ButtonStyle {
                 .foregroundStyle(style.text)
                 .padding(.horizontal, 12 * scale)
                 .padding(.vertical, 6 * scale)
-                .frame(minHeight: 44 * scale)
+                .frame(minHeight: TileButtonStyle.minimumHeight(textScale: scale))
                 .background(style.fill, in: shape)
                 .overlay {
                     shape.strokeBorder(style.edge, style: StrokeStyle(lineWidth: 2, dash: enabled ? [] : [4, 3]))
                 }
                 .overlay {
-                    let width = TileButtonStyle.focusStroke(focused: focused)
-                    if width > 0 {
+                    if focused {
                         RoundedRectangle(cornerRadius: 10 * scale + 4)
-                            .strokeBorder(style.focus, lineWidth: width)
+                            .strokeBorder(style.focus, lineWidth: TileButtonStyle.focusRingWidth)
                             .padding(-4)
                     }
                 }
@@ -226,22 +236,37 @@ package struct TileButtonStyle: ButtonStyle {
     }
 }
 
+package struct TileGridColumns {
+    package let minimum: CGFloat
+    package let count: Int
+    package let width: CGFloat
+    fileprivate static let gap: CGFloat = 16
+
+    fileprivate static func minimumWidth(textScale: CGFloat) -> CGFloat { 280 * textScale }
+
+    package init(width: CGFloat, textScale: CGFloat) {
+        minimum = Self.minimumWidth(textScale: textScale)
+        let gap = Self.gap
+        count = max(1, min(3, Int((width + gap) / (minimum + gap))))
+        self.width = max(0, (width - gap * CGFloat(count - 1)) / CGFloat(count))
+    }
+}
+
 package struct TileGrid<Content: View>: View {
     let content: Content
 
     package init(@ViewBuilder content: () -> Content) { self.content = content() }
 
     package var body: some View {
-        Columns(minimum: 280 * Theme.textFactor) { content }
+        Columns(textScale: Theme.textFactor) { content }
     }
 
     private struct Columns: Layout {
-        let minimum: CGFloat
-        let gap: CGFloat = 16
+        let textScale: CGFloat
+        let gap = TileGridColumns.gap
 
         func rows(_ subviews: Subviews, width: CGFloat) -> (column: CGFloat, rows: [[Int]], heights: [CGFloat]) {
-            let cols = max(1, min(3, Int((width + gap) / (minimum + gap))))
-            let column = max(0, (width - gap * CGFloat(cols - 1)) / CGFloat(cols))
+            let column = TileGridColumns(width: width, textScale: textScale).width
             let rows = Overflow.flowRows(Array(repeating: Double(column), count: subviews.count),
                                          spacing: Double(gap), available: Double(width) + 0.001)
             let heights = rows.map { row in
@@ -251,7 +276,7 @@ package struct TileGrid<Content: View>: View {
         }
 
         func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-            let idealWidth = 3 * minimum + 2 * gap
+            let idealWidth = 3 * TileGridColumns.minimumWidth(textScale: textScale) + 2 * gap
             let requested = proposal.width ?? idealWidth
             let width = requested.isFinite ? requested : idealWidth
             let layout = rows(subviews, width: width)

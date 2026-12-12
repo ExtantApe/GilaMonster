@@ -18,7 +18,7 @@ private struct TileDisplayInk: DynamicProperty {
 
 private func spokenCount(_ count: Int) -> String {
     let formatter = NumberFormatter()
-    formatter.locale = Locale(identifier: "en_US")
+    formatter.locale = .current
     formatter.numberStyle = .spellOut
     return formatter.string(from: NSNumber(value: count)) ?? String(count)
 }
@@ -38,7 +38,8 @@ package struct SegmentBar: TileDisplay {
     }
 
     package var summary: String {
-        "\(initialCapital(spokenCount(count))) of \(spokenCount(total)) segments filled"
+        guard total > 0 else { return "No segments" }
+        return "\(initialCapital(spokenCount(count))) of \(spokenCount(total)) segments filled"
     }
 
     package var body: some View {
@@ -206,16 +207,24 @@ package struct SubTile: TileDisplay {
     }
 
     package var summary: String {
-        let spokenValue = value.map { text in
+        let spokenValue = value.map { value in
+            let text = value.hasPrefix("> ") ? String(value.dropFirst(2)) : value
             let parts = text.split(separator: " ", maxSplits: 1)
             guard let first = parts.first else { return text }
-            let digits = first.split(separator: ".", omittingEmptySubsequences: false)
-            guard let head = digits.first.flatMap({ Int($0) }), digits.count <= 2 else { return text }
-            var spoken = spokenCount(head)
-            if digits.count == 2 {
-                let tail = digits[1].compactMap(\.wholeNumberValue)
-                guard !tail.isEmpty, tail.count == digits[1].count else { return text }
-                spoken += " point " + tail.map(spokenCount).joined(separator: " ")
+            let percent = first.hasSuffix("%")
+            let token = percent ? first.dropLast() : first
+            let components = token.split(separator: ".", omittingEmptySubsequences: false)
+            guard let head = components.first.flatMap({ Int($0) }) else { return text }
+            let tail = components.dropFirst()
+            guard tail.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.wholeNumberValue != nil } }) else {
+                return text
+            }
+            var spoken = percent ? "\(token) percent" : spokenCount(head)
+            if !percent {
+                for component in tail {
+                    let words = component.compactMap(\.wholeNumberValue).map(spokenCount)
+                    spoken += " point " + words.joined(separator: " ")
+                }
             }
             if parts.count == 2 { spoken += " " + parts[1] }
             return spoken

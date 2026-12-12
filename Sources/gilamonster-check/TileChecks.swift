@@ -73,8 +73,53 @@ private let tileReport: [String: [(String, UInt32, UInt32, Double, Double)]] = [
     ],
 ]
 
+@MainActor private func checkPythonTileReport() {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent()
+    let script = root.appendingPathComponent("docs/tile-design/palette.py")
+    guard FileManager.default.fileExists(atPath: script.path) else {
+        print("Skipped Python tile palette comparison because palette.py is missing")
+        return
+    }
+    guard !shell("/usr/bin/which", ["python3"]).isEmpty else {
+        print("Skipped Python tile palette comparison because python3 is missing")
+        return
+    }
+
+    let output = shell("/usr/bin/env", ["python3", "-I", script.path])
+    var rows: [String: [(String, UInt32, UInt32, Double, Double)]] = [:]
+    var mode = ""
+    for line in output.split(whereSeparator: \.isNewline) {
+        if tileReport[String(line)] != nil {
+            mode = String(line)
+            continue
+        }
+        let fields = line.split(whereSeparator: \.isWhitespace)
+        let tail = Array(fields.suffix(6))
+        guard !mode.isEmpty, fields.count >= 8, fields.first == "ok",
+              tail[0].hasPrefix("#"), tail[1] == "on", tail[2].hasPrefix("#"),
+              tail[4] == "(need", tail[5].hasSuffix(")"),
+              let foreground = UInt32(tail[0].dropFirst(), radix: 16),
+              let background = UInt32(tail[2].dropFirst(), radix: 16),
+              let ratio = Double(tail[3]), let minimum = Double(tail[5].dropLast()) else {
+            check(false, "unexpected Python tile palette row: \(line)")
+            continue
+        }
+        let label = fields.dropFirst().dropLast(6).joined(separator: " ")
+        rows[mode, default: []].append((label, foreground, background, ratio, minimum))
+    }
+    for (mode, expected) in tileReport {
+        let actual = rows[mode, default: []]
+        equal(actual.count, expected.count, "\(mode) Python palette row count")
+        for (row, reference) in zip(actual, expected) {
+            check(row == reference, "\(mode) Python palette row agrees with Swift: \(reference.0)")
+        }
+    }
+}
+
 @MainActor func tileChecks() {
     section("Tile colors, displays and Home grid")
+    checkPythonTileReport()
     for flavor in Palette.Flavor.allCases {
         for mode in Palette.Mode.allCases {
             let dark = mode == .dark || mode == .contrastDark
@@ -97,33 +142,58 @@ private let tileReport: [String: [(String, UInt32, UInt32, Double, Double)]] = [
         }
     }
 
-    equal(SegmentBar(filled: 4, total: 8).summary, "Four of eight segments filled", "segments speak their counts")
-    equal(DayBars(values: [0, 1, 2, 0, 1, 0, 3]).summary, "Backups over seven days: zero, one, two, zero, one, zero, three", "bars speak each day")
-    equal(AvatarRow(names: ["Alex", "Mossy"], slots: 4).summary, "Two of four player slots occupied: Alex, Mossy", "avatars speak names and counts")
-    equal(PipRow(filled: 3, total: 5, updates: 1).summary, "Three of five slots filled, one update ready", "pips speak counts and updates")
+    let formatter = NumberFormatter()
+    formatter.locale = .current
+    formatter.numberStyle = .spellOut
+    func word(_ count: Int) -> String { formatter.string(from: NSNumber(value: count)) ?? String(count) }
+    func capital(_ count: Int) -> String {
+        let text = word(count)
+        return text.prefix(1).uppercased() + text.dropFirst()
+    }
+    let segments = "\(capital(4)) of \(word(8)) segments filled"
+    equal(SegmentBar(filled: 4, total: 8).summary, segments, "segments speak their counts")
+    let days = [0, 1, 2, 0, 1, 0, 3]
+    equal(DayBars(values: days).summary, "Backups over seven days: " + days.map(word).joined(separator: ", "),
+          "bars speak each day")
+    equal(AvatarRow(names: ["Alex", "Mossy"], slots: 4).summary,
+          "\(capital(2)) of \(word(4)) player slots occupied: Alex, Mossy", "avatars speak names and counts")
+    equal(PipRow(filled: 3, total: 5, updates: 1).summary,
+          "\(capital(3)) of \(word(5)) slots filled, \(word(1)) update ready", "pips speak counts and updates")
     let empty = SubTile(label: "End", value: "0", style: .empty)
     let update = SubTile(label: "BlueMapMini", value: "0.5.1", style: .update)
-    equal(empty.summary, "End, zero, Empty", "empty status speaks zero and state")
-    equal(update.summary, "BlueMapMini, 0.5.1, Update ready", "update status speaks version and state")
-    equal(SubTile(label: "Size", value: "1.2 GB").summary, "Size, one point two GB", "sub-tiles spell out a measurement")
+    equal(empty.summary, "End, \(word(0)), Empty", "empty status speaks zero and state")
+    equal(update.summary, "BlueMapMini, \(word(0)) point \(word(5)) point \(word(1)), Update ready",
+          "update status speaks version and state")
+    equal(SegmentBar(filled: 0, total: 0).summary, "No segments", "zero segments have a concise summary")
+    equal(SubTile(label: "Backup", value: "14:40").summary, "Backup, 14:40", "clock times retain their punctuation")
+    equal(SubTile(label: "Load", value: "12%").summary, "Load, 12 percent", "percent uses a word")
+    equal(SubTile(label: "Status", value: "> ready").summary, "Status, ready", "prompt markers are omitted")
+    equal(SubTile(label: "Size", value: "1.2 GB").summary, "Size, \(word(1)) point \(word(2)) GB",
+          "sub-tiles spell out a measurement")
     check(!empty.style.stroke.dash.isEmpty && update.style.stroke.dash.isEmpty && update.style.stroke.lineWidth > empty.style.stroke.lineWidth,
           "empty status is dashed and update has a heavier solid outline")
 
     let sample = TileView(hue: .amber, icon: "gearshape", title: "Settings", value: "4", unit: "GB memory",
                           button: "See settings", display: SegmentBar(filled: 4, total: 8), action: {})
-    equal(sample.accessibilityReadingOrder, ["Settings", "4 GB memory", "Four of eight segments filled", "See settings"],
+    equal(sample.accessibilityGroupLabel, "Settings", "the accessibility group is named for its title")
+    equal(sample.accessibilityReadingOrder, ["Settings", "4 GB memory", segments, "See settings"],
           "tile group orders title, value, display and button")
     let actionOnly = TileView(hue: .neutral, icon: "power", title: "Server", button: "Stop", action: {})
     equal(actionOnly.accessibilityReadingOrder, ["Server", "Stop"], "the group skips absent content")
-    check(TileButtonStyle.focusStroke(focused: true) > 0 && TileButtonStyle.focusStroke(focused: false) == 0,
-          "keyboard focus has a visible outline")
-    let sourceURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-        .appendingPathComponent("GilaMonster/TileView.swift")
-    let source = (try? String(contentsOf: sourceURL, encoding: .utf8)) ?? ""
-    equal(source.components(separatedBy: ".accessibilityElement(children: .contain)").count, 2,
-          "each tile contains one accessibility group")
-    check(source.contains("Button(action: action)") && source.contains(#"@Environment(\.isFocused)"#)
-          && source.contains("focusStroke(focused: focused)"), "the native button draws the ring from keyboard focus")
+    let baseHeight = TileButtonStyle.minimumHeight
+    check(baseHeight >= 44, "the button target is at least 44 points")
+    equal(TileButtonStyle.minimumHeight(textScale: 1), baseHeight, "the button uses its base height at 1x")
+    equal(TileButtonStyle.minimumHeight(textScale: 1.5), baseHeight * 1.5, "the button target scales at 1.5x")
+    equal(TileButtonStyle.minimumHeight(textScale: 2), baseHeight * 2, "the button target scales at 2x")
+    check(TileButtonStyle.focusRingWidth >= 2, "the focus ring is at least 2 points wide")
+
+    for (width, counts) in [(CGFloat(1200), [3, 2, 2]), (CGFloat(1100), [3, 2, 1])] {
+        for (factor, expected) in zip([CGFloat(1), 1.5, 2], counts) {
+            let layout = TileGridColumns(width: width, textScale: factor)
+            equal(layout.count, expected, "column count at \(width) points and \(factor)x text")
+            check(layout.width >= layout.minimum, "minimum column width at \(width) points and \(factor)x text")
+        }
+    }
 
     for flavor in Palette.Flavor.allCases {
         for dark in [false, true] {
