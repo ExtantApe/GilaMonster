@@ -25,7 +25,7 @@ public enum PixelType {
     public static let departureName = "DepartureMono-Regular"
     public static let pixelifyName = "PixelifySans-Regular"
 
-    public enum Weight: Sendable { case regular, medium, semibold, bold }
+    public enum Weight: Sendable { case regular, medium, semibold, bold, heavy }
     public enum Face: Equatable, Sendable {
         case system
         /// The system's fixed-width face, for logs, commands and ids.
@@ -35,6 +35,8 @@ public enum PixelType {
         case pixelify
         /// Lilita One, the display face from before the pixel type. Only drawn with the setting off.
         case lilita
+        case lexend
+        case atkinson
     }
 
     /// What the text is for.
@@ -57,6 +59,15 @@ public enum PixelType {
         case body
         /// Logs, commands and ids.
         case mono
+
+        public var brandFace: Face? {
+            switch self {
+            case .screenTitle, .title: .lilita
+            case .heading, .label, .body: .lexend
+            case .number: .atkinson
+            default: nil
+            }
+        }
     }
 
     /// What the Mac and the setting say right now.
@@ -165,6 +176,16 @@ public enum PixelType {
     }
 
     // MARK: The setting
+
+    /// Pairing D is opt-in. When Pixel font is on, the existing type rules still apply.
+    public static func resolveBrand(_ role: Role, _ conditions: Conditions, loaded: Bool) -> Resolved {
+        var resolved = resolve(role, conditions)
+        guard !conditions.on, loaded, let face = role.brandFace else { return resolved }
+        resolved.face = face
+        if face == .lilita { resolved.weight = .regular }
+        if conditions.boldText { resolved.weight = resolved.weight == .bold ? .heavy : .bold }
+        return resolved
+    }
 
     /// What the setting starts as: on, unless text is larger than the default, Bold Text is on, or every screen is 1x.
     public static func firstLaunchDefault(bodySize: Double, boldText: Bool, screenScales: [Double]) -> Bool {

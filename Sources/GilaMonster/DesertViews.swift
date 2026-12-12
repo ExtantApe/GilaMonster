@@ -14,13 +14,19 @@ import SwiftUI
 /// A face that can't be loaded is simply not used: its text is drawn in the system font.
 enum BrandFonts {
     static let lilita = "LilitaOne"
+    static let lexend = "Lexend-Regular"
+    static let atkinson = "AtkinsonHyperlegibleNext-Regular"
     nonisolated(unsafe) private(set) static var lilitaLoaded = false
+    nonisolated(unsafe) private(set) static var lexendLoaded = false
+    nonisolated(unsafe) private(set) static var atkinsonLoaded = false
     nonisolated(unsafe) private(set) static var departureLoaded = false
     nonisolated(unsafe) private(set) static var pixelifyLoaded = false
 
     /// Once at launch.
     static func register() {
         if !lilitaLoaded { lilitaLoaded = load("LilitaOne-Regular.ttf", folder: "lilitaone", name: lilita) }
+        if !lexendLoaded { lexendLoaded = load("Lexend-Variable.ttf", folder: "lexend", name: lexend) }
+        if !atkinsonLoaded { atkinsonLoaded = load("AtkinsonHyperlegibleNext-Variable.ttf", folder: "atkinson", name: atkinson) }
         if !departureLoaded { departureLoaded = load("DepartureMono-Regular.otf", folder: "departuremono", name: PixelType.departureName) }
         if !pixelifyLoaded { pixelifyLoaded = load("PixelifySans[wght].ttf", folder: "pixelifysans", name: PixelType.pixelifyName) }
     }

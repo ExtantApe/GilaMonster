@@ -90,6 +90,14 @@ cp brand/MenuBarTemplate.png brand/MenuBarTemplate@2x.png "$app/Contents/Resourc
 mkdir -p "$app/Contents/Resources/Fonts"
 cp brand/fonts/lilitaone/LilitaOne-Regular.ttf "$app/Contents/Resources/Fonts/"
 cp brand/fonts/lilitaone/OFL.txt "$app/Contents/Resources/Fonts/LilitaOne-OFL.txt"
+cp brand/fonts/lexend/Lexend-Variable.ttf "$app/Contents/Resources/Fonts/"
+cp brand/fonts/lexend/Lexend-OFL.txt "$app/Contents/Resources/Fonts/"
+cp brand/fonts/atkinson/AtkinsonHyperlegibleNext-Variable.ttf "$app/Contents/Resources/Fonts/"
+cp brand/fonts/atkinson/AtkinsonHyperlegibleNext-OFL.txt "$app/Contents/Resources/Fonts/"
+mkdir -p "$app/Contents/Resources/Wordmark"
+cp brand/wordmark/gilamonster-pixel-a-currentcolor.svg \
+   brand/wordmark/gilamonster-pixel-a-ink.svg \
+   brand/wordmark/gilamonster-pixel-a-cream.svg "$app/Contents/Resources/Wordmark/"
 # The pixel faces (K820): Departure Mono and Pixelify Sans, both SIL OFL 1.1, each with its licence.
 cp brand/fonts/departuremono/DepartureMono-Regular.otf "$app/Contents/Resources/Fonts/"
 cp brand/fonts/departuremono/OFL.txt "$app/Contents/Resources/Fonts/DepartureMono-OFL.txt"
