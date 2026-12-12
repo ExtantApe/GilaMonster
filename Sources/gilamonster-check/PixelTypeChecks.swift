@@ -6,6 +6,7 @@ import Foundation
 /// Pixel type (K820): the size snap, Bold Text, the setting's first-launch default, the off state, the glyphs each
 /// face has, font files that don't load, what the app bundles, and that controls grow with the text.
 @MainActor func pixelTypeChecks() {
+    brandChecks()
     let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let app = repo.appendingPathComponent("Sources/GilaMonster")
     func source(_ name: String) -> String { (try? String(contentsOf: app.appendingPathComponent(name), encoding: .utf8)) ?? "" }

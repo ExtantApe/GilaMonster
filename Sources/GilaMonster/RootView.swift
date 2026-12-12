@@ -113,7 +113,7 @@ struct WelcomeView: View {
     var body: some View {
         VStack(spacing: 14) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 96, height: 96).accessibilityHidden(true)
-            Text("GilaMonster").type(.title(26, .largeTitle)).foregroundStyle(Theme.ink)
+            WelcomeWordmark(color: Theme.ink)
             Text("A lean home for your Minecraft server.").foregroundStyle(Theme.muted)
             Button("Add a Server") { model.showAddServer = true }.buttonStyle(.themedPrimary)
         }
@@ -121,6 +121,47 @@ struct WelcomeView: View {
         // With no server there's no banner row, and a Keychain wait still has to show.
         .safeAreaInset(edge: .top, spacing: 0) { KeychainBanner().padding(.horizontal, 20).padding(.top, 12) }
         .background(Theme.background)
+    }
+}
+
+private struct WelcomeWordmark: View {
+    var color: Color?
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let name = Text(verbatim: BrandWordmark.name)
+        let height = CGFloat(BrandWordmark.height(for: 16 * Double(Theme.textFactor)))
+        Group {
+            if let art = artwork {
+                Canvas { context, size in
+                    let scale = size.height / CGFloat(BrandWordmark.rows)
+                    var path = Path()
+                    for rect in art.rects {
+                        path.addRect(rect.applying(CGAffineTransform(scaleX: scale, y: scale)))
+                    }
+                    let fill = art.ink.map { Theme.art($0) } ?? color ?? Theme.ink
+                    context.fill(path, with: .color(fill), style: FillStyle(antialiased: false))
+                }
+                .frame(width: height * CGFloat(BrandWordmark.width / BrandWordmark.rows), height: height)
+            } else {
+                Text(verbatim: BrandWordmark.name).type(.wordmarkTitle)
+            }
+        }
+        .foregroundStyle(color ?? Theme.ink)
+        .frame(minHeight: height)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(name)
+    }
+
+    private var artwork: BrandWordmark? {
+        let file = BrandWordmark.file(suppliedColor: color != nil, dark: colorScheme == .dark)
+        var candidates: [URL] = []
+        if let resources = Bundle.main.resourceURL { candidates.append(resources.appendingPathComponent("Wordmark/\(file)")) }
+        #if DEBUG
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        candidates.append(repo.appendingPathComponent("brand/wordmark/\(file)"))
+        #endif
+        return BrandWordmark.load(candidates)
     }
 }
 

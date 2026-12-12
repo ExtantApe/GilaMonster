@@ -158,6 +158,19 @@ struct TypeToken {
     /// Logs, commands and ids.
     static var mono: TypeToken { make(.mono, .body) }
 
+    // Pairing D tokens are opt-in. When Pixel font is on, they behave exactly like their existing counterparts.
+    static func brandTitle(_ points: CGFloat, _ style: Font.TextStyle) -> TypeToken {
+        brand(points >= 22 ? .screenTitle(Double(points)) : .title(Double(points)), style)
+    }
+    static var brandHeading: TypeToken { brand(.heading, .headline) }
+    static var brandBody: TypeToken { brand(.body, .body) }
+    static func brandLabel(_ weight: Font.Weight = .regular) -> TypeToken { brand(.label(core(weight)), .body) }
+    static var brandButton: TypeToken { brandLabel(.semibold) }
+    static var brandNumber: TypeToken { brand(.number, .body) }
+
+    /// The wordmark's text artwork uses Lilita One even when Pixel font is on.
+    static var wordmarkTitle: TypeToken { brand(.screenTitle(26), .largeTitle, wordmark: true) }
+
     /// The system's own sizes at the default Text Size.
     static func systemSize(_ style: Font.TextStyle) -> CGFloat {
         switch style {
@@ -187,6 +200,7 @@ struct TypeToken {
         case .medium: .medium
         case .semibold: .semibold
         case .bold: .bold
+        case .heavy: .heavy
         }
     }
 
@@ -196,9 +210,23 @@ struct TypeToken {
         return TypeToken(resolved: resolved, font: font(resolved, style: style, atDefault: abs(conditions.factor - 1) < 0.0001))
     }
 
+    private static func brand(_ role: PixelType.Role, _ style: Font.TextStyle, wordmark: Bool = false) -> TypeToken {
+        var conditions = TypeState.shared.conditions
+        if wordmark { conditions.on = false }
+        let loaded = switch role.brandFace {
+        case .lilita: BrandFonts.lilitaLoaded
+        case .lexend: BrandFonts.lexendLoaded
+        case .atkinson: BrandFonts.atkinsonLoaded
+        default: false
+        }
+        let resolved = PixelType.resolveBrand(role, conditions, loaded: loaded)
+        return TypeToken(resolved: resolved, font: font(resolved, style: style,
+            atDefault: abs(conditions.factor - 1) < 0.0001, brand: true))
+    }
+
     /// The one place a face becomes a font. Every pixel face falls back to the system font if it can't be made, and
     /// carries the system font as its fallback for any character it lacks, so text is never lost.
-    private static func font(_ resolved: PixelType.Resolved, style: Font.TextStyle?, atDefault: Bool) -> Font {
+    private static func font(_ resolved: PixelType.Resolved, style: Font.TextStyle?, atDefault: Bool, brand: Bool = false) -> Font {
         let size = CGFloat(resolved.size)
         func system(design: Font.Design = .default) -> Font {
             // At the default size this is the system's own text style, exactly as before the pixel type.
@@ -209,7 +237,21 @@ struct TypeToken {
         switch resolved.face {
         case .system: return system()
         case .systemMono: return system(design: .monospaced)
-        case .lilita: return Theme.display(size)
+        case .lilita:
+            guard brand else { return Theme.display(size) }
+            guard let face = BrandFonts.pixel(BrandFonts.lilita, size: size, weight: nil) else { return system() }
+            return resolved.weight == .bold ? face.bold() : face
+        case .lexend, .atkinson:
+            let name = resolved.face == .lexend ? BrandFonts.lexend : BrandFonts.atkinson
+            let variation: Int = switch resolved.weight {
+            case .regular: 400
+            case .medium: 500
+            case .semibold: 600
+            case .bold: 700
+            case .heavy: 800
+            }
+            guard let face = BrandFonts.pixel(name, size: size, weight: variation) else { return system() }
+            return resolved.tabularDigits ? face.monospacedDigit() : face
         case .departure: return BrandFonts.pixel(PixelType.departureName, size: size, weight: nil) ?? system()
         case .pixelify: return BrandFonts.pixel(PixelType.pixelifyName, size: size, weight: 700) ?? system()
         }
@@ -328,7 +370,7 @@ extension BrandFonts {
         if let known = made[key] { return Font(known as CTFont) }
         guard FontFiles.isAvailable(name), let base = NSFont(name: name, size: size) else { return nil }
         var attributes: [NSFontDescriptor.AttributeName: Any] = [.cascadeList: [NSFont.systemFont(ofSize: size).fontDescriptor]]
-        // Pixelify Sans is a variable font: 700 is a real weight on its 'wght' axis.
+        // The variable faces take a real weight on their 'wght' axis.
         if let weight { attributes[.variation] = [0x7767_6874: weight] }
         let font = NSFont(descriptor: base.fontDescriptor.addingAttributes(attributes), size: size) ?? base
         made[key] = font
