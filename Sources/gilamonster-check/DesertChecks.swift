@@ -116,7 +116,11 @@ import GilaMonsterCore
     let overview = source("OverviewPage.swift")
     check(overview.contains(".type(.display(28))") && overview.contains("GlyphView(glyph: server.state.glyph, size: 22)"), "the sentence is the screen's title beside the glyph (Pixelify Sans, or the display face with pixel type off)")
     check(overview.contains("server.start()") && overview.contains("server.stop(by: .button(\"Overview\"))") && overview.contains("server.restart(by: .button(\"Overview\"))"), "Start, Stop and Restart are still on Overview")
-    check(overview.contains("ConnectCheckRow") && overview.contains("Copy Network Address") && overview.contains("Back Up Now") && overview.contains("ConnectionsCard"), "every action the old cards had is still there")
+    check(overview.contains("ConnectCheckRow(server: server)") && overview.contains("Copy Network Address")
+          && overview.contains("ConnectionsCard") && overview.contains("Button(\"Open Software\")"),
+          "Home keeps the connection and software actions")
+    check(overview.contains("case .backups: model.page = .backups") && source("BackupsPage.swift").contains("Button(\"Back Up Now\")"),
+          "Home's Backups tile leads to Back Up Now")
 
     section("Players: the roster")
     func p(_ name: String, _ seen: TimeInterval?) -> PlayerInfo { PlayerInfo(uuid: UUID().uuidString, name: name, lastSeen: seen.map { now.addingTimeInterval($0) }, playTicks: nil) }

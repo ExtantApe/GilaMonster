@@ -88,9 +88,12 @@ func writeMadeUpBackup(in folder: URL, madeAt date: Date, serverName: String, tr
           "a record with no folder is never guessed a place")
 
     section("Backup ages: the pages use those words (K823)")
-    let overview = source("OverviewPage.swift"), backups = source("BackupsPage.swift")
-    check(overview.contains("Fact(label: BackupSeen.latestLabel") && !overview.contains("Fact(label: \"Latest\""), "the Overview's Backups card labels its age as GilaMonster's latest")
-    check(overview.contains("Hint(BackupSeen.cardNote)"), "and says other tools' backups aren't counted")
+    let backups = source("BackupsPage.swift")
+    var snapshot = HomeTileSnapshot(state: .stopped, heapMB: 4096, macMemoryMB: 0, port: 25565, software: profile.software.label)
+    snapshot.backups = listed.map { ($0.date, $0.size) }
+    let home = homeTiles(snapshot, now: now).first { $0.destination == .backups }
+    check(home?.rows.contains { $0.label == BackupSeen.latestLabel && $0.value != nil } == true, "Home labels its latest backup as GilaMonster's")
+    check(home?.rows.contains { $0.label == BackupSeen.cardNote } == true, "Home says other tools' backups aren't counted")
     check(backups.contains("Hint(BackupSeen.listNote)"), "the Backups page says the same under its list")
     check(backups.contains("BackupSeen.storageLine(newest: newest[folders[index]]") && backups.contains("DriveCheck.isConnected"), "each storage row shows its own newest backup, only for a connected drive")
     equal(BackupSeen.latestLabel, "GilaMonster's latest", "the card's label")
