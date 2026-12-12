@@ -1,5 +1,4 @@
-// Tile colors from docs/tile-design/palette.py. Increase Contrast uses the same approved
-// tile artwork and AA minimums. The existing app palette keeps its separate AAA audit.
+// Tile colors from docs/tile-design/palette.py.
 extension Palette {
     public enum TileHue: CaseIterable, Sendable { case teal, amber, orange, neutral }
 
@@ -64,6 +63,23 @@ extension Palette {
 
     public static func tile(_ hue: TileHue) -> TileColors { tileColors[hue]! }
 
+    public static func tileEdgeWidth(increased: Bool) -> Double { increased ? 2 : 1 }
+    public static func tileButtonEdgeWidth(increased: Bool) -> Double { increased ? 3 : 2 }
+
+    public static func tile(_ hue: TileHue, increased: Bool) -> TileColors {
+        guard increased else { return tile(hue) }
+        return increasedTileColors
+    }
+
+    private static let increasedTileColors: TileColors = {
+        let ink = Swatch(tileOnWhite.light, tileWhite.dark)
+        return TileColors(
+            fill: tileSurface, text: ink, muted: ink, edge: ink, control: ink,
+            chipFill: ink, chipGlyph: tileSurface, display: ink, displayText: tileSurface,
+            statusFill: tileSurface, statusUpdateFill: tileSurface, statusBorder: ink,
+            buttonFill: tileSurface, buttonText: ink)
+    }()
+
     public struct TileContrast {
         public let label: String
         public let foreground, background: UInt32
@@ -107,11 +123,11 @@ extension Palette {
     }
 
     public static func tileChecks(_ hue: TileHue, _ mode: Mode, _ flavor: Flavor) -> [TileContrast] {
-        let t = tile(hue)
+        let t = tile(hue, increased: mode.isContrast)
         func pair(_ label: String, _ fg: Swatch, _ bg: Swatch, _ use: Use = .text) -> TileContrast {
             tilePair(label, fg, bg, use, mode, flavor)
         }
-        return [
+        var pairs = [
             pair("Title", t.text, t.fill), pair("Value", t.text, t.fill),
             pair("Muted text", t.muted, t.fill), pair("Button label", t.buttonText, t.buttonFill),
             pair("Button outline", t.control, t.fill, .ui), pair("Focus ring", t.focusRing, t.fill, .ui),
@@ -120,5 +136,14 @@ extension Palette {
             pair("Update text", t.text, t.statusUpdateFill), pair("Empty outline", t.text, t.fill, .ui),
             pair("Update outline", t.text, t.statusUpdateFill, .ui),
         ]
+        if mode.isContrast {
+            pairs += [
+                pair("Tile edge on tile", t.edge, t.fill, .ui),
+                pair("Tile edge on page", t.edge, background, .ui),
+                pair("Button outline on button", t.control, t.buttonFill, .ui),
+                pair("Status border", t.statusBorder, t.statusFill, .ui),
+            ]
+        }
+        return pairs
     }
 }

@@ -9,6 +9,7 @@ struct SheriffApproval: View {
     let profiles: [SheriffProfile]
     /// Called after Sheriff confirms a change.
     var done: (String) -> Void = { _ in }
+    @Environment(\.tileContentColors) private var tile
     @State private var current: SheriffPlayer?
     @State private var reading = true
     @State private var chosen = Set<String>()
@@ -41,14 +42,22 @@ struct SheriffApproval: View {
                 if let problem { Callout(tone: .danger, title: problem) }
                 if let result { Callout(tone: .good, title: result) }
                 HStack {
-                    Button(working ? "Working…" : buttonTitle, action: apply)
-                        .buttonStyle(.themedPrimary)
+                    approvalButton
                         .disabled(working || current == nil || nothingToDo || questions.contains { !answered.contains($0.id) })
                     Hint("Goes through Sheriff, with its own checks, and is logged in Sheriff's change log.")
                 }
             }
         }
         .task(id: uuid) { await read() }
+    }
+
+    @ViewBuilder private var approvalButton: some View {
+        let title = working ? "Working…" : buttonTitle
+        if let tile {
+            Button(title, action: apply).buttonStyle(tile.buttonStyle)
+        } else {
+            Button(title, action: apply).buttonStyle(.themedPrimary)
+        }
     }
 
     private var buttonTitle: String {
@@ -107,6 +116,7 @@ struct ProfileChoiceCard: View {
     let empty: String
     var showDetail = false
     var changed: () -> Void = {}
+    @Environment(\.tileContentColors) private var tile
     @State private var expanded = false
 
     static func detail(_ p: SheriffProfile) -> String {
@@ -121,7 +131,7 @@ struct ProfileChoiceCard: View {
         let cut = Overflow.slice(profiles, limit: Overflow.Limit.profiles, expanded: expanded)
         let hiddenTicked = profiles.dropFirst(cut.shown.count).filter { chosen.contains($0.id) }.count
         VStack(alignment: .leading, spacing: 6) {
-            HeadingText(profiles.isEmpty ? "Profiles" : "Profiles (\(profiles.count))").foregroundStyle(Theme.ink)
+            HeadingText(profiles.isEmpty ? "Profiles" : "Profiles (\(profiles.count))").foregroundStyle(tile?.text(.text) ?? Theme.ink)
                 .accessibilityAddTraits(.isHeader)
             if profiles.isEmpty { Hint(empty) }
             ForEach(cut.shown) { profile in
@@ -130,7 +140,7 @@ struct ProfileChoiceCard: View {
                         if on { chosen.insert(profile.id) } else { chosen.remove(profile.id) }
                         changed()
                     }))
-                    .toggleStyle(.checkbox)
+                    .toggleStyle(TileAwareCheckboxStyle())
                     .accessibilityHint(Self.detail(profile))
                     if showDetail { Hint(Self.detail(profile)).padding(.leading, 20) }
                 }
@@ -140,7 +150,7 @@ struct ProfileChoiceCard: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
+        .background(tile?.fill(.text) ?? Theme.raised, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
         .accessibilityElement(children: .contain)
     }
 }
@@ -150,6 +160,7 @@ struct QuestionsCard: View {
     let questions: [ConfirmQuestion]
     @Binding var answered: Set<String>
     let intro: String
+    @Environment(\.tileContentColors) private var tile
     @State private var expanded = false
 
     var body: some View {
@@ -157,20 +168,20 @@ struct QuestionsCard: View {
             let cut = Overflow.slice(questions, limit: Overflow.Limit.profiles, expanded: expanded)
             VStack(alignment: .leading, spacing: 6) {
                 Label { HeadingText("Sheriff asks first (\(questions.count))") } icon: { Image(systemName: Tone.warning.icon) }
-                    .foregroundStyle(Theme.ink).accessibilityAddTraits(.isHeader)
+                    .foregroundStyle(tile?.text(.text) ?? Theme.ink).accessibilityAddTraits(.isHeader)
                 Hint(intro)
                 ForEach(cut.shown, id: \.id) { q in
                     Toggle(q.question, isOn: Binding(get: { answered.contains(q.id) }, set: { on in
                         if on { answered.insert(q.id) } else { answered.remove(q.id) }
                     }))
-                    .toggleStyle(.checkbox)
+                    .toggleStyle(TileAwareCheckboxStyle())
                 }
                 ShowMoreButton(hidden: cut.hidden, expanded: $expanded)
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Tone.warning.wash, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
-            .overlay { RoundedRectangle(cornerRadius: Theme.cardRadius).strokeBorder(Tone.warning.color, lineWidth: 1) }
+            .background(tile?.fill(.text) ?? Tone.warning.wash, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
+            .overlay { RoundedRectangle(cornerRadius: Theme.cardRadius).strokeBorder(tile?.text(.text) ?? Tone.warning.color, lineWidth: 1) }
             .accessibilityElement(children: .contain)
         }
     }

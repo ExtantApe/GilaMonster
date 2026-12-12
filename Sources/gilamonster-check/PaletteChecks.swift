@@ -5,7 +5,12 @@ import GilaMonsterCore
 /// This is what keeps the palette honest: change a color in Palette and CI fails if any pair drops below its minimum.
 @MainActor func paletteChecks() {
     homeTileChecks()
-    if CommandLine.arguments.contains("--look") { tileChecks() }
+    playersTileChecks()
+    increasedTileContrastChecks()
+    if CommandLine.arguments.contains("--look") {
+        tileChecks()
+        playersTileReflowChecks()
+    }
     section("Colors: WCAG contrast, every pair, every appearance, every color vision")
     // The formula itself, against WCAG's own fixed points.
     check(abs(Palette.contrast(0x000000, 0xFFFFFF) - 21) < 0.01, "black on white is 21:1")
