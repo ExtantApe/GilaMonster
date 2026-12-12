@@ -234,7 +234,9 @@ struct ServerWindow: View {
             Spine(model: model, server: server, renaming: $renaming)
             VStack(spacing: 0) {
                 Trail(model: model, server: server)
-                banners.snapshotProbe { SnapshotProbe.banners = $0 }
+                if model.visiblePage != .backups {
+                    banners.snapshotProbe { SnapshotProbe.banners = $0 }
+                }
                 pageView
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 ActivityBar(server: server)
@@ -276,7 +278,9 @@ struct ServerWindow: View {
         Binding(get: { !server.blockers.isEmpty }, set: { if !$0 { server.blockers = [] } })
     }
 
-    @ViewBuilder private var banners: some View {
+    private var banners: some View { windowBanners(inBackups: false) }
+
+    @ViewBuilder private func windowBanners(inBackups: Bool) -> some View {
         VStack(spacing: 8) {
             KeychainBanner()
             if let warning = server.diskWarning { Callout(tone: .warning, title: warning) }
@@ -335,8 +339,8 @@ struct ServerWindow: View {
                 }
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, server.notice == nil && model.appUpdate == nil && !isExternal && server.diskWarning == nil && server.trialPhase == nil && server.stopWait == nil && server.copyWait == nil && !KeychainBanner.isShown ? 0 : 12)
+        .padding(.horizontal, inBackups ? 0 : 20)
+        .padding(.top, inBackups || (server.notice == nil && model.appUpdate == nil && !isExternal && server.diskWarning == nil && server.trialPhase == nil && server.stopWait == nil && server.copyWait == nil && !KeychainBanner.isShown) ? 0 : 12)
     }
 
     private var stopOutsideShown: Binding<Bool> {
@@ -364,7 +368,10 @@ struct ServerWindow: View {
         case .lab: LabPage(model: model, server: server)
         case .configs: ConfigsPage(model: model, server: server)
         case .launch: LaunchPage(server: server)
-        case .backups: BackupsPage(server: server)
+        case .backups:
+            BackupsPage(server: server) {
+                windowBanners(inBackups: true).snapshotProbe { SnapshotProbe.banners = $0 }
+            }
         case .changes: ChangesPage(server: server)
         }
     }
