@@ -6,10 +6,12 @@ import GilaMonsterCore
 @MainActor func paletteChecks() {
     homeTileChecks()
     playersTileChecks()
+    backupsTileChecks()
     increasedTileContrastChecks()
     if CommandLine.arguments.contains("--look") {
         tileChecks()
         playersTileReflowChecks()
+        backupsTileReflowChecks()
     }
     section("Colors: WCAG contrast, every pair, every appearance, every color vision")
     // The formula itself, against WCAG's own fixed points.
