@@ -166,6 +166,58 @@ package struct TileView<Display: TileDisplay>: View {
     }
 }
 
+package enum TileContentRole {
+    case text, muted, control
+
+    package func pair(in colors: Palette.TileColors) -> (text: Palette.Swatch, fill: Palette.Swatch) {
+        switch self {
+        case .text: (colors.text, colors.fill)
+        case .muted: (colors.muted, colors.fill)
+        case .control: (colors.buttonText, colors.buttonFill)
+        }
+    }
+}
+
+struct TileContentColors {
+    let tokens: Palette.TileColors
+    let scheme: ColorScheme
+    let contrast: ColorSchemeContrast
+
+    func color(_ swatch: Palette.Swatch) -> Color {
+        Theme.tileColor(swatch, scheme: scheme, contrast: contrast)
+    }
+
+    func text(_ role: TileContentRole) -> Color { color(role.pair(in: tokens).text) }
+    func fill(_ role: TileContentRole) -> Color { color(role.pair(in: tokens).fill) }
+
+    var buttonStyle: TileButtonStyle {
+        TileButtonStyle(fill: fill(.control), text: text(.control),
+                        edge: color(tokens.control), focus: color(tokens.focusRing))
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var tileContentColors: TileContentColors? = nil
+}
+
+struct TileAwareDisclosure: View {
+    let title: String
+    let icon: String
+    let action: () -> Void
+    @Environment(\.tileContentColors) private var tile
+
+    var body: some View {
+        if let tile {
+            Button(action: action) {
+                Label(title, systemImage: icon).fixedSize(horizontal: false, vertical: true)
+            }
+            .buttonStyle(tile.buttonStyle)
+        } else {
+            Button(title, action: action).buttonStyle(.disclosureLink(icon)).type(.body)
+        }
+    }
+}
+
 struct TileSurface<Content: View>: View {
     let hue: Palette.TileHue
     let icon, title: String
@@ -196,6 +248,7 @@ struct TileSurface<Content: View>: View {
             content
         }
         .environment(\.tileDisplayColors, colors)
+        .environment(\.tileContentColors, TileContentColors(tokens: colors, scheme: scheme, contrast: contrast))
         .foregroundStyle(color(colors.text))
         .padding(22 * scale)
         .frame(maxWidth: .infinity, alignment: .leading)

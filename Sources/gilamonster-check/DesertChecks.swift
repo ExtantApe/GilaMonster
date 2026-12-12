@@ -130,6 +130,11 @@ import GilaMonsterCore
     let players = source("DeepViews.swift")
     check(players.contains("Text(\"× \\(item.count)\")"), "inventory slots show their count in text")
 
+    let allowlist = source("AllowlistPage.swift")
+    check(allowlist.contains(".confirmationDialog(\"Take ") && allowlist.contains("presenting: removing"), "Remove presents a named confirmation")
+    check(allowlist.contains("Button(\"Remove player\", role: .destructive) { remove(entry) }")
+          && allowlist.contains("confirmed: removing == entry"), "the destructive action uses the pending confirmation")
+
     section("Allow prompt: restyled only, behavior byte for byte")
     let prompts = source("SessionPrompts.swift")
     // SessionAskList with its font choices taken out must be exactly the text it was before K786 (fingerprint taken

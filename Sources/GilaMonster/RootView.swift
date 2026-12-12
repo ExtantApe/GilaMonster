@@ -356,7 +356,7 @@ struct ServerWindow: View {
         case .overview: OverviewPage(model: model, server: server, renaming: $renaming)
         case .console: ConsolePage(server: server)
         case .history: HistoryPage(server: server)
-        case .players, .allowlist: PlayersPage(server: server)
+        case .players, .allowlist: PlayersPage(server: server, title: model.visiblePage.title)
         case .worlds: WorldsPage(model: model, server: server)
         case .cleanup: CleanupPage(server: server)
         case .plugins: PluginsPage(model: model, server: server)

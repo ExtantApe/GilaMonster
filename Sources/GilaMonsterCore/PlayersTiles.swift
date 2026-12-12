@@ -64,6 +64,26 @@ package func playersTiles(_ snapshot: PlayersTileSnapshot) -> PlayersTiles {
                         alreadyAllowed: duplicate, invalidName: !typed.isEmpty && !valid)
 }
 
+package enum PlayerTileActions {
+    package static func removeEnabled(_ state: ServerState) -> Bool {
+        !state.isLive || state == .running
+    }
+
+    package static func canRemove(_ state: ServerState, confirmed: Bool) -> Bool {
+        confirmed && removeEnabled(state)
+    }
+
+    package static func lookupTitle(looking: Bool) -> String {
+        looking ? "Looking up player…" : "Look up player"
+    }
+
+    package static func addTitle(name: String, working: Bool, warnings: [String]) -> String {
+        if working { return "Adding player" }
+        if warnings.isEmpty { return "Add player \(name)" }
+        return "Add anyway \(name). \(warnings.joined(separator: " "))"
+    }
+}
+
 extension ServerController {
     package func playerSecondsOnline(at now: Date) -> [String: TimeInterval] {
         guard state == .running, let startedAt else { return [:] }

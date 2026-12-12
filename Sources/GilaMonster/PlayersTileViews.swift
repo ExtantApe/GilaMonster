@@ -22,9 +22,13 @@ package struct PlayerOnlineTile: View {
     let rows: [PlayersTiles.OnlineRow]
     let select: (String) -> (() -> Void)?
 
-    package init(rows: [PlayersTiles.OnlineRow], select: @escaping (String) -> (() -> Void)?) {
+    let move: (String, Int) -> Void
+
+    package init(rows: [PlayersTiles.OnlineRow], select: @escaping (String) -> (() -> Void)?,
+                 move: @escaping (String, Int) -> Void = { _, _ in }) {
         self.rows = rows
         self.select = select
+        self.move = move
     }
 
     package var body: some View {
@@ -35,6 +39,7 @@ package struct PlayerOnlineTile: View {
                     PlayerTileButton(label: row.spokenLabel, navigates: true, action: open) {
                         summary(row)
                     }
+                    .playerRosterKeys { move(row.name, $0) }
                 } else {
                     summary(row)
                         .accessibilityElement(children: .ignore)
@@ -121,16 +126,19 @@ package struct PlayerAllowedRow<Options: View>: View {
 package struct PlayerAddTile<Feedback: View>: View {
     @Binding var typed: String
     let looking, canAdd, showLookup: Bool
+    let disabledReason: String?
     let add: () -> Void
     let feedback: Feedback
 
     package init(typed: Binding<String>, looking: Bool, canAdd: Bool, showLookup: Bool = true,
+                 disabledReason: String? = nil,
                  add: @escaping () -> Void,
                  @ViewBuilder feedback: () -> Feedback) {
         _typed = typed
         self.looking = looking
         self.canAdd = canAdd
         self.showLookup = showLookup
+        self.disabledReason = disabledReason
         self.add = add
         self.feedback = feedback()
     }
@@ -148,6 +156,7 @@ package struct PlayerAddTile<Feedback: View>: View {
                         addButton
                     }
                 }
+                if let disabledReason { Hint(disabledReason) }
             } else {
                 field
             }
@@ -162,7 +171,7 @@ package struct PlayerAddTile<Feedback: View>: View {
     }
 
     private var addButton: some View {
-        PlayerTileButton(looking ? "Looking up player…" : "Add player", icon: "person.badge.plus", action: add)
+        PlayerTileButton(PlayerTileActions.lookupTitle(looking: looking), icon: "magnifyingglass", action: add)
             .disabled(!canAdd)
     }
 }
@@ -218,11 +227,13 @@ struct PlayerTileButton<Label: View>: View {
     var navigates = false
     let action: () -> Void
     @ViewBuilder var content: Label
-    @Environment(\.tileDisplayColors) private var colors
+    @Environment(\.tileContentColors) private var tile
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
+        let colors = tile ?? TileContentColors(tokens: Palette.tile(.neutral, increased: contrast == .increased),
+                                              scheme: scheme, contrast: contrast)
         Button(action: action) {
             HStack(spacing: 8 * Theme.textFactor) {
                 if let icon { symbol(icon) }
@@ -230,17 +241,12 @@ struct PlayerTileButton<Label: View>: View {
                 if navigates { symbol("chevron.right") }
             }
         }
-        .buttonStyle(TileButtonStyle(fill: color(colors.buttonFill), text: color(colors.buttonText),
-                                     edge: color(colors.control), focus: color(colors.focusRing)))
+        .buttonStyle(colors.buttonStyle)
         .accessibilityLabel(label)
     }
 
     private func symbol(_ name: String) -> some View {
         Image(systemName: name).font(Theme.tileSymbol(16)).accessibilityHidden(true)
-    }
-
-    private func color(_ swatch: Palette.Swatch) -> Color {
-        Theme.tileColor(swatch, scheme: scheme, contrast: contrast)
     }
 }
 
@@ -250,5 +256,37 @@ extension PlayerTileButton where Label == Text {
         self.init(label: accessibilityLabel ?? title, icon: icon, navigates: navigates, action: action) {
             Text(title)
         }
+    }
+}
+
+struct TileAwareCheckboxStyle: ToggleStyle {
+    @Environment(\.tileContentColors) private var tile
+
+    func makeBody(configuration: Configuration) -> some View {
+        if let tile {
+            Button {
+                configuration.isOn.toggle()
+            } label: {
+                HStack {
+                    Image(systemName: configuration.isOn ? "checkmark.square" : "square")
+                        .accessibilityHidden(true)
+                    configuration.label.fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .buttonStyle(tile.buttonStyle)
+            .accessibilityRepresentation {
+                Toggle(isOn: configuration.$isOn) { configuration.label }
+                    .toggleStyle(.checkbox)
+            }
+        } else {
+            Toggle(configuration).toggleStyle(.checkbox)
+        }
+    }
+}
+
+extension View {
+    func playerRosterKeys(_ move: @escaping (Int) -> Void) -> some View {
+        onKeyPress(.upArrow) { move(-1); return .handled }
+            .onKeyPress(.downArrow) { move(1); return .handled }
     }
 }

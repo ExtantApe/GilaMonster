@@ -4,6 +4,8 @@ import SwiftUI
 /// Add someone before they've joined, with their groups. Each server is its own list.
 struct AllowlistPage<Players: View>: View {
     @Bindable var server: ServerController
+    let title: String
+    let movePlayer: (String, Int) -> Void
     let openPlayer: (String) -> (() -> Void)?
     @ViewBuilder var players: Players
     @State private var typed = ""
@@ -41,19 +43,20 @@ struct AllowlistPage<Players: View>: View {
 
     var body: some View {
         let contents = tiles()
-        Page(title: "Players") {
+        Page(title: title, subtitle: "This only changes this server") {
+            if let blocked = server.playerAccessBlocked { Callout(tone: .warning, title: "Adding players is off here", detail: blocked) }
+            if let message { Callout(tone: .danger, title: message) }
+            if server.hasSheriff { sheriffNote }
+
             PlayersTileLayout {
                 TimelineView(.periodic(from: .now, by: 60)) { context in
-                    PlayerOnlineTile(rows: tiles(at: context.date).online, select: openPlayer)
+                    PlayerOnlineTile(rows: tiles(at: context.date).online, select: openPlayer, move: movePlayer)
                 }
                 listTile(entries: contents.allowed)
             } add: {
                 addTile(contents)
             }
 
-            if let blocked = server.playerAccessBlocked { Callout(tone: .warning, title: "Adding players is off here", detail: blocked) }
-            if let message { Callout(tone: .danger, title: message) }
-            if server.hasSheriff { sheriffNote }
             if server.hasWelcomeWagon { InvitesCard(server: server, profiles: server.hasSheriff ? sheriffProfiles : nil) }
             if !waiting.isEmpty { waitingCard }
             if sheriffProfiles != nil, !attempts.isEmpty { attemptsCard }
@@ -89,15 +92,24 @@ struct AllowlistPage<Players: View>: View {
     }
 
     private func addTile(_ contents: PlayersTiles) -> some View {
-        PlayerAddTile(typed: $typed, looking: looking,
-                      canAdd: !looking && !working && !accountFound && contents.nameToAdd != nil && server.playerAccessBlocked == nil,
-                      showLookup: !accountFound,
-                      add: lookUp) {
-            if contents.alreadyAllowed {
-                Text("This player is already allowed.").fixedSize(horizontal: false, vertical: true)
-            } else if contents.invalidName {
-                Text("Names are 1 to 16 letters, numbers or underscores.").fixedSize(horizontal: false, vertical: true)
-            }
+        let blocked = server.playerAccessBlocked
+        let lookupReason: String?
+        if let blocked {
+            lookupReason = blocked
+        } else if contents.alreadyAllowed {
+            lookupReason = "This player is already allowed."
+        } else if contents.invalidName {
+            lookupReason = "Names are 1 to 16 letters, numbers or underscores."
+        } else if contents.nameToAdd == nil {
+            lookupReason = "Enter a player name to look it up."
+        } else {
+            lookupReason = nil
+        }
+
+        return PlayerAddTile(typed: $typed, looking: looking,
+                             canAdd: !looking && !working && !accountFound && lookupReason == nil,
+                             showLookup: !accountFound, disabledReason: lookupReason,
+                             add: lookUp) {
             switch outcome {
             case let .found(account): found(account)
             case .noAccount: Callout(tone: .danger, title: "No Minecraft account has that name", detail: "Check the spelling. Nothing was added.")
@@ -137,14 +149,16 @@ struct AllowlistPage<Players: View>: View {
                         if on { chosen.insert(group) } else { chosen.remove(group) }
                         pendingWarnings = []
                     }))
-                    .toggleStyle(.checkbox)
+                    .toggleStyle(TileAwareCheckboxStyle())
                 }
             }
         }
         ForEach(pendingWarnings, id: \.self) { Callout(tone: .warning, title: $0) }
-        PlayerTileButton(working ? "Adding player…" : pendingWarnings.isEmpty ? "Add player" : "Add player anyway",
-                         icon: "person.badge.plus", accessibilityLabel: "Add player \(account.name)") { add(account) }
-            .disabled(working || looking || server.playerAccessBlocked != nil)
+        let blocked = server.playerAccessBlocked
+        PlayerTileButton(PlayerTileActions.addTitle(name: account.name, working: working, warnings: pendingWarnings),
+                         icon: "person.badge.plus") { add(account) }
+            .disabled(working || looking || blocked != nil)
+        if let blocked { Hint(blocked) }
         Text(running ? "Happens now, with the groups first." : "The server isn't running, so this waits until it is. They can't join until then.")
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -185,7 +199,7 @@ struct AllowlistPage<Players: View>: View {
                 else if !search.isEmpty { Text("\(matches.count) of \(entries.count) match.") }
             }
             ForEach(cut.shown) { entry in
-                PlayerAllowedRow(name: entry.name, canRemove: !server.state.isLive || running,
+                PlayerAllowedRow(name: entry.name, canRemove: PlayerTileActions.removeEnabled(server.state),
                                  remove: { removing = entry }) {
                     if server.hasSheriff {
                         PlayerTileButton("Edit profiles", icon: "person.crop.circle", accessibilityLabel: "Edit profiles for \(entry.name)") {
@@ -371,6 +385,7 @@ struct AllowlistPage<Players: View>: View {
     }
 
     private func remove(_ entry: AllowlistEntry) {
+        guard PlayerTileActions.canRemove(server.state, confirmed: removing == entry) else { return }
         removing = nil
         Task {
             message = await server.removeFromAllowlist(entry)

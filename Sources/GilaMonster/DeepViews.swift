@@ -216,13 +216,13 @@ struct PlayersPage: View {
     nonisolated(unsafe) static var snapshotPick: String?
     #endif
     let server: ServerController
+    let title: String
     @State private var selected: PlayerInfo?
     @State private var merging: MergeSuggestion?
-    @FocusState private var rosterFocused: Bool
 
     var body: some View {
         ZStack {
-            AllowlistPage(server: server, openPlayer: openPlayer) {
+            AllowlistPage(server: server, title: title, movePlayer: movePlayer, openPlayer: openPlayer) {
                 roster
                 overview
             }
@@ -265,20 +265,25 @@ struct PlayersPage: View {
                         FaceView(name: player.title, size: 28).accessibilityHidden(true)
                         Text(player.title).type(.body).fixedSize(horizontal: false, vertical: true)
                     }
+                    .playerRosterKeys { movePlayer(player.title, $0) }
                 }
             }
-            .focusable()
-            .focused($rosterFocused)
-            .onKeyPress(.upArrow) { move(-1); return .handled }
-            .onKeyPress(.downArrow) { move(1); return .handled }
         }
     }
 
+    private func movePlayer(_ name: String, _ offset: Int) {
+        move(offset, from: server.knownPlayers.first { $0.title == name })
+    }
+
     private func move(_ offset: Int) {
+        move(offset, from: selected)
+    }
+
+    private func move(_ offset: Int, from player: PlayerInfo?) {
         let live = server.state == .running ? server.players : []
         let order = PlayerRoster.order(server.knownPlayers, online: live)
         guard !order.isEmpty else { return }
-        guard let current = selected, let at = order.firstIndex(where: { $0.id == current.id }) else {
+        guard let current = player, let at = order.firstIndex(where: { $0.id == current.id }) else {
             selected = offset > 0 ? order.first : order.last
             return
         }
