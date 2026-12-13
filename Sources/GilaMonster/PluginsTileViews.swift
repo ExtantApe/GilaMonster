@@ -253,7 +253,7 @@ package struct PluginRemovalConfirmation {
     package let message = "The jar moves to an archive you can restore from. The plugin's settings folder is left alone."
 }
 
-package func pluginRemovalConfirmation(for plugin: InstalledPlugin) -> PluginRemovalConfirmation {
+package func requiredPluginRemovalConfirmation(for plugin: InstalledPlugin) -> PluginRemovalConfirmation {
     PluginRemovalConfirmation(title: "Remove \(plugin.name)?")
 }
 
@@ -270,11 +270,11 @@ package struct PluginRemovalButton: View {
     }
 
     package var body: some View {
-        let confirmation = pluginRemovalConfirmation(for: plugin)
+        let confirmation = requiredPluginRemovalConfirmation(for: plugin)
         PluginTileButton("Remove plugin \(actionName)…", icon: "archivebox") { confirm = true }
-            .confirmationDialog(confirmation.title, isPresented: $confirm) {
+            .confirmationDialog(confirmation.title, isPresented: $confirm, presenting: confirmation) { confirmation in
                 Button(confirmation.button, role: .destructive, action: remove)
-            } message: {
+            } message: { confirmation in
                 Text(confirmation.message)
             }
     }

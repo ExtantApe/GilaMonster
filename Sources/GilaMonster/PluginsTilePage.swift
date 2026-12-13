@@ -11,6 +11,7 @@ struct PluginsPage: View {
     @State private var reviewingUpdates = false
     @State private var installing: Set<String> = []
     @State private var queued: Set<String> = []
+    @State private var installBlockedMessage: String?
     @State private var updateFailures: [String: String] = [:]
     @State private var archiveFailure: String?
     @State private var trialFailure: String?
@@ -69,6 +70,9 @@ struct PluginsPage: View {
     }
 
     @ViewBuilder private func pageMessages(_ tiles: PluginsTiles) -> some View {
+        if let installBlockedMessage {
+            Callout(tone: .warning, title: installBlockedMessage, announces: false, spokenAsOne: true)
+        }
         TrialBanner(server: server, onPluginsPage: true, onProceed: proceedAfterTrial)
         if let notice = server.notice, notice != archiveFailure, notice != trialFailure,
            !rowFailures.values.contains(notice), !updateFailures.values.contains(notice) {
@@ -159,8 +163,13 @@ struct PluginsPage: View {
     }
 
     private func install(_ items: [UpdateAllItem]) {
+        guard installing.isEmpty, queued.isEmpty else {
+            let message = "An install is already running. Wait for it to finish."
+            installBlockedMessage = message
+            Announcer.say(message, always: true)
+            return
+        }
         let ids = Set(items.map { $0.plugin.id })
-        guard installing.isEmpty, queued.isEmpty else { return }
         queued = ids
         for id in ids { updateFailures[id] = nil }
         Task {
@@ -176,6 +185,7 @@ struct PluginsPage: View {
                 }
                 installing.remove(id)
             }
+            installBlockedMessage = nil
         }
     }
 }
