@@ -7,17 +7,31 @@ import SwiftUI
 struct SessionAccessSection: View {
     @State private var settings = SessionAccess.loadSettings()
     @State private var adding = ""
-    @State private var problem: String?
+    @State private var listErrors: [ListControl: String] = [:]
     @State private var log: [SessionAccess.LogEntry] = []
-    @State private var confirmNewToken = false
-    @State private var clearing: ServerController?
+    var showsTitle = true
+    @State private var tokenError: String?
+    @State private var makingToken = false
+    @State private var saveError: String?
     @State private var marks: [UUID: SessionPermission] = [:]
-    @State private var markError: String?
-    @State private var confirmTurnOn = false
+    @State private var markErrors: [UUID: String] = [:]
     private let service = SessionAccessService.shared
+
+    private enum ListControl: Hashable {
+        case add, remove(String), move(String), removeOld(String)
+    }
 
     var body: some View {
         Section {
+            if let addBlocked { Hint(addBlocked) }
+            if marks.values.contains(where: \.childrenMayPlay) {
+                Hint("Every change asks first on servers where children may play.")
+            }
+            if makingToken { Hint("Wait for the new session token.") }
+            if saveError != nil || service.error != nil { Hint("There is a problem with session access.") }
+            if !listErrors.isEmpty { Hint("A change to the command lists failed.") }
+            if !markErrors.isEmpty { Hint("A change to server permissions failed.") }
+            if tokenError != nil { Hint("The new session token could not be made.") }
             ForEach(service.sealNotices, id: \.self) { notice in
                 Label { Text(notice).type(.body).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true) } icon: {
                     Image(systemName: "exclamationmark.shield.fill").foregroundStyle(Theme.danger).accessibilityHidden(true)
@@ -27,19 +41,27 @@ struct SessionAccessSection: View {
                 Button("Dismiss These Notices") { service.dismissSealNotices() }
             }
             Toggle("Let sessions on this Mac check status and run console commands from the lists below", isOn: Binding(get: { settings.enabled }, set: { on in
-                if on { confirmTurnOn = true } else { service.turnOff(); settings = SessionAccess.loadSettings() }
+                if on {
+                    confirmSettingsChange(.enableAccess) { settings.enabled = true; save() }
+                } else {
+                    service.turnOff()
+                    settings = SessionAccess.loadSettings()
+                    saveError = nil
+                }
             }))
-            if let error = service.error { Text(error).foregroundStyle(Theme.danger).type(.body) }
+            if let error = saveError ?? service.error {
+                Callout(tone: .danger, title: "Session access could not be changed", detail: error,
+                        spokenAsOne: true, disclosureContext: "session access")
+            }
             if settings.enabled {
                 Text(service.waitingForKeychain ? "Waiting for Keychain access. macOS may be asking you to allow GilaMonster. Until you answer, sessions are told to wait." : service.isListening ? "Listening on this Mac only." : "Not listening yet.").type(.body).foregroundStyle(Theme.muted)
                 Button("Turn Off Session Access") { service.turnOff(); settings = SessionAccess.loadSettings() }
                     .accessibilityHint("Closes the connection, says no to every waiting ask, and ends every grant. Turning it back on is here.")
             }
             if let summary = service.refusedSummary {
-                HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(summary).type(.body).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button("Dismiss") { service.dismissRefusedSummary() }
+                    Button("Dismiss Refused Commands Notice") { service.dismissRefusedSummary() }
                 }
             }
             VStack(alignment: .leading, spacing: 6) {
@@ -48,37 +70,48 @@ struct SessionAccessSection: View {
                     .type(.body).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 tier("Read", ConsoleTiers.read, note: "Their replies come back cut down to the command's own answer, with player names taken out.")
                 tier("Saves and reloads", ConsoleTiers.reversible, note: nil)
-                Text("Ask first").type(.label(.semibold)).foregroundStyle(Theme.muted).padding(.top, 4).accessibilityAddTraits(.isHeader)
+                Text("Ask first").type(.label(.semibold)).foregroundStyle(Theme.muted).padding(.top, 4)
                 Text("Each opens a GilaMonster window with the command, and runs only after you press Allow. Exactly as written. Stop and restart can't go here; sessions use the stop and restart asks.")
                     .type(.body).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 if settings.askFirst.isEmpty { Text("None.").type(.body).foregroundStyle(Theme.muted) }
                 ForEach(settings.askFirst, id: \.self) { command in
-                    HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(command).type(.mono).foregroundStyle(Theme.ink).textSelection(.enabled)
-                        Spacer()
-                        Button("Remove") { settings.askFirst.removeAll { $0 == command }; save() }
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Remove from Ask First") {
+                            settings.askFirst.removeAll { $0 == command }
+                            save(for: .remove(command))
+                        }
                             .accessibilityLabel("Remove \(command) from the ask-first list")
+                        listFailure(.remove(command))
                     }
                 }
-                HStack {
+                VStack(alignment: .leading, spacing: 4) {
                     TextField("Add a command, such as rewild scan world", text: $adding).textFieldStyle(.growing)
                         .onSubmit(add).accessibilityLabel("Command to add to the ask-first list")
-                    Button("Add", action: add).disabled(adding.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Button("Add command to Ask First", action: add).disabled(because: addBlocked)
+                    if let addBlocked { Hint(addBlocked) }
+                    listFailure(.add)
                 }
-                if let problem { Text(problem).foregroundStyle(Theme.danger).type(.body) }
                 if !settings.waitingToMove.isEmpty {
-                    Text("From the old list").type(.label(.semibold)).foregroundStyle(Theme.muted).padding(.top, 4).accessibilityAddTraits(.isHeader)
+                    Text("From the old list").type(.label(.semibold)).foregroundStyle(Theme.muted).padding(.top, 4)
                     Text("These were on the single list before the tiers. None of them runs until you move it to Ask first or remove it.")
                         .type(.body).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                     ForEach(settings.waitingToMove, id: \.self) { command in
-                        HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(command).type(.mono).foregroundStyle(Theme.ink).textSelection(.enabled)
-                            Spacer()
+                                .fixedSize(horizontal: false, vertical: true)
                             Button("Move to Ask First") { move(command) }
                                 .disabled(because: SessionAccess.problem(adding: command))
                                 .accessibilityLabel("Move \(command) to the ask-first list")
-                            Button("Remove") { settings.waitingToMove.removeAll { $0 == command }; save() }
+                            if let reason = SessionAccess.problem(adding: command) { Hint(reason) }
+                            listFailure(.move(command))
+                            Button("Remove from Old List") {
+                                settings.waitingToMove.removeAll { $0 == command }
+                                save(for: .removeOld(command))
+                            }
                                 .accessibilityLabel("Remove \(command)")
+                            listFailure(.removeOld(command))
                         }
                     }
                 }
@@ -98,19 +131,43 @@ struct SessionAccessSection: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(server.displayName).type(.label(.semibold)).foregroundStyle(Theme.ink)
                         Toggle("Children may play here", isOn: Binding(get: { mark.childrenMayPlay }, set: { on in
-                            if on { setMark(server, true) } else { clearing = server }
+                            if on { setMark(server, true) }
+                            else {
+                                confirmSettingsChange(.clearChildrenMark(server.displayName)) { setMark(server, false) }
+                            }
                         }))
+                        .accessibilityLabel("Children may play on \(server.displayName)")
+                        let blocked = settingsStandingBlocked(childrenMayPlay: mark.childrenMayPlay)
                         Toggle("Let sessions do these without asking, apart from console commands", isOn: Binding(get: { mark.standing && !mark.childrenMayPlay }, set: { on in
-                            do { try server.setStandingPermission(on); markError = nil } catch { markError = error.localizedDescription }
-                            reloadMarks()
+                            changeMark(server) { try server.setStandingPermission(on) }
                         }))
-                        .disabled(because: mark.childrenMayPlay ? "Not while children may play here. Every change asks first." : nil)
+                        .accessibilityLabel("Standing session permission for \(server.displayName)")
+                        .disabled(because: blocked)
+                        if let blocked { Hint(blocked) }
+                        if let error = markErrors[server.profile.id] {
+                            Callout(tone: .danger, title: "Could not change permissions for \(server.displayName)",
+                                    detail: error, spokenAsOne: true, disclosureContext: "server permissions")
+                        }
                     }
                     .padding(.vertical, 2)
                 }
-                if let markError { Text(markError).foregroundStyle(Theme.danger).type(.body) }
             }
-            Button("Make a New Token…") { confirmNewToken = true }
+            Button("Make a New Session Token…") {
+                confirmSettingsChange(.renewToken) {
+                    makingToken = true
+                    tokenError = nil
+                    Task {
+                        defer { makingToken = false }
+                        do { try await service.newToken() } catch { tokenError = error.localizedDescription }
+                    }
+                }
+            }
+            .disabled(because: makingToken ? "Wait for the new session token." : nil)
+            if makingToken { Hint("Wait for the new session token.") }
+            if let tokenError {
+                Callout(tone: .danger, title: "Could not make a session token", detail: tokenError,
+                        spokenAsOne: true, disclosureContext: "session token")
+            }
             VStack(alignment: .leading, spacing: 4) {
                 Text("Recent calls").type(.label(.semibold)).foregroundStyle(Theme.ink)
                 if log.isEmpty { Text("None yet.").type(.body).foregroundStyle(Theme.muted) }
@@ -125,7 +182,7 @@ struct SessionAccessSection: View {
                 }
             }
         } header: {
-            Text("Session access")
+            if showsTitle { Text("Session access") }
         } footer: {
             Text("For assistant sessions on this Mac, through gilamonster-session. They can read each server's status and known server lines from its log, with chat, addresses and player names taken out, run the console commands above, add packs and build recipes, and ask for the changes above. A filter can't be proven to catch every private message, so treat what sessions see as shared. Anything running as your macOS account could use this, and the token only proves a program can run the client, so the lists rely on these settings being sealed and on the sessions' own sandbox. Every call is recorded here for 90 days, allowed or not.")
                 .type(.body).foregroundStyle(Theme.muted)
@@ -133,20 +190,16 @@ struct SessionAccessSection: View {
         .onAppear { reload(); reloadMarks(); service.refreshSealNotices() }
         .onChange(of: service.calls) { reload() }
         .onChange(of: service.epoch) { settings = SessionAccess.loadSettings() }
-        .confirmationDialog("Turn on session access?", isPresented: $confirmTurnOn) {
-            Button("Turn On") { settings.enabled = true; save() }
-        } message: {
-            Text("Programs running as your macOS account can then check status and run the console commands listed here. You can turn it off from the menu bar at any time.")
-        }
-        .confirmationDialog("Clear \"Children may play here\" for \(clearing?.displayName ?? "this server")?", isPresented: Binding(get: { clearing != nil }, set: { if !$0 { clearing = nil } })) {
-            Button("Clear the Mark", role: .destructive) { if let s = clearing { setMark(s, false) }; clearing = nil }
-        } message: {
-            Text("Only clear it if no child ever plays here. Cleared, the server can be given standing permission, so sessions could start, stop or change its packs without asking. The change is written to the server's log.")
-        }
-        .confirmationDialog("Make a new token?", isPresented: $confirmNewToken) {
-            Button("Make New Token") { Task { try? await service.newToken() } }
-        } message: {
-            Text("Anything holding the old token is refused from now on. Sessions read the new one from the Keychain, and macOS may ask you to allow that again.")
+    }
+
+    private var addBlocked: String? {
+        adding.trimmingCharacters(in: .whitespaces).isEmpty ? "Enter a command to add it to Ask First." : nil
+    }
+
+    @ViewBuilder private func listFailure(_ control: ListControl) -> some View {
+        if let problem = listErrors[control] {
+            Callout(tone: .danger, title: "Could not change the command list", detail: problem,
+                    spokenAsOne: true, disclosureContext: "command lists")
         }
     }
 
@@ -157,33 +210,42 @@ struct SessionAccessSection: View {
 
     private func tier(_ name: String, _ commands: [String], note: String?) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(name).type(.label(.semibold)).foregroundStyle(Theme.muted).padding(.top, 4).accessibilityAddTraits(.isHeader)
+            Text(name).type(.label(.semibold)).foregroundStyle(Theme.muted).padding(.top, 4)
             Text(commands.joined(separator: ", ")).type(.mono).foregroundStyle(Theme.ink).textSelection(.enabled)
             if let note { Text(note).type(.body).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true) }
         }
     }
 
     private func add() {
-        if let why = SessionAccess.problem(adding: adding) { problem = why; return }
+        if let why = SessionAccess.problem(adding: adding) { listErrors[.add] = why; return }
         let command = SessionAccess.normalize(adding)
         if !settings.askFirst.contains(command) { settings.askFirst.append(command) }
         settings.waitingToMove.removeAll { $0 == command }
-        adding = ""; problem = nil
-        save()
+        save(for: .add)
+        if listErrors[.add] == nil { adding = "" }
     }
 
     private func move(_ command: String) {
-        if let why = SessionAccess.problem(adding: command) { problem = why; return }
+        if let why = SessionAccess.problem(adding: command) { listErrors[.move(command)] = why; return }
         settings.waitingToMove.removeAll { $0 == command }
         if !settings.askFirst.contains(command) { settings.askFirst.append(command) }
-        save()
+        save(for: .move(command))
     }
 
     /// Saves sealed. If the save fails, nothing that was asked for takes effect: the switch follows what's on disk.
-    private func save() {
-        do { try SessionAccess.saveSettings(settings); problem = nil } catch {
-            problem = error.localizedDescription
+    private func save(for control: ListControl? = nil) {
+        let failure: String?
+        do {
+            try SessionAccess.saveSettings(settings)
+            failure = nil
+        } catch {
+            failure = error.localizedDescription
             settings = SessionAccess.loadSettings()
+        }
+        if let control {
+            if let failure { listErrors[control] = failure } else { listErrors.removeAll() }
+        } else {
+            saveError = failure
         }
         Task { await service.apply(settings) }
     }
@@ -195,7 +257,16 @@ struct SessionAccessSection: View {
     }
 
     private func setMark(_ server: ServerController, _ on: Bool) {
-        do { try server.setChildrenMayPlay(on); markError = nil } catch { markError = error.localizedDescription }
+        changeMark(server) { try server.setChildrenMayPlay(on) }
+    }
+
+    private func changeMark(_ server: ServerController, perform: () throws -> Void) {
+        do {
+            try perform()
+            markErrors[server.profile.id] = nil
+        } catch {
+            markErrors[server.profile.id] = error.localizedDescription
+        }
         reloadMarks()
     }
 }

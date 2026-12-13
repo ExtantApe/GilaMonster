@@ -767,7 +767,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // The dialog report (K820 review): a sheet has padding all round, so its picture's left and right edges are
             // one flat color unless something has run off the side. Read by gilamonster-check --snapshot. Sheets that
             // can't be judged that way are named with the reason.
-            let notJudged = ["settings": "a system form that scrolls, with its scroller at the edge", "welcome": "a whole window, drawn to its edges"]
+            let notJudged = ["welcome": "a whole window, drawn to its edges"]
             // GILAMONSTER_SNAPSHOT_FORCE_NARROW=1 reads each sheet's edges as if the picture were 60% as wide, with a fifth of each side cut off, to prove the report catches content at an edge. A window won't shrink below its content, so the picture itself can't be narrowed.
             let narrow = environment["GILAMONSTER_SNAPSHOT_FORCE_NARROW"] != nil
             var dialogLines: [String] = [], dialogsChecked = 0
@@ -1180,82 +1180,106 @@ struct StatusMenu: View {
 struct SettingsView: View {
     @Bindable var model: AppModel
     @State private var serversFolder = AppPaths.servers.path
+    @State private var failures: [SettingsAction: String] = [:]
+    @State private var detail: Detail?
     @AppStorage("appearance", store: AppDefaults.store) private var appearance = "auto"
+    @AppStorage("macAlerts", store: AppDefaults.store) private var notifications = true
     @AppStorage(ThemeChoice.key, store: AppDefaults.store) private var themeFlavor = Palette.Flavor.bold.rawValue
+    private let sessions = SessionAccessService.shared
+
+    private enum Detail: String, Identifiable {
+        case features, access, away
+        var id: Self { self }
+        var title: String {
+            switch self {
+            case .features: "Features"
+            case .access: "Session access"
+            case .away: "Away pass"
+            }
+        }
+    }
+
     var body: some View {
-        Form {
-            Picker("Theme", selection: Binding(get: { Palette.Flavor(rawValue: themeFlavor) ?? .bold }, set: { flavor in
-                Announcer.pageChanged()   // the page redraws in the new colors; its callouts aren't news
-                Theme.flavor = flavor
-                themeFlavor = flavor.rawValue
-                Announcer.say("\(flavor == .quiet ? "Quiet" : "Bold") theme", force: true)
-            })) {
-                Text("Bold").tag(Palette.Flavor.bold)
-                Text("Quiet").tag(Palette.Flavor.quiet)
-            }
-            .pickerStyle(.segmented)
-            Hint("Bold uses the red-orange and turquoise strongly. Quiet keeps them for what matters. Both meet the same contrast rules, in light and dark.")
-            Picker("Appearance", selection: $appearance) {
-                Text("Match System").tag("auto")
-                Text("Light").tag("light")
-                Text("Dark").tag("dark")
-            }
-            // K820. On by default (owner, 2026-11-26: "On by default (Recommended)"). A snapshot draws it and saves nothing.
-            Toggle("Pixel font", isOn: Binding(get: { TypeState.shared.on }, set: { on in
-                Announcer.pageChanged()   // the page redraws in the other typeface; its callouts aren't news
-                TypeState.shared.on = on
-                if !AppModel.isSnapshot { PixelType.save(on) }
-                Announcer.say(on ? "Pixel font on" : "Pixel font off", force: true)
-            }))
-            Hint(PixelType.settingHint)
-            Toggle("Tell me when a new GilaMonster is on GitHub", isOn: $model.checkAppUpdates)
-            Toggle("Notify me about crashes, failed backups and low disk space", isOn: Binding(get: { Alerts.enabled }, set: { Alerts.enabled = $0 }))
-            LabeledContent("Version", value: GilaMonster.version)
-            LabeledContent("Servers folder") {
-                HStack {
-                    // The whole path, wrapped after each slash, never cut: the owner needs to read where it is (K820).
-                    let shown = (serversFolder as NSString).abbreviatingWithTildeInPath
-                    Text(shown.replacingOccurrences(of: "/", with: "/\u{200B}")).foregroundStyle(Theme.ink)
-                        .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled).accessibilityLabel("Servers folder, \(shown)").help(shown)
-                    Button("Change…") { chooseServersFolder() }
-                }
-            }
-            LabeledContent("Custom issue rules") {
-                Button("Show Folder") {
-                    try? FileOps.ensureDir(AppPaths.rules)
-                    NSWorkspace.shared.open(AppPaths.rules)
-                }
-            }
-            Hint("Add your own log rules as JSON files in that folder. See the README for the format.")
-            Section {
-                ForEach(AppModule.allCases) { module in
-                    Toggle(isOn: Binding(get: { Modules.shared.isOn(module) }, set: { on in
-                        Modules.shared.set(module, on: on)
-                        // Off means off straight away, including a check that's already running.
-                        if module == .advisor, !on { AdvisorCenter.shared.cancelAll() }
-                    })) {
-                        Label {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(module.title).foregroundStyle(Theme.ink)
-                                Text(module.summary).type(.body).foregroundStyle(Theme.muted)
-                            }
-                        } icon: {
-                            Image(systemName: module.icon).foregroundStyle(Theme.accent)
-                        }
+        ScrollView {
+            SettingsTileBoard(tiles: settingsTiles(snapshot), actions: actions)
+        }
+        .frame(minWidth: 460, idealWidth: 1240, minHeight: 420, idealHeight: 720)
+        .sheet(item: $detail) { item in
+            VStack(alignment: .leading, spacing: 12) {
+                Text(item.title).type(.tileHeading()).accessibilityAddTraits(.isHeader)
+                    .padding(.horizontal, 20).padding(.top, 16)
+                Form {
+                    switch item {
+                    case .features: features
+                    case .access: SessionAccessSection(showsTitle: false)
+                    case .away: AwayPassSection(showsTitle: false)
                     }
                 }
-            } header: {
-                Text("Features")
-            } footer: {
-                Text("Turning one off hides it and stops its background work. Nothing it has saved is deleted, and turning it back on picks up where it left off.")
-                    .type(.body).foregroundStyle(Theme.muted)
+                .formStyle(.grouped)
+                Button("Done") { detail = nil }.keyboardShortcut(.cancelAction)
+                    .padding([.horizontal, .bottom], 16)
             }
-            SessionAccessSection()
-            AwayPassSection()
+            .frame(width: 660, height: 640)
         }
-        .formStyle(.grouped)
-        .frame(width: 560, height: 720)
+        .onAppear { sessions.refreshSealNotices() }
+    }
+
+    private var snapshot: SettingsTileSnapshot {
+        var state = SettingsTileSnapshot()
+        state.flavor = Palette.Flavor(rawValue: themeFlavor) ?? .bold
+        state.appearance = SettingsAppearance(rawValue: appearance) ?? .system
+        state.pixelFont = TypeState.shared.on
+        state.updates = model.checkAppUpdates
+        state.notifications = notifications
+        state.modules = Set(AppModule.allCases.filter { Modules.shared.isOn($0) })
+        state.sessionAccess = sessions.switchedOn
+        state.awayActive = sessions.awayPass != nil
+        state.serversFolder = (serversFolder as NSString).abbreviatingWithTildeInPath
+        state.version = GilaMonster.version
+        state.notices = sessions.sealNotices + [sessions.refusedSummary].compactMap { $0 }
+        state.failures = failures
+        if sessions.error != nil { state.failures[.access] = "GilaMonster could not start session access." }
+        return state
+    }
+
+    private var actions: SettingsTileActions {
+        SettingsTileActions(theme: { flavor in
+            Announcer.pageChanged()
+            Theme.flavor = flavor
+            themeFlavor = flavor.rawValue
+            Announcer.say("\(flavor == .quiet ? "Quiet" : "Bold") theme", force: true)
+        }, appearance: { appearance = $0.rawValue }, pixelFont: { on in
+            Announcer.pageChanged()
+            TypeState.shared.on = on
+            if !AppModel.isSnapshot { PixelType.save(on) }
+            Announcer.say(on ? "Pixel font on" : "Pixel font off", force: true)
+        }, updates: { model.checkAppUpdates = $0 }, notifications: { notifications = $0 },
+        folder: chooseServersFolder, rules: showRulesFolder, features: { detail = .features },
+        access: { detail = .access }, away: { detail = .away })
+    }
+
+    private var features: some View {
+        Section {
+            ForEach(AppModule.allCases) { module in
+                Toggle(isOn: Binding(get: { Modules.shared.isOn(module) }, set: { on in
+                    Modules.shared.set(module, on: on)
+                    if module == .advisor, !on { AdvisorCenter.shared.cancelAll() }
+                })) {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(module.title).foregroundStyle(Theme.ink)
+                            Hint(module.summary)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: module.icon).foregroundStyle(Theme.accent).accessibilityHidden(true)
+                    }
+                }
+                .accessibilityLabel(module.title).accessibilityHint(module.summary)
+            }
+        } footer: {
+            Hint("Turning one off hides it and stops its background work. Nothing it has saved is deleted, and turning it back on picks up where it left off.")
+        }
     }
 
     private func chooseServersFolder() {
@@ -1265,9 +1289,26 @@ struct SettingsView: View {
         panel.canCreateDirectories = true
         panel.directoryURL = AppPaths.servers
         panel.prompt = "Choose"
-        if panel.runModal() == .OK, let url = panel.url {
-            try? AppPaths.chooseServers(url)
-            serversFolder = url.path
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try AppPaths.chooseServers(url)
+            serversFolder = AppPaths.servers.path
+            failures[.folder] = nil
+        } catch {
+            failures[.folder] = "Could not change the servers folder. Choose a folder you can write to."
+        }
+    }
+
+    private func showRulesFolder() {
+        do {
+            try FileOps.ensureDir(AppPaths.rules)
+            if NSWorkspace.shared.open(AppPaths.rules) {
+                failures[.rules] = nil
+            } else {
+                failures[.rules] = "Could not open the custom issue rules folder."
+            }
+        } catch {
+            failures[.rules] = "Could not create the custom issue rules folder."
         }
     }
 }

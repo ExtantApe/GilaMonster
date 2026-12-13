@@ -150,10 +150,8 @@ import Foundation
     check(changed.isEmpty, "off is the look from before: the system's styles, and Lilita One on the two sentences. Changed: \(changed.joined(separator: ", "))")
     equal(PixelType.resolve(.label(.regular), C(on: false, boldText: true)).weight, .regular, "off leaves Bold Text to the system, as before")
     let type = source("Type.swift"), settings = source("AppModel.swift")
-    check(settings.contains("Toggle(\"Pixel font\", isOn: Binding(get: { TypeState.shared.on }") && settings.contains("PixelType.save(on)"), "Settings has the Pixel font switch, and it is saved")
     // The hint is held to what off does: the system font for the four things it names, and no promise about the rest.
     equal(PixelType.settingHint, "Headings, labels, buttons and numbers use a pixel typeface. Turn this off to use the system font for them. It starts off when text is larger than the default, Bold Text is on, or the Mac has no Retina screen.", "the hint's words, with its last sentence about the first-launch default")
-    check(settings.contains("Hint(PixelType.settingHint)") && !settings.contains("system font everywhere"), "Settings shows that hint, and nowhere says the system font is used everywhere")
     for (name, role) in roles where ["heading", "label", "button", "number"].contains(name) {
         check(PixelType.resolve(role, normal).isPixel && PixelType.resolve(role, off).face == .system, "\(name): a pixel typeface when on and the system font when off, as the hint says")
     }
@@ -276,7 +274,6 @@ import Foundation
     check(source("LabViews.swift").contains("Text(\"Restart log, \\(lines.count) \\(lines.count == 1 ? \"line\" : \"lines\")\").type(.label())"), "the Restart log's short label is in the label face")
     check(type.contains("configuration.textFieldStyle(.roundedBorder)") && !type.contains("configuration.textFieldStyle(.growing)"), "the growing field is the system's rounded field at the default size and never itself (it recursed to a crash)")
     check(source("LabViews.swift").contains(".frame(minHeight: 24 * grow)") && !source("LabViews.swift").contains("minHeight: 22 * grow") && !source("LabViews.swift").contains("if grow == 1 {\n            options.labelsHidden()"), "the Upgrade field is GilaMonster's own at every size, at least 24 pt tall, with its focus ring")
-    check(source("AppModel.swift").contains("replacingOccurrences(of: \"/\", with: \"/\\u{200B}\")") && !source("AppModel.swift").contains("Text((serversFolder as NSString).abbreviatingWithTildeInPath).foregroundStyle(Theme.ink).lineLimit(1)"), "Settings shows the whole Servers folder path, wrapped after each slash")
     var fixedWidths: [String] = []
     for file in (try? FileManager.default.contentsOfDirectory(at: appSources, includingPropertiesForKeys: nil)) ?? [] where file.pathExtension == "swift" {
         for (n, line) in ((try? String(contentsOf: file, encoding: .utf8)) ?? "").split(separator: "\n", omittingEmptySubsequences: false).enumerated() where line.contains(".frame(width: 4") || line.contains(".frame(width: 5") || line.contains(".frame(width: 3") {

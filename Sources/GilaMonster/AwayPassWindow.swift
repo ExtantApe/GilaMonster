@@ -322,6 +322,7 @@ struct AwayPassForm: View {
 /// The away pass in Settings: what it is, the pass now running with its actions, or a button to make one, and how the
 /// last one ended.
 struct AwayPassSection: View {
+    var showsTitle = true
     private let service = SessionAccessService.shared
 
     var body: some View {
@@ -353,15 +354,13 @@ struct AwayPassSection: View {
                 Button(AwayPassWords.endTitle) { service.endAwayPass(.revoked) }
                     .accessibilityHint("Ends the pass now. Sessions ask again before starting, stopping or restarting.")
             } else {
+                let blocked = settingsAwayBlocked(active: false, accessOn: service.switchedOn)
                 Button(AwayPassWords.makeButton) { AwayPassWindow.shared.show() }
-                    .disabled(because: service.switchedOn ? nil : "Turn on session access above first.")
-                if !service.switchedOn {
-                    // Said on screen too, since a greyed-out button doesn't say why by itself.
-                    Text("Turn on session access above first.").type(.body).foregroundStyle(Theme.muted)
-                }
+                    .disabled(because: blocked)
+                if let blocked { Hint(blocked) }
             }
         } header: {
-            Text("Away pass")
+            if showsTitle { Text("Away pass") }
         } footer: {
             Text("One pass at a time, for one server, from 5 minutes to 12 hours. It's kept in memory only, never in a file, and every action it lets through is in the record of calls above, with a notice.")
                 .type(.body).foregroundStyle(Theme.muted)
