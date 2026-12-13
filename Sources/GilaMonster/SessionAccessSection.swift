@@ -2,6 +2,23 @@ import AppKit
 import GilaMonsterCore
 import SwiftUI
 
+package enum SessionAccessChange {
+    case enableAccess, clearChildrenMark(String), renewToken
+}
+
+@MainActor package func confirmSessionAccessChange(
+    _ action: SessionAccessChange,
+    present: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
+    commit: () -> Void
+) {
+    let confirmation: SettingsConfirmation = switch action {
+    case .enableAccess: .enableAccess
+    case .clearChildrenMark(let name): .clearChildrenMark(name)
+    case .renewToken: .renewToken
+    }
+    confirmSettingsChange(confirmation, present: present, commit: commit)
+}
+
 /// The owner's switch, the console tiers, and the record of every call for session access. See SessionAccess.swift and
 /// ConsoleTiers.swift (K1024).
 struct SessionAccessSection: View {
@@ -42,7 +59,7 @@ struct SessionAccessSection: View {
             }
             Toggle("Let sessions on this Mac check status and run console commands from the lists below", isOn: Binding(get: { settings.enabled }, set: { on in
                 if on {
-                    confirmSettingsChange(.enableAccess) { settings.enabled = true; save() }
+                    confirmSessionAccessChange(.enableAccess) { settings.enabled = true; save() }
                 } else {
                     service.turnOff()
                     settings = SessionAccess.loadSettings()
@@ -71,6 +88,7 @@ struct SessionAccessSection: View {
                 tier("Read", ConsoleTiers.read, note: "Their replies come back cut down to the command's own answer, with player names taken out.")
                 tier("Saves and reloads", ConsoleTiers.reversible, note: nil)
                 Text("Ask first").type(.label(.semibold)).foregroundStyle(Theme.muted).padding(.top, 4)
+                    .accessibilityAddTraits(.isHeader)
                 Text("Each opens a GilaMonster window with the command, and runs only after you press Allow. Exactly as written. Stop and restart can't go here; sessions use the stop and restart asks.")
                     .type(.body).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 if settings.askFirst.isEmpty { Text("None.").type(.body).foregroundStyle(Theme.muted) }
@@ -95,6 +113,7 @@ struct SessionAccessSection: View {
                 }
                 if !settings.waitingToMove.isEmpty {
                     Text("From the old list").type(.label(.semibold)).foregroundStyle(Theme.muted).padding(.top, 4)
+                        .accessibilityAddTraits(.isHeader)
                     Text("These were on the single list before the tiers. None of them runs until you move it to Ask first or remove it.")
                         .type(.body).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                     ForEach(settings.waitingToMove, id: \.self) { command in
@@ -133,7 +152,7 @@ struct SessionAccessSection: View {
                         Toggle("Children may play here", isOn: Binding(get: { mark.childrenMayPlay }, set: { on in
                             if on { setMark(server, true) }
                             else {
-                                confirmSettingsChange(.clearChildrenMark(server.displayName)) { setMark(server, false) }
+                                confirmSessionAccessChange(.clearChildrenMark(server.displayName)) { setMark(server, false) }
                             }
                         }))
                         .accessibilityLabel("Children may play on \(server.displayName)")
@@ -153,7 +172,7 @@ struct SessionAccessSection: View {
                 }
             }
             Button("Make a New Session Token…") {
-                confirmSettingsChange(.renewToken) {
+                confirmSessionAccessChange(.renewToken) {
                     makingToken = true
                     tokenError = nil
                     Task {
@@ -211,6 +230,7 @@ struct SessionAccessSection: View {
     private func tier(_ name: String, _ commands: [String], note: String?) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(name).type(.label(.semibold)).foregroundStyle(Theme.muted).padding(.top, 4)
+                .accessibilityAddTraits(.isHeader)
             Text(commands.joined(separator: ", ")).type(.mono).foregroundStyle(Theme.ink).textSelection(.enabled)
             if let note { Text(note).type(.body).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true) }
         }

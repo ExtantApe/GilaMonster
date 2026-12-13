@@ -153,22 +153,43 @@ private func pluginFixture(_ file: String, name: String = "Alpha", version: Stri
     snapshot.records[alpha.key] = record
     equal(pluginsTiles(snapshot).updateCount, nil, "an unchecked plugin keeps the zero-update count unknown")
 
-    let confirmation = pluginRemovalConfirmation(for: alpha)
+    let confirmation = requiredPluginRemovalConfirmation(for: alpha)
     equal(confirmation.title, "Remove Alpha?", "remove uses the existing confirmation")
     equal(confirmation.button, "Remove", "confirmation retains destructive action")
     equal(confirmation.message, "The jar moves to an archive you can restore from. The plugin's settings folder is left alone.",
           "confirmation retains archive and settings information")
-    let removal = PluginRemovalButton(plugin: alpha, actionName: "Alpha", remove: {})
-    let reference = Text("Remove").confirmationDialog("Remove Alpha?", isPresented: .constant(false)) {
-        Button("Remove", role: .destructive) {}
-    } message: {
-        Text(confirmation.message)
-    }
-    func modifierType(_ view: some View) -> ObjectIdentifier? {
-        Mirror(reflecting: view).descendant("modifier").map { ObjectIdentifier(type(of: $0)) }
-    }
-    let expected = modifierType(reference)
-    check(expected != nil && modifierType(removal.body) == expected,
-          "the rendered remove control carries the system confirmation dialog")
+    let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("GilaMonster")
+    let viewsSource = (try? String(contentsOf: app.appendingPathComponent("PluginsTileViews.swift"), encoding: .utf8)) ?? ""
+    let views = viewsSource.filter { !$0.isWhitespace }
+    check(views.contains("PluginRemovalButton(plugin:plugin,actionName:row.actionName){Task{awaitserver.removePlugin(plugin)}}"),
+          "Plugin details route removal through the shared button")
+    equal(views.components(separatedBy: "removePlugin(").count, 2, "Plugin details have one removal path")
+    let buttonSource = viewsSource.components(separatedBy: "struct PluginRemovalButton: View {").last ?? ""
+    let button = buttonSource.filter { !$0.isWhitespace }
+    let trigger = #"PluginTileButton("Removeplugin\(actionName)…",icon:"archivebox"){confirm=true}"#
+    let dialog = ".confirmationDialog(confirmation.title,isPresented:$confirm,presenting:confirmation)"
+    check(button.contains(trigger + dialog + "{confirmationinButton(confirmation.button,role:.destructive,action:remove)"),
+          "The Remove control opens the required confirmation and only its destructive button removes")
+    check(button.contains("letconfirmation=requiredPluginRemovalConfirmation(for:plugin)"),
+          "Remove uses the shared confirmation decision")
+    let callbackReferences = buttonSource.split { !$0.isLetter && !$0.isNumber && $0 != "_" }
+        .filter { $0 == "remove" }
+    // The property, initializer parameter and assignment account for four references.
+    equal(callbackReferences.count, 5, "Only the dialog's destructive button uses the Remove callback")
+
+    let page = ((try? String(contentsOf: app.appendingPathComponent("PluginsTilePage.swift"), encoding: .utf8)) ?? "")
+        .filter { !$0.isWhitespace }
+    let busyGuard = "guardinstalling.isEmpty,queued.isEmptyelse{"
+    let busyMessage = #"letmessage="Aninstallisalreadyrunning.Waitforittofinish.""#
+    check(page.contains("UpdateAllSheet(server:server,items:server.updateAllItems,onInstall:install)")
+          && page.contains(busyGuard + busyMessage + "installBlockedMessage=messageAnnouncer.say(message,always:true)return}"),
+          "A rejected install sets and announces the busy message")
+    let board = page.components(separatedBy: "structPluginsTileBoard<").last ?? ""
+    let messagesUnderHeading = #"PageHeading\(title:"Plugins",subtitle:software\).*messagesTileSurface"#
+    check(page.contains("ifletinstallBlockedMessage{Callout(tone:.warning,title:installBlockedMessage,")
+          && page.contains("PluginsTileBoard(tiles:tiles,software:server.profile.software.label){pageMessages(tiles)")
+          && board.range(of: messagesUnderHeading, options: .regularExpression) != nil,
+          "The Plugins heading area shows the busy message")
     pluginsTileContrastChecks()
 }

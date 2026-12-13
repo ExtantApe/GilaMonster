@@ -37,22 +37,48 @@ import SwiftUI
     check(settingsStandingBlocked(childrenMayPlay: true) != nil, "The children mark blocks standing permission")
     equal(settingsStandingBlocked(childrenMayPlay: false), nil, "Standing permission can be changed after clearing the mark")
 
-    let confirmations: [(SettingsConfirmation, String, String)] = [
-        (.enableAccess, "Turn on session access?", "Programs running as your macOS account"),
-        (.clearChildrenMark("Example"), "Clear \"Children may play here\" for Example?", "without asking"),
-        (.renewToken, "Make a new token?", "Anything holding the old token is refused")
+    let confirmations: [(SessionAccessChange, String, String, String)] = [
+        (.enableAccess, "Turn on session access?", "Turn On Session Access", "Programs running as your macOS account"),
+        (.clearChildrenMark("Example"), "Clear \"Children may play here\" for Example?", "Clear the Children Mark", "without asking"),
+        (.renewToken, "Make a new token?", "Make New Token", "Anything holding the old token is refused")
     ]
-    for (change, title, consequence) in confirmations {
+    for (change, title, button, consequence) in confirmations {
         var commits = 0
-        for response in [NSApplication.ModalResponse.alertSecondButtonReturn, .alertFirstButtonReturn] {
-            confirmSettingsChange(change, present: { alert in
-                equal(alert.buttons.map(\.title), [change.button, "Cancel"], "Confirm and cancel are available")
+        var presentations = 0
+        for response in [NSApplication.ModalResponse.abort, .alertSecondButtonReturn, .alertFirstButtonReturn] {
+            confirmSessionAccessChange(change, present: { alert in
+                presentations += 1
+                equal(alert.buttons.map(\.title), [button, "Cancel"], "Confirm and cancel are available")
                 equal(alert.messageText, title, "Confirmation names the change")
                 check(alert.informativeText.contains(consequence), "Confirmation shows the consequence of proceeding")
                 return response
             }) { commits += 1 }
             equal(commits, response == .alertFirstButtonReturn ? 1 : 0, "Only consent commits the change")
         }
+        equal(presentations, 3, "Every attempt presents the required confirmation")
+    }
+
+    let source = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent("GilaMonster/SessionAccessSection.swift"), encoding: .utf8)) ?? ""
+    let view = source.filter { !$0.isWhitespace }
+    for (action, effect) in [
+        ("enableAccess", "settings.enabled=true;save()"),
+        ("clearChildrenMark(server.displayName)", "setMark(server,false)"),
+        ("renewToken", "makingToken=truetokenError=nilTask{defer{makingToken=false}do{tryawaitservice.newToken()}")
+    ] {
+        check(view.contains("confirmSessionAccessChange(.\(action)){\(effect)"),
+              "The view gates \(action) with its confirmation")
+    }
+    for effect in ["settings.enabled=true", "setMark(server,false)", "service.newToken()"] {
+        equal(view.components(separatedBy: effect).count, 2, "The view has a single path to \(effect)")
+    }
+    for title in ["Text(name)", #"Text("Askfirst")"#, #"Text("Fromtheoldlist")"#] {
+        let modifiers = ".type(.label(.semibold)).foregroundStyle(Theme.muted).padding(.top,4)"
+        check(view.contains(title + modifiers + ".accessibilityAddTraits(.isHeader)"),
+              "\(title) has the heading trait in Session access")
+    }
+    for tier in ["Read", "Saves and reloads"] {
+        check(source.contains("tier(\"\(tier)\","), "The \(tier) heading uses the tier view")
     }
 
     for mode in Palette.Mode.allCases {
