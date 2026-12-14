@@ -738,4 +738,4 @@ builds a universal app and publishes the `.dmg` and `.zip`.
 
 ## License
 
-MIT. Code adapted from other projects is credited, with its license, in [NOTICE](NOTICE).
+GPL 3.0 only (GPL-3.0-only). Copyright (C) 2026 EXTANT APE. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Bundled fonts keep their own SIL Open Font License, and the slicer port keeps its MIT notice. Releases before this change were MIT and stay MIT.
