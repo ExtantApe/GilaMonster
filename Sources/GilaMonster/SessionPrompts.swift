@@ -501,6 +501,12 @@ struct AskRow: Layout {
     @ObservationIgnored var moved = Date.distantPast
 }
 
+private extension ButtonStyle where Self == ThemeButtonStyle {
+    static func themedAsk(_ choice: AskButtons.Choice) -> ThemeButtonStyle {
+        AskButtons.style(for: choice).isFilled ? .themedPrimary : .themed
+    }
+}
+
 /// Each waiting ask with Deny and Allow. Used by the ask window and by Settings.
 struct SessionAskList: View {
     let service: SessionAccessService
@@ -559,14 +565,14 @@ struct SessionAskList: View {
                     Spacer(minLength: 12)
                     VStack(alignment: .trailing, spacing: 6) {
                         WrapRow(trailing: true) {
-                            Button("Deny") { if settled() { service.resolve(ask.id, allow: false) } }.buttonStyle(.themed).fixedSize()
-                                .keyboardShortcut(index == 0 && focusFirst ? .defaultAction : nil)
+                            Button("Deny") { if settled() { service.resolve(ask.id, allow: false) } }.buttonStyle(.themedAsk(.deny)).fixedSize()
+                                .keyboardShortcut(index == 0 && focusFirst && AskButtons.style(for: .deny).isDefault ? .defaultAction : nil)
                                 .focused($focused, equals: ask.id)
                                 .accessibilityLabel("Deny: \(ask.words.spoken)").opacity(dropped ? 0.4 : 1)
-                            Button("Allow") { if settled() { service.resolve(ask.id, allow: true) } }.buttonStyle(.themedPrimary).fixedSize()
+                            Button("Allow") { if settled() { service.resolve(ask.id, allow: true) } }.buttonStyle(.themedAsk(.allow)).fixedSize()
                                 .accessibilityLabel("Allow: \(ask.words.spoken)").opacity(dropped ? 0.4 : 1)
                             if ask.canAllowForToday, let family = ask.action.todayFamily {
-                                Button("Allow for Today") { if settled() { service.resolveForToday(ask.id) } }.buttonStyle(.themed).fixedSize()
+                                Button("Allow for Today") { if settled() { service.resolveForToday(ask.id) } }.buttonStyle(.themedAsk(.allowForToday)).fixedSize()
                                     .padding(.leading, 20 * Theme.grow)   // kept apart from Allow
                                     .helped("Allows \(family.words) on every server without asking again until midnight. Each one still checks nobody is online.")
                                     .accessibilityLabel("Allow for today: \(ask.words.spoken). Covers \(family.words) on every server until midnight.")

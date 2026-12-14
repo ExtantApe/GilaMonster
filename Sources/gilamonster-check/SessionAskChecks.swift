@@ -2,6 +2,31 @@ import CoreGraphics
 import Foundation
 @testable import GilaMonsterCore
 
+@MainActor func askButtonChecks(_ prompts: String) {
+    section("Session asks: Deny is filled and takes Return (K821)")
+    let deny = AskButtons.style(for: .deny)
+    check(deny.isFilled && deny.isDefault, "Deny is filled and takes Return")
+    let allow = AskButtons.style(for: .allow)
+    check(!allow.isFilled && !allow.isDefault, "Allow is plain and has no default shortcut")
+    let today = AskButtons.style(for: .allowForToday)
+    check(!today.isFilled && !today.isDefault, "Allow for Today is plain and has no default shortcut")
+
+    let choices = [("Deny", "deny"), ("Allow", "allow"), ("Allow for Today", "allowForToday")]
+    for (label, choice) in choices {
+        let style = "Button(\"\(label)\")"
+        let line = prompts.split(separator: "\n").first { $0.contains(style) }
+        check(line?.contains(".buttonStyle(.themedAsk(.\(choice)))") == true,
+              "\(label) gets its button style from its AskButtons choice")
+    }
+    check(prompts.contains("AskButtons.style(for: choice).isFilled ? .themedPrimary : .themed"),
+          "the ask button style uses the shared fill decision")
+    let allowRow = prompts.range(of: "Button(\"Allow\")").flatMap { start in
+        prompts.range(of: "Button(\"Allow for Today\")", range: start.upperBound..<prompts.endIndex)
+            .map { prompts[start.lowerBound..<$0.lowerBound] }
+    }
+    check(allowRow?.contains("themedPrimary") == false, "Allow has no direct filled style")
+}
+
 /// The ask window lands where the owner is looking, and the reminder sound comes with a minute left (2026-11-17).
 @MainActor func sessionAskPlacementChecks() {
     section("Session asks: where the window opens")

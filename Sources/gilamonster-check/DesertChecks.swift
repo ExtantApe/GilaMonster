@@ -138,6 +138,7 @@ import GilaMonsterCore
 
     section("Allow prompt: restyled only, behavior byte for byte")
     let prompts = source("SessionPrompts.swift")
+    askButtonChecks(prompts)
     // SessionAskList with its font choices taken out must be exactly the text it was before K786 (fingerprint taken
     // from main at 69f6036). Any change to wording, buttons, order, default, focus, countdown or guard changes it.
     if let start = prompts.range(of: "/// Each waiting ask with Deny and Allow.") {
@@ -175,10 +176,13 @@ import GilaMonsterCore
                     ("    /// Told where the first ask's Deny and Allow are in the window, for the snapshot's check that they are in view.\n    var firstButtons: ((CGRect) -> Void)? = nil\n", ""),
                     ("\n                        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in if index == 0 { firstButtons?(frame) } }", "")]
         let stripped = layout.reduce(fonts.stringByReplacingMatches(in: list, range: NSRange(list.startIndex..., in: list), withTemplate: "")) { $0.replacingOccurrences(of: $1, with: "") }
-        let bare = k820.reduce(stripped) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
+        // K821 gives the ask buttons their styles and Return eligibility from AskButtons.
+        let k821 = [(".themedAsk(.deny)", ".themed"), (".themedAsk(.allow)", ".themedPrimary"),
+                    (".themedAsk(.allowForToday)", ".themed"), (" && AskButtons.style(for: .deny).isDefault", "")]
+        let bare = (k820 + k821).reduce(stripped) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
         var h: UInt64 = 0xcbf29ce484222325
         for b in bare.utf8 { h ^= UInt64(b); h = h &* 0x100000001b3 }
-        equal(String(h, radix: 16), "e23c502b945538b5", "SessionAskList is unchanged apart from its fonts and the K800 layout modifiers")
+        equal(String(h, radix: 16), "e23c502b945538b5", "SessionAskList matches its fingerprint after accounting for the reviewed changes")
         equal(list.components(separatedBy: ".fixedSize()").count - 1, 4, "Deny, Allow, Allow for Today and Need More Time are each as wide as their label")
         for label in ["Button(\"Deny\")", "Button(\"Allow\")", "Button(\"Allow for Today\")", "Button(\"Need More Time (\\(left) left)\")"] {
             // From the button to the end of its style line. Need More Time's style comes after its action, just
@@ -200,7 +204,7 @@ import GilaMonsterCore
     let today = at("Button(\"Allow for Today\") { if settled() { service.resolveForToday(ask.id) } }")
     let more = at("Button(\"Need More Time (\\(left) left)\")")
     check(deny > 0 && deny < allow && allow < today && today < more, "Deny, then Allow, then Allow for Today, then Need More Time")
-    check(prompts.contains(".keyboardShortcut(index == 0 && focusFirst ? .defaultAction : nil)\n                                .focused($focused, equals: ask.id)"), "Deny is the default and holds focus")
+    check(prompts.contains(".keyboardShortcut(index == 0 && focusFirst && AskButtons.style(for: .deny).isDefault ? .defaultAction : nil)\n                                .focused($focused, equals: ask.id)"), "Deny uses AskButtons for Return and holds focus")
     if allow > 0, today > allow {
         let between = prompts[prompts.index(prompts.startIndex, offsetBy: allow)..<prompts.index(prompts.startIndex, offsetBy: today)]
         check(!between.contains("keyboardShortcut") && !between.contains(".focused("), "Allow is never the default and never takes focus")
