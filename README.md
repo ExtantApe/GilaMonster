@@ -738,4 +738,14 @@ builds a universal app and publishes the `.dmg` and `.zip`.
 
 ## License
 
-MIT. Code adapted from other projects is credited, with its license, in [NOTICE](NOTICE).
+GPL 3.0 only (GPL-3.0-only). Copyright (C) 2026 EXTANT APE. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Bundled fonts keep their own SIL Open Font License, and the slicer port keeps its MIT notice. Releases before this change were MIT and stay MIT.
+
+### What this means for you
+
+A plain summary, not the license itself. The LICENSE file is what counts.
+
+- **People using it:** use it for anything, at home or at work, free.
+- **If you change it for yourself:** go ahead. Changes you keep to yourself stay yours.
+- **If you share or sell a copy, changed or not:** give everyone who gets it the full source code under GPL 3.0, and keep the copyright and license notices.
+- **If you build it into your own app and share that:** your whole app has to be GPL 3.0 too.
+- **Businesses:** you can use it freely, but you can't ship a closed version.

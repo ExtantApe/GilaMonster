@@ -120,7 +120,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>NSHighResolutionCapable</key><true/>
-    <key>NSHumanReadableCopyright</key><string>MIT License. Not affiliated with Mojang or Microsoft.</string>
+    <key>NSHumanReadableCopyright</key><string>Copyright (C) 2026 EXTANT APE. GPL-3.0-only. Not affiliated with Mojang or Microsoft.</string>
 </dict>
 </plist>
 PLIST
