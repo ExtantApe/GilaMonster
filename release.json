@@ -1,0 +1,13 @@
+{
+  "products": [
+    {
+      "name": "app",
+      "version": {
+        "kind": "regex",
+        "file": "Sources/GilaMonsterCore/Support.swift",
+        "pattern": "static let version = \"(\\d+\\.\\d+\\.\\d+)\""
+      },
+      "tagFormat": "v{version}"
+    }
+  ]
+}
