@@ -77,6 +77,8 @@ struct LabSetupRequest: Identifiable {
 final class AppModel {
     private(set) var servers: [ServerController] = []
     let lab: LabController
+    /// K1330: the test jar and build library refresh. Off until turned on on the Software page.
+    let buildCache = BuildCacheModel()
     /// Asks for the EULA before something that needs the Lab, then carries on with it.
     var labSetup: LabSetupRequest?
     /// A snapshot run draws every server in turn and must leave the saved choice alone (D226).
@@ -213,6 +215,12 @@ final class AppModel {
     /// What GilaMonster starts by itself when it opens: servers set to start, tidying, sweeps, session access, the look
     /// for a new GilaMonster and the Lab's leftovers. A snapshot run never calls this (K829).
     private func startAtLaunch() {
+        // K1330: off until turned on; runs only while the app is open.
+        buildCache.start()
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.buildCache.wake() }
+        }
+
         // A note left by a GilaMonster that went away while a server's saving was paused (K935): before any server
         // starts by itself, so the note is read against the servers as they were. Not while another GilaMonster runs,
         // since the pause could be its own.
