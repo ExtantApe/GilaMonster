@@ -359,10 +359,15 @@ public enum BuildCache {
         let target = env.jarFolder.appendingPathComponent(name)
         guard isInside(target.deletingLastPathComponent(), env.jarFolder) else { throw AppError("The file name wasn't a plain name.") }
         if entry.pinned?.fileName == name { return nil }
+        // A file already at that name that this entry's proposal doesn't own is never replaced. It may be one the
+        // owner put there, or an as-found original. It stays, and the refresh says so.
+        if FileOps.exists(target), entry.proposal?.fileName != name {
+            throw AppError("A file named \(name) is already in the jar folder and the list didn't record it, so it was left alone and \(found.version) wasn't downloaded.")
+        }
         let incoming = env.jarFolder.appendingPathComponent(".incoming-\(UUID().uuidString).part")
         defer { try? FileManager.default.removeItem(at: incoming) }
         let result = try await HTTP.download(url, to: incoming, expect: found.hashes)
-        if FileOps.exists(target) { try FileManager.default.removeItem(at: target) }
+        if FileOps.exists(target) { try FileManager.default.removeItem(at: target) }  // only this entry's own proposal file gets here
         try FileOps.move(incoming, to: target)
         // An older proposal nobody accepted goes, by its recorded name.
         if let old = entry.proposal { removeRecorded(old.fileName, keeping: entry, env) }

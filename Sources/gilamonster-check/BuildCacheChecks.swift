@@ -103,6 +103,26 @@ private func sha256(_ text: String) -> String { SHA256.hash(data: Data(text.utf8
         check(names.isSuperset(of: ["unrelated.jar", "LuckPerms-Bukkit-9.9.9.jar", "notes.txt"]), "files the list never recorded are never touched, even with a matching prefix")
     }
 
+    // A file that was already at a new download's name, and that the list never recorded, is kept and reported.
+    do {
+        let s = FakeSources(); let env = make("unrecorded", sources: s)
+        s.set("luckperms", release("luckperms", "4.0.0"))
+        _ = await BuildCache.refresh(env)
+        try? BuildCache.decline("luckperms", env)
+        var m = BuildCache.load(env)
+        let name = m.entries.first { $0.id == "luckperms" }!.proposal?.fileName
+        // Put the owner's own file at the name the next version would use.
+        s.set("luckperms", release("luckperms", "4.1.0"))
+        let target = env.jarFolder.appendingPathComponent("LuckPerms-Bukkit-4.1.0.jar")
+        write("owner's own file", target)
+        m = BuildCache.load(env)
+        let report = await BuildCache.refresh(env)
+        equal(try? String(contentsOf: target), "owner's own file", "a file the list never recorded isn't overwritten")
+        check(entry(env, "luckperms").lastError?.contains("left alone") == true, "the card says it was left alone")
+        check(!report.proposed.contains("luckperms"), "nothing was proposed from the blocked name")
+        _ = name
+    }
+
     // The disk floor stops a run before it asks anyone for anything.
     do {
         let s = FakeSources(); let env = make("disk", free: 20_000_000_000, sources: s)
