@@ -15,6 +15,7 @@ struct SoftwarePage: View {
             ChangeVersionCard(model: model, server: server)
             if FileOps.exists(server.paths.switchedOffFile) { SwitchedOffCard(server: server) }
             IdentifyCard(server: server)
+            BuildCacheCard(cache: model.buildCache)
             if !server.archivedJars.isEmpty { rollbackCard }
         }
         .onAppear { if !server.isLab, !model.lab.isBusy { model.lab.chooseModel(server) } }

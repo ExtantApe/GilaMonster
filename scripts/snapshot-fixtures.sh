@@ -17,6 +17,7 @@
 #                                             set to start when GilaMonster opens, and has a placeholder jar, a whole-folder
 #                                             backup that really unpacks, and a stand-in for Java that only writes its
 #                                             arguments to that log. gilamonster-check --snapshot-quiet reads the log.
+#   BUILDCACHE=on  switches on the Software page's Tests and builds card with made-up data (K1330).
 #   HEIGHT=1800  draws taller pictures, to see the bottom of a long page.
 #   BANNERS=external,trial-failed  puts those made-up banners above every page (K815): disk, trial-running, trial-open,
 #                         trial-passed, trial-failed, notice, long-title, external, update, or all for one of each kind.
@@ -138,6 +139,8 @@ swift build --scratch-path "$scratch" --product GilaMonster >/dev/null
 # Made-up Lab results for the first server, so the Lab page's details, a skipped plugin and a restart log are drawn (K804).
 swift build --scratch-path "$scratch" --product gilamonster-check >/dev/null
 "$scratch/debug/gilamonster-check" --lab-fixture "$home" "$servers" "${list[0]}" >/dev/null
+# BUILDCACHE=on switches on the made-up "Tests and builds" card (K1330): a waiting update, a snapshot, a failed source.
+[[ "${BUILDCACHE:-}" != on ]] || "$scratch/debug/gilamonster-check" --build-cache-fixture "$home" >/dev/null
 # Made-up backups for the first server (K823): one from 23 hours ago, and an added storage folder with an older one.
 # BACKUPS=none leaves them out, to draw a server GilaMonster has never backed up.
 case "${BACKUPS:-}" in ""|none) ;; *) echo "BACKUPS is none or unset" >&2; exit 2;; esac

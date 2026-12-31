@@ -1168,3 +1168,10 @@ The README's promises, mapped to the sections that prove them (section names as 
 
 After the next feature or fix, or by 2026-11-22.
 - 2026-11-27: the `--with-ports` check "an IPv4-only server that answers the ping is ready" failed twice in the v0.6.3 release run and once on PR #37. The stand-in served one connection at a time and waited up to a second on a silent one. A new check holds two silent connections open and pings beside them: it fails on the old stand-in and passes now. Three `--with-ports` runs here: 2626 passed, 0 failed.
+
+## 2026-12-31: Tests and builds card (K1330)
+
+- Promises: off until switched on; downloads only over https with a strong hash, checked before use; a pin moves only on Accept; old files go only by recorded exact name; a jar folder inside the servers folder is refused; stops under 50 GB; waits for the test-server lock; one run at a time; one failed source leaves the rest; catch-up after a gap runs once; Gradle refresh skips plainly with no Gradle, no Java, a held lock or a busy cache.
+- Covered: `buildCacheChecks` and `buildCacheGradleChecks`, all offline with made-up sources and files (hash mismatch leaves nothing; refusals for http, no checksum and a snapshot on a release-only entry; pruning leaves an unrelated file and a prefix-matching file; legacy adoption copies and never touches the original).
+- Run by hand: `gilamonster-check --build-cache-live <folder>` against the real sources into a throwaway folder (12 of 12 downloaded and verified, Gradle resolved 4 of 4). It is not in the default set because it uses the network and about 200 MB.
+- Gaps skipped: the SwiftUI card body (drawn with `BUILDCACHE=on scripts/snapshot-fixtures.sh`), and the timer and wake glue in `AppModel`, which is two calls into `runIfDue`.

@@ -45,6 +45,61 @@ if let flag = CommandLine.arguments.firstIndex(of: "--drill-signal-child") {
     await runDrillSignalChild(Array(CommandLine.arguments[(flag + 1)...]))
 }
 
+// ... --build-cache-fixture <home>  Made-up "Tests and builds" data for the snapshot: switched on, a proposal waiting,
+//     a snapshot, a failed source and an old last run. Writes only inside the given throwaway home.
+if let flag = CommandLine.arguments.firstIndex(of: "--build-cache-fixture") {
+    let home = URL(fileURLWithPath: CommandLine.arguments[flag + 1], isDirectory: true)
+    let now = Date()
+    func pin(_ v: String, _ name: String, snapshot: Bool = false, adopted: Bool = false, days: Double = 20) -> BuildCachePin {
+        BuildCachePin(version: v, build: nil, fileName: name, sha256: String(repeating: "ab", count: 32), size: 1_000_000,
+                      date: now.addingTimeInterval(-days * 86_400), snapshot: snapshot, adopted: adopted)
+    }
+    var m = BuildCacheManifest()
+    m.entries = BuildCache.defaultEntries
+    for i in m.entries.indices {
+        switch m.entries[i].id {
+        case "luckperms":
+            m.entries[i].pinned = pin("5.5.71", "LuckPerms-Bukkit-5.5.71.jar")
+            m.entries[i].proposal = pin("5.5.95", "LuckPerms-Bukkit-5.5.95.jar", days: 1)
+        case "viaversion":
+            m.entries[i].pinned = pin("5.12.3", "ViaVersion-5.12.3-SNAPSHOT.jar", snapshot: true, adopted: true)
+            m.entries[i].proposal = pin("5.13.2", "ViaVersion-5.13.2.jar", snapshot: true, days: 1)
+        case "bluemap":
+            m.entries[i].lastError = "The plugin's release page didn't answer."
+        case "paper-26.3":
+            m.entries[i].pinned = pin("build 278", "paper-26.3-build-278.jar", days: 3)
+        default:
+            m.entries[i].pinned = pin("1.0.0", "\(m.entries[i].id)-1.0.0.jar", adopted: true)
+        }
+    }
+    m.lastRun = now.addingTimeInterval(-3_600)
+    m.lastGoodRun = now.addingTimeInterval(-12 * 86_400)
+    m.events = [
+        BuildCacheEvent(date: now.addingTimeInterval(-3_600), kind: .failed, entry: "bluemap", text: "BlueMap: the plugin's release page didn't answer."),
+        BuildCacheEvent(date: now.addingTimeInterval(-3_700), kind: .proposed, entry: "luckperms", text: "LuckPerms 5.5.95 downloaded and checked. Waiting for your yes."),
+        BuildCacheEvent(date: now.addingTimeInterval(-86_400 * 12), kind: .gradle, entry: nil, text: "Libraries refreshed (4)."),
+    ]
+    try? FileManager.default.createDirectory(at: home.appendingPathComponent("BuildCache"), withIntermediateDirectories: true)
+    try BuildCache.save(m, BuildCacheEnvironment(folder: home.appendingPathComponent("BuildCache"), jarFolder: home.appendingPathComponent("jars"), serversFolder: home.appendingPathComponent("servers"), testServerLock: home.appendingPathComponent("lock")))
+    AppDefaults.store(["GILAMONSTER_HOME": home.path]).set(true, forKey: BuildCache.enabledKey)
+    AppDefaults.store(["GILAMONSTER_HOME": home.path]).synchronize()
+    exit(0)
+}
+
+// ... --build-cache-live <folder>  The K1330 refresh against the real Paper and plugin sources, into a throwaway folder.
+//     Downloads, hash-checks and proposes. Accepts nothing, reads no server folder and leaves the real jar folder alone.
+if let flag = CommandLine.arguments.firstIndex(of: "--build-cache-live") {
+    let base = URL(fileURLWithPath: CommandLine.arguments[flag + 1], isDirectory: true)
+    let env = BuildCacheEnvironment(folder: base.appendingPathComponent("state"), jarFolder: base.appendingPathComponent("jars"),
+                                    serversFolder: AppPaths.defaultServers, testServerLock: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/hog-test-server.lock"))
+    let report = await BuildCache.refresh(env)
+    print("outcome: \(report.outcome)\nproposed: \(report.proposed)\nfailed: \(report.failed)\nunchanged: \(report.unchanged)")
+    for e in BuildCache.load(env).entries { print("  \(e.id): proposal \(e.proposal?.label ?? "none")\(e.lastError.map { "  ERROR: " + $0 } ?? "")") }
+    let java = JavaManager.best(for: BuildCacheGradle.javaMinimum, in: await JavaManager.discover())
+    print("gradle: \(await BuildCacheGradle.refresh(env, java: java))")
+    exit(0)
+}
+
 // ... --demo-packs <folder> <zip>...  Fills a throwaway folder with these packs and a server, for clicking through the app.
 if let flag = CommandLine.arguments.firstIndex(of: "--demo-packs") {
     let demo = URL(fileURLWithPath: CommandLine.arguments[flag + 1])
@@ -731,6 +786,7 @@ do {
 }
 
 await pluginUpdateGuardChecks()
+await buildCacheChecks()
 await pluginInstallGuardChecks()
 await outsideCopyChecks()
 

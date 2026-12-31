@@ -35,6 +35,11 @@ struct OverviewPage: View {
                     }
                 }
 
+                if let line = model.buildCache.overviewLine {
+                    Callout(tone: .warning, title: line) {
+                        Button("Open Software") { model.page = .software }.buttonStyle(.themed)
+                    }
+                }
                 needsYou
                 homeGrid(host: host)
                 VStack(alignment: .leading, spacing: 8) {
