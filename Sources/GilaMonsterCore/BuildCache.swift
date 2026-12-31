@@ -326,6 +326,12 @@ public enum BuildCache {
             if !FileOps.exists(target) { try FileManager.default.copyItem(at: source, to: target) }
             let pin = BuildCachePin(version: "as found", build: nil, fileName: name, sha256: digests.sha256,
                                     size: FileOps.size(target), date: env.now(), snapshot: legacy.contains("SNAPSHOT"), adopted: true)
+            // The stable name is only pointed at the copy when nothing is there, or what is there is this very jar.
+            let aliasFile = env.jarFolder.appendingPathComponent(entry.alias)
+            if FileOps.exists(aliasFile), (try? Hashing.digests(of: aliasFile).sha256) != digests.sha256 {
+                log(&m, env, .failed, entry.id, "\(entry.title): \(entry.alias) is already there and isn't the jar that was found, so it was left alone and nothing was adopted.")
+                return
+            }
             m.entries[index].pinned = pin
             try point(entry.alias, at: name, env)
             log(&m, env, .adopted, entry.id, "\(entry.title): took \(legacy) as the first pin.")
@@ -391,6 +397,15 @@ public enum BuildCache {
         let file = env.jarFolder.appendingPathComponent(proposal.fileName)
         guard FileOps.exists(file), try Hashing.digests(of: file).sha256 == proposal.sha256 else {
             throw AppError("The downloaded file changed or went missing since it was checked, so it wasn't accepted. Refresh again.")
+        }
+        // The stable name is replaced only when it holds a jar the list recorded (or nothing).
+        let aliasFile = env.jarFolder.appendingPathComponent(m.entries[index].alias)
+        if FileOps.exists(aliasFile) {
+            let have = try Hashing.digests(of: aliasFile).sha256
+            let known = [m.entries[index].pinned?.sha256, m.entries[index].previous?.sha256].compactMap { $0 }
+            guard known.contains(have) else {
+                throw AppError("\(m.entries[index].alias) holds a jar the list didn't record, so it wasn't replaced. Move it aside and accept again.")
+            }
         }
         var entry = m.entries[index]
         let dropped = entry.previous

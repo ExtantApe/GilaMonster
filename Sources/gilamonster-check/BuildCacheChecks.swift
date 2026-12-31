@@ -123,6 +123,26 @@ private func sha256(_ text: String) -> String { SHA256.hash(data: Data(text.utf8
         _ = name
     }
 
+    // The stable name is never replaced when it holds a jar the list didn't record, on adopt or on Accept.
+    do {
+        let s = FakeSources(); let env = make("alias", sources: s)
+        let alias = env.jarFolder.appendingPathComponent("LuckPerms-Bukkit.jar")
+        write("owner's jar", alias)
+        s.set("luckperms", release("luckperms", "5.0.0"))
+        _ = await BuildCache.refresh(env)
+        equal(try? String(contentsOf: alias), "owner's jar", "a refresh leaves an unrecorded stable-name file as it was")
+        let m = BuildCache.load(env)
+        let e = m.entries.first { $0.id == "luckperms" }!
+        if e.pinned == nil, e.proposal != nil {
+            var refused = false
+            do { try BuildCache.accept("luckperms", env) } catch { refused = true }
+            check(refused, "Accept refuses to replace a stable-name file the list didn't record")
+            equal(try? String(contentsOf: alias), "owner's jar", "and the file is untouched")
+        } else {
+            check(e.pinned == nil || e.pinned?.adopted == true, "nothing was adopted over a different file")
+        }
+    }
+
     // The disk floor stops a run before it asks anyone for anything.
     do {
         let s = FakeSources(); let env = make("disk", free: 20_000_000_000, sources: s)
