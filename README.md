@@ -300,7 +300,7 @@ log or command output says `"untrusted": true`. These are filters on text a serv
 to catch every private message, so treat anything a session sees as shared.
 
 Each window says "Run a command on Made-up Server", the command in a fixed-width font, and then "Asked by a session
-calling itself “Server lead”". It has **Allow**, **Deny**, **Need More Time** and **Deny and Turn Off**. The Mac
+calling itself “Server lead”". It has **Allow**, **Deny**, **Need More Time** and **Deny, End Access**, which says no and turns session access off until you turn it back on in Settings. The Mac
 notification for a command has no buttons and doesn't show the command: it only says to open GilaMonster's window.
 After you say no to a command, the same command on the same server isn't asked again for 10 minutes. Sessions can ask
 you at most 20 times an hour, with at most 5 asks waiting at once and one per caller name, and send at most 30

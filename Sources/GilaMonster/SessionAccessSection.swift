@@ -57,7 +57,7 @@ struct SessionAccessSection: View {
             if !service.sealNotices.isEmpty {
                 Button("Dismiss These Notices") { service.dismissSealNotices() }
             }
-            Toggle("Let sessions on this Mac check status and run console commands from the lists below", isOn: Binding(get: { settings.enabled }, set: { on in
+            Toggle("Allow session commands", isOn: Binding(get: { settings.enabled }, set: { on in
                 if on {
                     confirmSessionAccessChange(.enableAccess) { settings.enabled = true; save() }
                 } else {
@@ -66,6 +66,7 @@ struct SessionAccessSection: View {
                     saveError = nil
                 }
             }))
+            .helped("Sessions on this Mac only can check server status and run console commands from the lists below.")
             if let error = saveError ?? service.error {
                 Callout(tone: .danger, title: "Session access could not be changed", detail: error,
                         spokenAsOne: true, disclosureContext: "session access")
@@ -78,7 +79,8 @@ struct SessionAccessSection: View {
             if let summary = service.refusedSummary {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(summary).type(.body).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
-                    Button("Dismiss Refused Commands Notice") { service.dismissRefusedSummary() }
+                    Button("Dismiss Notice") { service.dismissRefusedSummary() }
+                        .accessibilityLabel("Dismiss Refused Commands Notice")
                 }
             }
             VStack(alignment: .leading, spacing: 6) {
@@ -157,10 +159,11 @@ struct SessionAccessSection: View {
                         }))
                         .accessibilityLabel("Children may play on \(server.displayName)")
                         let blocked = settingsStandingBlocked(childrenMayPlay: mark.childrenMayPlay)
-                        Toggle("Let sessions do these without asking, apart from console commands", isOn: Binding(get: { mark.standing && !mark.childrenMayPlay }, set: { on in
+                        Toggle("Run these without asking", isOn: Binding(get: { mark.standing && !mark.childrenMayPlay }, set: { on in
                             changeMark(server) { try server.setStandingPermission(on) }
                         }))
                         .accessibilityLabel("Standing session permission for \(server.displayName)")
+                        .helped("Starts, stops, restarts, pack changes and named-player checks on this server go ahead without a prompt. Ask-first console commands still ask every time, and so does stopping a copy GilaMonster didn't start.")
                         .disabled(because: blocked)
                         if let blocked { Hint(blocked) }
                         if let error = markErrors[server.profile.id] {

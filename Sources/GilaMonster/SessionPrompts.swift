@@ -93,7 +93,7 @@ final class SessionPrompts: NSObject, UNUserNotificationCenterDelegate, @uncheck
             content.categoryIdentifier = categoryCommand
         } else {
             let reach = approval.canAllowForToday ? approval.action.todayFamily.map { " Allow for Today covers \($0.words) on every server until midnight." } ?? "" : ""
-            content.body = "\(approval.words.untrusted), through gilamonster-session. The name is the session's own. No answer in \(minutes) minutes means no.\(reach)"
+            content.body = "\(approval.words.untrusted), through gilamonster-session. Session named itself. No answer in \(minutes) minutes means no.\(reach)"
             content.categoryIdentifier = approval.canAllowForToday ? categoryToday : category
         }
         content.sound = .default
@@ -556,10 +556,10 @@ struct SessionAskList: View {
                         }
                         TimelineView(.periodic(from: .now, by: 1)) { context in
                             let left = max(0, Int(ask.deadline.timeIntervalSince(context.date).rounded(.up)))
-                            Text("The name is the session's own. No answer in \(left / 60):\(String(format: "%02d", left % 60)) means no.")
+                            Text("Session named itself.\nNo answer in \(left / 60):\(String(format: "%02d", left % 60)) means no.")
                                 .type(.body).monospacedDigit().foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                                 // A second-by-second label would make VoiceOver chatter, so it says the minutes.
-                                .accessibilityLabel("The name is the session's own. No answer in about \(max(1, (left + 30) / 60)) minutes means no.")
+                                .accessibilityLabel("Session named itself. No answer in about \(max(1, (left + 30) / 60)) minutes means no.")
                         }
                     }.frame(idealWidth: AskSentence.column, alignment: .leading)
                     Spacer(minLength: 12)
@@ -590,10 +590,10 @@ struct SessionAskList: View {
                         .disabled(left <= 0)
                         .help("Waits another minute before the answer becomes no. Nothing is allowed by this.")
                         .accessibilityLabel("Need more time for: \(ask.words.spoken). Adds a minute, \(left) left. Nothing is allowed.")
-                        Button("Deny and Turn Off") { if settled() { service.denyAndTurnOff(ask.id) } }
+                        Button("Deny, End Access") { if settled() { service.denyAndTurnOff(ask.id) } }
                             .buttonStyle(.disclosureLink("power")).type(.body).fixedSize()
                             .help("Says no, then turns session access off: every waiting ask is denied and nothing more is sent. Turn it back on in Settings.")
-                            .accessibilityLabel("Deny and turn off session access: \(ask.words.spoken)")
+                            .accessibilityLabel("Deny, End Access: \(ask.words.spoken)")
                         if left <= 0 {
                             Text("No more time can be added. No answer means no.").type(.body).foregroundStyle(Theme.muted)
                                 .fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.trailing)

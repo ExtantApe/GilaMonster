@@ -152,7 +152,16 @@ import GilaMonsterCore
                             .accessibilityLabel("Deny and turn off session access: \\(ask.words.spoken)")
 """, "if ask.canAllowForToday, let family"]
         let k1024Back = ["", "if let family"]
-        let raw = String(prompts[start.lowerBound...])
+        // Shorter labels (2027-01-01) changed only the Deny and Turn Off button's label and spoken name, and the
+        // countdown's first sentence, now on a line of its own so each line fits the 262 pt column. Each is put back
+        // by its exact text before anything else, so the rest is still held byte for byte.
+        let shortWords = [("Button(\"Deny, End Access\")", "Button(\"Deny and Turn Off\")"),
+                          (".accessibilityLabel(\"Deny, End Access: \\(ask.words.spoken)\")", ".accessibilityLabel(\"Deny and turn off session access: \\(ask.words.spoken)\")"),
+                          ("Text(\"Session named itself.\\nNo answer in", "Text(\"The name is the session's own. No answer in"),
+                          (".accessibilityLabel(\"Session named itself. No answer in about", ".accessibilityLabel(\"The name is the session's own. No answer in about")]
+        let shortened = String(prompts[start.lowerBound...])
+        check(shortWords.allSatisfy { shortened.contains($0.0) }, "the shorter labels in the ask list are the ones put back here")
+        let raw = shortWords.reduce(shortened) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
         check(k1024.allSatisfy { raw.contains($0) }, "the K1024 changes to the ask list are the ones put back here")
         let list = zip(k1024, k1024Back).reduce(raw) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
         let fonts = try! NSRegularExpression(pattern: #"\.(?:font|type)\([^()]*(?:\([^()]*\)[^()]*)*\)"#)

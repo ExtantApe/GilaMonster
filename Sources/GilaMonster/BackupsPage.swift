@@ -174,7 +174,8 @@ struct BackupsPage<Banners: View>: View {
                 Task { await server.runBackupDrill() }
             }
             if server.drillRunning { BackupDrillProgress() }
-            Toggle("Test automatically each week, when nobody's on", isOn: $server.profile.backup.autoDrill)
+            Toggle("Test weekly when empty", isOn: $server.profile.backup.autoDrill)
+                .helped("Tests the latest backup automatically once a week, at a time when nobody is on the server.")
                 .toggleStyle(TileAwareCheckboxStyle())
             Hint("Your real server keeps running. Plugins that reach outside are off in the test, and it won't run automatically if a plugin uses an outside database.")
         }
@@ -215,7 +216,8 @@ struct BackupsPage<Banners: View>: View {
                     .accessibilityHint("Off by default. When on, backups are smaller, and after a restore the map has to be drawn again.")
                 Hint(mapTilesHint)
             }
-            Toggle("Keep a spread: everything recent, then one a day, then one a week", isOn: $server.profile.backup.smart.tiered)
+            Toggle("Thin out old backups", isOn: $server.profile.backup.smart.tiered)
+                .helped("Keeps everything recent, then one a day, then one a week.")
             if server.profile.backup.smart.tiered {
                 BackupTileStepper("Everything from the last \(server.profile.backup.smart.recentHours) hours", value: $server.profile.backup.smart.recentHours, in: 1...168)
                 BackupTileStepper("Then one a day for \(server.profile.backup.smart.dailyDays) days", value: $server.profile.backup.smart.dailyDays, in: 0...60)

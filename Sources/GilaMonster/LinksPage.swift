@@ -141,13 +141,14 @@ struct LinksPage: View {
     @ViewBuilder private var mapSection: some View {
         let hasBlueMap = server.plugins.contains { $0.key == "bluemap" }
         Divider()
-        Toggle("Put BlueMap's web map behind this sign-in, at /map/", isOn: Binding(get: { pageSettings.map?.on == true }, set: { on in
+        Toggle("Require sign-in for /map/", isOn: Binding(get: { pageSettings.map?.on == true }, set: { on in
             var map = pageSettings.map ?? MapGatewaySettings()
             map.on = on
             pageSettings.map = map
             server.forgetMapAccess()
             savePage()
         }))
+        .helped("Puts BlueMap's web map behind this sign-in page, at /map/.")
         .disabled(!hasBlueMap)
         if !hasBlueMap { Hint("BlueMap isn't on this server.") }
         if hasBlueMap {

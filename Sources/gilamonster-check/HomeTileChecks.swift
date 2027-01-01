@@ -149,7 +149,15 @@ import SwiftUI
     let slow = tiles()[0]
     equal(slow.meters.first?.status, .slow, "slow TPS uses the warning badge")
     equal(slow.meters.first?.value, "Slow · 17.9", "slow TPS shows a word with the reading")
-    check(slow.rows.contains { $0.label == "20 is perfect. Below about 18, players start to notice lag. Last 5 and 15 minutes: 19.9, 20.0." }, "TPS hint preserves the tooltip")
+    // The explanations are help tips now, reachable by keyboard and VoiceOver, and the 5 and 15 minute figures show once.
+    equal(slow.tips.map { [$0.label, $0.text] }, [["About TPS", "20 is perfect. Below about 18, players start to notice lag."],
+                                                  ["About CPU", "100% is one CPU core. Memory includes Java overhead and can exceed the heap limit."]],
+          "the TPS and CPU explanations are help tips")
+    check(!slow.rows.contains { $0.label.contains("20 is perfect") || $0.label.contains("100% is one CPU core") }, "the explanations are out of the tile's text")
+    equal(slow.rows.filter { ($0.value ?? "").hasSuffix("TPS") }.map(\.label), ["5 minutes", "15 minutes"], "the 5 and 15 minute figures show once each")
+    check(!slow.summary.contains("Last 5 and 15 minutes"), "the figures aren't repeated in what VoiceOver reads")
+    let slowSpeech = spoken(slow)
+    equal(Array(slowSpeech.suffix(4)), ["About TPS", "About CPU", "Stop", "Restart"], "the help tips are read after the details and before Stop")
     check(spoken(slow)[2].contains("Slow · 17.9"), "slow TPS is spoken")
     snapshot.macMemoryMB = 0
     check(!tiles()[0].rows.contains { $0.label == "This Mac" } && tiles()[5].meters.isEmpty, "unknown Mac memory is omitted")
@@ -159,6 +167,7 @@ import SwiftUI
     let stopped = tiles()
     equal(stopped[0].value, "Stopped", "stopped state")
     check(!stopped[0].canStop && !stopped[0].canRestart && stopped[0].meters.isEmpty, "stopped server has no live meters or actions")
+    check(stopped[0].tips.isEmpty, "a stopped server has no help tips for figures it doesn't show")
     equal(stopped[1].rows.first?.label, "The server isn't running.", "stale players stay off Home")
     equal(stopped[1].rows.first?.style, .empty, "stopped message uses a dashed tile")
     equal(spoken(stopped[1])[2], "The server isn't running.", "stopped message is spoken")

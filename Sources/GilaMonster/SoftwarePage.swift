@@ -61,7 +61,8 @@ struct SoftwarePage: View {
                 .toggleStyle(.checkbox)
                 Hint("Paper recommends stable builds for real servers.")
             }
-            Toggle("Install new builds automatically at the next restart", isOn: $server.profile.software.autoInstallBuilds)
+            Toggle("Auto-install at restart", isOn: $server.profile.software.autoInstallBuilds)
+                .helped("Installs new builds automatically at the next restart.")
             Hint("Only for builds of the same Minecraft version. Changing Minecraft version is always your call.")
             HStack {
                 Button("Check Now") { Task { await server.checkSoftwareUpdate() } }.buttonStyle(.themed)

@@ -80,6 +80,12 @@ package struct HomeTileContent {
         package let enabled: Bool
     }
 
+    /// An explanation kept out of the tile's text, behind a help button that the keyboard and VoiceOver reach.
+    package struct Tip: Equatable {
+        package let label: String
+        package let text: String
+    }
+
     package let title: String
     package let value: String
     package var unit: String?
@@ -87,6 +93,7 @@ package struct HomeTileContent {
     package var destination: Destination?
     package var rows: [Row] = []
     package var meters: [Meter] = []
+    package var tips: [Tip] = []
     package var avatars: [String] = []
     package var days: [Int] = []
     package var canStop = false
@@ -121,7 +128,7 @@ package func homeTiles(_ s: HomeTileSnapshot, now: Date, calendar: Calendar = .c
                                    fraction: tps.one / 20, status: healthy ? .good : .slow))
         server.rows.append(Row("5 minutes", "\(five) TPS"))
         server.rows.append(Row("15 minutes", "\(fifteen) TPS"))
-        server.rows.append(Row("20 is perfect. Below about 18, players start to notice lag. Last 5 and 15 minutes: \(five), \(fifteen)."))
+        server.tips.append(.init(label: "About TPS", text: "20 is perfect. Below about 18, players start to notice lag."))
     }
     if running, let mspt = s.mspt { server.rows.append(Row("Time per tick", "\(decimal(mspt, locale: locale)) ms of 50")) }
     if running, let bytes = s.memoryBytes {
@@ -132,7 +139,7 @@ package func homeTiles(_ s: HomeTileSnapshot, now: Date, calendar: Calendar = .c
             server.rows.append(Row("Memory in use", used))
         }
         if let cpu = s.cpuPercent { server.rows.append(Row("CPU", "\(Int(cpu))%")) }
-        server.rows.append(Row("100% is one CPU core. Memory includes Java overhead and can exceed the heap limit."))
+        server.tips.append(.init(label: "About CPU", text: "100% is one CPU core. Memory includes Java overhead and can exceed the heap limit."))
     } else {
         server.rows.append(Row("Live figures appear while the server runs."))
     }

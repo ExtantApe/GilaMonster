@@ -17,6 +17,7 @@ package struct TileView<Display: TileDisplay>: View {
     private var headingTrait = true
     private var buttonEnabled = true
     private var secondaryAction: Action?
+    private var tips: [HomeTileContent.Tip] = []
 
     package struct Action {
         let label: String
@@ -31,12 +32,13 @@ package struct TileView<Display: TileDisplay>: View {
     package init(hue: Palette.TileHue, icon: String, title: String, value: String? = nil, unit: String? = nil,
                  button: String, buttonIcon: String? = nil, navigates: Bool = true,
                  display: Display, headingTrait: Bool = true, buttonEnabled: Bool = true,
-                 secondaryAction: Action? = nil, action: @escaping () -> Void) {
+                 secondaryAction: Action? = nil, tips: [HomeTileContent.Tip] = [], action: @escaping () -> Void) {
         self.init(hue: hue, icon: icon, title: title, value: value, unit: unit, button: button,
                   buttonIcon: buttonIcon, navigates: navigates, content: display, action: action)
         self.headingTrait = headingTrait
         self.buttonEnabled = buttonEnabled
         self.secondaryAction = secondaryAction
+        self.tips = tips
     }
 
     fileprivate init(hue: Palette.TileHue, icon: String, title: String, value: String?, unit: String?,
@@ -77,7 +79,9 @@ package struct TileView<Display: TileDisplay>: View {
             case .button: button
             }
         }
-        return primary + (secondaryAction.map { [$0.label] } ?? [])
+        // The help buttons come after the details and before the tile's own buttons.
+        let head = primary.dropLast(), tail = primary.suffix(1)
+        return Array(head) + tips.map(\.label) + Array(tail) + (secondaryAction.map { [$0.label] } ?? [])
     }
 
     package var body: some View {
@@ -114,6 +118,17 @@ package struct TileView<Display: TileDisplay>: View {
                     }
                 }
                 .frame(maxHeight: .infinity, alignment: .topLeading)
+            }
+
+            if !tips.isEmpty {
+                WrapRow(spacing: 8 * scale) {
+                    ForEach(tips, id: \.label) { tip in
+                        TileTipButton(tip: tip, style: TileButtonStyle(fill: color(colors.buttonFill), text: color(colors.buttonText),
+                                                                       edge: color(colors.control), focus: color(colors.focusRing)))
+                    }
+                }
+                // Between the details and the tile's own buttons, without moving either.
+                .accessibilitySortPriority((accessibilityPriority(.display) + accessibilityPriority(.button)) / 2)
             }
 
             let primary = Action(label: button, icon: buttonIcon ?? "", enabled: buttonEnabled, perform: action)
@@ -163,6 +178,32 @@ package struct TileView<Display: TileDisplay>: View {
 
     private func buttonSymbol(_ symbol: String) -> some View {
         Image(systemName: symbol).font(Theme.tileSymbol(20)).accessibilityHidden(true)
+    }
+}
+
+/// A help tip on a tile: the words show as a tooltip on hover, are read as the hint by VoiceOver, and open in a
+/// popover when the button is pressed, so keyboard users get them too.
+private struct TileTipButton: View {
+    let tip: HomeTileContent.Tip
+    let style: TileButtonStyle
+    @State private var shown = false
+
+    var body: some View {
+        Button { shown.toggle() } label: {
+            HStack(spacing: 6 * Theme.textFactor) {
+                Image(systemName: "questionmark.circle").font(Theme.tileSymbol(18)).accessibilityHidden(true)
+                Text(tip.label).lineLimit(1).fixedSize()
+            }
+        }
+        .buttonStyle(style)
+        .helped(tip.text)
+        .accessibilityLabel(tip.label)
+        .popover(isPresented: $shown, arrowEdge: .bottom) {
+            Text(tip.text).type(.body).foregroundStyle(Theme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: 280 * Theme.grow, alignment: .leading)
+                .padding(14)
+        }
     }
 }
 

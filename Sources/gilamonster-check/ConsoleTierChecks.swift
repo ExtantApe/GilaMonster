@@ -468,7 +468,7 @@ import Security
     reset()
     service.onAsk = { a in asked.append(a); service.denyAndTurnOff(a.id) }
     r = await ask()
-    check(error(r).contains("said no") && !SessionAccess.loadSettings().enabled, "Deny and Turn Off does both")
+    check(error(r).contains("said no") && !SessionAccess.loadSettings().enabled, "Deny, End Access both denies and turns session access off")
     reset()
     service.today = TodayGrants()
     _ = service.today.add(.power, now: Date(), calendar: .current)
