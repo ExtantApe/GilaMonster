@@ -145,7 +145,8 @@ struct LaunchPage: View {
                 TextField("Server arguments", text: $server.profile.launch.serverArgs, prompt: Text("--port 25566 --world-dir worlds"))
                     .labelsHidden().textFieldStyle(.growing).type(.mono)
             }
-            Toggle("Hide Minecraft's own server window (nogui)", isOn: $server.profile.launch.noGUI)
+            Toggle("Hide server window", isOn: $server.profile.launch.noGUI)
+                .helped("Starts the server with nogui, so Minecraft's own server window stays closed.")
             Hint("Leave this on: GilaMonster is your console, and the extra window uses memory.")
         }
     }

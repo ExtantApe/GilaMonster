@@ -41,7 +41,7 @@ package struct HomeTileGrid: View {
                         unit: tile.unit, button: tile.buttonLabel, buttonIcon: "stop.fill", navigates: false,
                         display: HomeTileDetails(content: tile), headingTrait: false, buttonEnabled: tile.canStop,
                         secondaryAction: .init(label: "Restart", icon: "arrow.clockwise", enabled: tile.canRestart,
-                                               perform: restart), action: stop)
+                                               perform: restart), tips: tile.tips, action: stop)
     }
 
     private func appearance(_ destination: HomeTileContent.Destination) -> (Palette.TileHue, String) {

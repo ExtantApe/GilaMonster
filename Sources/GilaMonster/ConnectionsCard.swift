@@ -206,7 +206,8 @@ struct ConnectionsEditor: View {
                     Button("playit tunnel for players") { add(.playit, .game) }
                     Button("playit tunnel for web (packs, sign-in)") { add(.playit, .web) }
                     Button("Other: players (port forward or tunnel)") { add(.other, .game) }
-                    Button("Other: web service (map, sign-in page, proxy, API)") { add(.other, .web) }
+                    Button("Other web service") { add(.other, .web) }
+                        .helped("A map, sign-in page, proxy or API.")
                     Button("Domain name (DNS)") { add(.other, .dns) }
                 }
                 .fixedSize()

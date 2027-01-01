@@ -222,7 +222,8 @@ extension SessionAccessService {
         finish(id, allow ? .allowed : .denied)
     }
 
-    /// "Deny and Turn Off" (M4): says no to this ask, then turns session access off.
+    /// "Deny, End Access" (M4, first called Deny and Turn Off): says no to this ask, then turns session access off
+    /// until the owner turns it back on in Settings.
     public func denyAndTurnOff(_ id: UUID) {
         resolve(id, allow: false)
         turnOff()
